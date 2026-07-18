@@ -35,6 +35,10 @@
   async function weiboGet(path) {
     const res = await fetch(ORIGIN + path, { credentials: 'include', headers: GET_HEADERS });
     const text = await res.text();
+    if (!res.ok) {
+      warn('weiboGet HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
+      throw new Error(`接口返回 HTTP ${res.status}`);
+    }
     try {
       return JSON.parse(text);
     } catch (e) {

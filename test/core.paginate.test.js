@@ -59,9 +59,84 @@ test('cursor 分页按 next 推进，next 无效即止（回归 H2 终止语义�
 });
 
 test('平台墙：翻到空但 total 更大时 reachedWall=true（回归 H4）', async () => {
-  const res = await paginate(pageSpec, { fetchJson: makePageFetcher(40) /* 实到40 */ });
-  // 手工构造 total 虚高：包一层
+  // 手工构造 total 虚高：包一层，实到40但 total_number 报5000
   const wallFetch = async (url) => { const r = await makePageFetcher(40)(url); r.data.total_number = 5000; return r; };
   const res2 = await paginate(pageSpec, { fetchJson: wallFetch });
   assert.strictEqual(res2.reachedWall, true);
+});
+
+// ── API_SPEC 专属回归测试（防止手滑改回已证伪的旧假设）────────────
+
+test('API_SPEC.following.list/uid/total 对真实响应形状解析正确（回归：不能改回 resp.data.users 嵌套假设）', () => {
+  const realShapeResp = {
+    users: [
+      { id: 3100000010, idstr: '3100000010', screen_name: '示例用户一' },
+      { id: 8100000011, idstr: '8100000011', screen_name: '示例用户二' },
+    ],
+    total_number: 568,
+    next_cursor: 60,
+    previous_cursor: 40,
+    ok: 1,
+  };
+  const spec = require('../core.js').API_SPEC.following;
+  assert.strictEqual(spec.list(realShapeResp).length, 2);
+  assert.strictEqual(spec.uid(realShapeResp.users[0]), 3100000010);
+  assert.strictEqual(spec.total(realShapeResp), 568);
+  assert.strictEqual(spec.pageMode, 'page');
+  assert.strictEqual(spec.url(1, '8100000005'), '/ajax/friendships/friends?uid=8100000005&count=20&page=1');
+  assert.ok(!spec.url(1, '1').includes('cursor='), 'url 不应该带 cursor 参数——服务端已实测忽略这个参数');
+});
+
+test('API_SPEC.postLikers.list/uid/total 对真实响应形状解析正确（回归：不能改回 attitude=heart）', () => {
+  const realShapeResp = {
+    ok: 1,
+    data: [
+      { user: { id: 8100000012, idstr: '8100000012', screen_name: 'sample_user_3' } },
+    ],
+    total_number: 422,
+  };
+  const spec = require('../core.js').API_SPEC.postLikers;
+  assert.strictEqual(spec.list(realShapeResp).length, 1);
+  assert.strictEqual(spec.uid(realShapeResp.data[0]), 8100000012);
+  assert.strictEqual(spec.total(realShapeResp), 422);
+  const url = spec.url(1, '4900000000000002');
+  assert.ok(url.includes('attitude_type=0'), 'url 必须带 attitude_type=0（实测确认的真实参数）');
+  assert.ok(url.includes('attitude_enable=1'), 'url 必须带 attitude_enable=1（实测确认的真实参数，缺了这个接口返回空data）');
+  assert.ok(!url.includes('attitude=heart'), 'url 不应该出现 attitude=heart——这是已被证伪的 spec 猜测值');
+});
+
+test('API_SPEC 不应包含 commentLikers（已确认接口不存在，从范围移除）', () => {
+  assert.strictEqual(require('../core.js').API_SPEC.commentLikers, undefined);
+});
+
+// ── weiboGet 静默失败零容忍回归测试 ────────────────────────────
+
+test('weiboGet 遇到非JSON响应（HTML降级）必须抛错，不能吞掉', async () => {
+  const { weiboGet } = require('../core.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => '<html><body>重定向到登录页</body></html>',
+  });
+  try {
+    await assert.rejects(() => weiboGet('/ajax/whatever'), /非JSON/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('weiboGet 遇到非2xx HTTP状态必须抛错，即便body是合法JSON（回归：粉丝墙404场景）', async () => {
+  const { weiboGet } = require('../core.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 404,
+    text: async () => JSON.stringify({ ok: 0, message: '你访问的地址不存在' }),
+  });
+  try {
+    await assert.rejects(() => weiboGet('/ajax/whatever'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
