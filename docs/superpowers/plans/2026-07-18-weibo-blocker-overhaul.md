@@ -826,18 +826,20 @@ git commit -m "feat: 共享白名单模块 buildMyWhitelist（§4/§5 共用，�
 
 ## Task 6: `blocker.js` —— `blockUid` + `blockWithWhitelist`（跳过/中断/分计/失败收集）
 
+> **风险提示（来自 `docs/observations.md` A.5）**：用户决定跳过 A.5 的真实拉黑采样，`blockUid` 对 `already`/`ratelimited` 的识别只能靠基于消息文本的启发式正则，**未经真实样本验证**。为兜底"正则猜不中导致风控没被识别、继续按固定间隔硬打"的风险，本任务加一道**连续失败计数退避**：不管是否被正则识别为 `ratelimited`，只要连续 `fail`（非白名单跳过）达到 `CONSECUTIVE_FAIL_ABORT` 次，一律视同命中风控退避停机。这不是新功能，是对"判据本身可能不准"这个已知风险的直接兜底。
+
 **Files:**
 - Create: `$HOME/Downloads/开发与代码/weibo-blocker/blocker.js`
 - Create: `$HOME/Downloads/开发与代码/weibo-blocker/test/blocker.test.js`
 - Modify: `$HOME/Downloads/开发与代码/weibo-blocker/manifest.json`
 
 **Interfaces:**
-- Consumes: `normalizeUid`、`weiboPost`、`sleep`、`RATE`（Task 1/3）；`docs/observations.md` A.5（成功/已屏蔽/风控响应判据）。
+- Consumes: `normalizeUid`、`weiboPost`、`sleep`、`RATE`（Task 1/3）；`docs/observations.md` A.5（成功/已屏蔽/风控响应判据——本次未实测采样，沿用启发式）。
 - Produces:
-  - `blockUid(uid, { weiboPost }) -> Promise<'ok'|'already'|'ratelimited'|'fail'>`（判据来自 A.5）
+  - `blockUid(uid, { weiboPost }) -> Promise<'ok'|'already'|'ratelimited'|'fail'>`（判据来自 A.5，未经真实样本验证）
   - `blockWithWhitelist(ids, whitelist, opts) -> Promise<{ success, skipped, fail, failedIds, aborted }>`
-    - `opts = { blockOne(uid)->status, whitelist, shouldStop()->bool, onProgress(done,total,s,skip,f), sleep, blockMs }`
-    - 命中白名单 → 计 `skipped`，日志"跳过（已关注）"；`already` 计入 `success`；`ratelimited` → 立即 `aborted=true` 退避停机；`fail` 收集进 `failedIds`。
+    - `opts = { blockOne(uid)->status, whitelist, shouldStop()->bool, onProgress(done,total,s,skip,f), sleep, blockMs, consecutiveFailAbort }`
+    - 命中白名单 → 计 `skipped`，日志"跳过（已关注）"；`already` 计入 `success`；`ratelimited` → 立即 `aborted=true` 退避停机；`fail` 收集进 `failedIds` 且计入**连续失败计数**（遇到 `ok`/`already` 清零）；连续失败达到 `consecutiveFailAbort`（默认常量 `CONSECUTIVE_FAIL_ABORT = 3`）→ 同样 `aborted=true` 退避停机。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -893,6 +895,26 @@ test('ratelimited 立即退避停机 aborted=true，剩余不再打', async () =
   assert.strictEqual(calls, 1);   // 命中风控即停，不继续轰
 });
 
+test('连续失败达到阈值即退避，即便从未被识别为 ratelimited（兜底 A.5 判据不准的风险）', async () => {
+  let calls = 0;
+  const r = await blockWithWhitelist(['1', '2', '3', '4', '5'], new Set(), {
+    blockOne: async () => { calls++; return 'fail'; }, sleep: noSleep, blockMs: 0, consecutiveFailAbort: 3,
+  });
+  assert.strictEqual(r.aborted, true);
+  assert.strictEqual(calls, 3);   // 连续3次fail后停，不打满5个
+  assert.strictEqual(r.fail, 3);
+});
+
+test('连续失败计数遇到 ok/already 会清零，不会跨越成功中断累加', async () => {
+  let calls = 0;
+  const sequence = ['fail', 'fail', 'ok', 'fail', 'fail', 'fail'];
+  const r = await blockWithWhitelist(['1', '2', '3', '4', '5', '6'], new Set(), {
+    blockOne: async () => sequence[calls++], sleep: noSleep, blockMs: 0, consecutiveFailAbort: 3,
+  });
+  assert.strictEqual(r.aborted, true);
+  assert.strictEqual(calls, 6);   // 前2次fail被第3次ok清零，后3次fail才触发退避，共打了6次
+});
+
 test('shouldStop 中途中断，已拉黑的不回滚', async () => {
   let n = 0;
   const r = await blockWithWhitelist(['1', '2', '3', '4'], new Set(), {
@@ -936,15 +958,20 @@ Expected: FAIL — `Cannot find module '../blocker.js'`
     return 'fail';
   }
 
+  // 兜底常量：A.5 未实测采样，ratelimited 正则可能识别不出真实风控——连续失败达到这个次数
+  // 也一律视同风控退避，避免"判据不准+固定间隔硬打"的组合风险。
+  const CONSECUTIVE_FAIL_ABORT = 3;
+
   async function blockWithWhitelist(ids, whitelist, opts = {}) {
     const blockOne = opts.blockOne || ((u) => blockUid(u, opts));
     const shouldStop = opts.shouldStop || (() => false);
     const onProgress = opts.onProgress || (() => {});
     const sleep = opts.sleep || core.sleep;
     const blockMs = opts.blockMs != null ? opts.blockMs : core.RATE.BLOCK_MS;
+    const consecutiveFailAbort = opts.consecutiveFailAbort != null ? opts.consecutiveFailAbort : CONSECUTIVE_FAIL_ABORT;
     const wl = whitelist || new Set();
 
-    let success = 0, skipped = 0, fail = 0, aborted = false;
+    let success = 0, skipped = 0, fail = 0, aborted = false, consecutiveFail = 0;
     const failedIds = [];
     const total = ids.length;
 
@@ -958,9 +985,17 @@ Expected: FAIL — `Cannot find module '../blocker.js'`
         continue;
       }
       const status = await blockOne(id);
-      if (status === 'ok' || status === 'already') success++;
+      if (status === 'ok' || status === 'already') { success++; consecutiveFail = 0; }
       else if (status === 'ratelimited') { aborted = true; (core.warn || console.warn)('命中风控，退避停机于', id); onProgress(i + 1, total, success, skipped, fail); break; }
-      else { fail++; failedIds.push(id); }
+      else {
+        fail++; failedIds.push(id); consecutiveFail++;
+        if (consecutiveFail >= consecutiveFailAbort) {
+          aborted = true;
+          (core.warn || console.warn)(`连续失败达到${consecutiveFailAbort}次，判据可能未识别出风控，主动退避停机于`, id);
+          onProgress(i + 1, total, success, skipped, fail);
+          break;
+        }
+      }
       onProgress(i + 1, total, success, skipped, fail);
       if (i < total - 1) await sleep(blockMs);
     }
@@ -976,7 +1011,7 @@ Expected: FAIL — `Cannot find module '../blocker.js'`
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd "$HOME/Downloads/开发与代码/weibo-blocker" && node --test test/blocker.test.js`
-Expected: PASS — 6 tests
+Expected: PASS — 8 tests
 
 - [ ] **Step 5: manifest 登记 `blocker.js`**
 
@@ -1753,7 +1788,7 @@ git commit -m "feat(P1): 点赞抓取上限可配置(默认500)"
 1. **接口漂移**：`core.js` `API_SPEC` 的每个端点/字段/分页机制是否都与 `docs/observations.md` 一致？有没有把本 spec 的假设值当事实写死（`likeShow`/`attitudes`/`friends`/`next_cursor`/`MWeibo-Pwa`）？
 2. **误伤**：`normalizeUid` 是否覆盖所有 UID 比较点？白名单是否 number/string 混比？`myUid` 空时是否真的中止而非放空集合？自己是否恒在白名单？两个 UID（my vs target）有无取反/取错？
 3. **跑飞**：`fetchPostLikers` 万级点赞下 `max`/`shouldStop`/分批告警是否真的生效？`paginate` 会不会原地打转（page 模式无新增未终止）？
-4. **静默失败**：`weiboGet`/`weiboPost` 的 JSON 解析失败是否**抛出**而非吞掉？`blockWithWhitelist` 的 `fail`/`ratelimited` 是否被如实计数而非假装成功？§3 的"停在 20"回归是否被单测覆盖？
+4. **静默失败**：`weiboGet`/`weiboPost` 的 JSON 解析失败是否**抛出**而非吞掉？`blockWithWhitelist` 的 `fail`/`ratelimited` 是否被如实计数而非假装成功？§3 的"停在 20"回归是否被单测覆盖？**重点核查**：`docs/observations.md` A.5 明确记录用户跳过了真实拉黑响应采样，`already`/`ratelimited` 判据是未经验证的启发式正则——`CONSECUTIVE_FAIL_ABORT` 这道兜底是否真的接住了"正则识别不出风控"的情况？是否存在正则误判导致真实失败被当成 `already`（计入 success）从而虚报成功数的可能？
 
 - [ ] **Step 2: 逐条按 receiving-code-review 技术核实**
 
