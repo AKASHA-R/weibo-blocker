@@ -23,7 +23,119 @@
   function log(...args) { console.log('[WB]', ...args); }
   function warn(...args) { console.warn('[WB]', ...args); }
 
-  const api = { RATE, LIMITS, sleep, getXsrfToken, normalizeUid, log, warn };
+  // ── 接口层 ────────────────────────────────────────────────
+  const ORIGIN = 'https://weibo.com';
+
+  // 请求头以 docs/observations.md A.2/A.5 实测为准；下方为现站实测默认值（无 MWeibo-Pwa）
+  const GET_HEADERS = {
+    'X-Requested-With': 'XMLHttpRequest',
+    'Accept': 'application/json, text/plain, */*',
+  };
+
+  async function weiboGet(path) {
+    const res = await fetch(ORIGIN + path, { credentials: 'include', headers: GET_HEADERS });
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      warn('weiboGet 非JSON（HTML回退？）', path, 'first200:', text.slice(0, 200));
+      throw new Error('接口返回非JSON，可能未登录或被限流');
+    }
+  }
+
+  async function weiboPost(path, bodyObj) {
+    const res = await fetch(ORIGIN + path, {
+      method: 'POST', credentials: 'include',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-XSRF-TOKEN': getXsrfToken(),
+        'X-Requested-With': 'XMLHttpRequest',
+        'client-version': '3.0.0',
+      },
+      body: new URLSearchParams(bodyObj).toString(),
+    });
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      warn('weiboPost 非JSON', path, 'first200:', text.slice(0, 200));
+      throw new Error('拉黑接口返回非JSON，可能被限流或XSRF失效');
+    }
+  }
+
+  // API_SPEC：全部字段照抄 docs/observations.md 实测结果（2026-07-19 实测，见 A.2/A.3）。
+  // following：cursor query 参数已实测确认被服务端忽略（cursor=0 与 cursor=20 返回完全相同的第1页数据），
+  // 真正生效的是 page 参数（page=1/2/3 各自返回不同用户）——因此 pageMode 定死为 'page'，不留 cursor 分支。
+  const API_SPEC = {
+    following: {
+      url: (page, uid) => `/ajax/friendships/friends?uid=${uid}&count=20&page=${page}`,
+      pageMode: 'page',
+      initial: 1,
+      list: (r) => (r && r.users) || [],           // 响应是扁平结构，实测 r.data 恒为 undefined
+      uid: (u) => u.id,
+      total: (r) => r && r.total_number,
+      next: () => null,                             // page 模式不使用；cursor 字段虽存在于响应但服务端不认输入
+    },
+    postLikers: {
+      // 实测确认：不是 attitude=heart，是 attitude_type=0 + attitude_enable=1（从前端 bundle 反查得到）
+      url: (page, mid) => `/ajax/statuses/likeShow?id=${mid}&attitude_type=0&attitude_enable=1&count=20&page=${page}`,
+      pageMode: 'page',
+      initial: 1,
+      list: (r) => (r && r.data) || [],             // 响应 { ok, data:[...], total_number }，data 直接是数组
+      uid: (u) => u.user.id,                         // 每条记录的 uid 恒嵌在 .user 下
+      total: (r) => r && r.total_number,
+      next: () => null,
+    },
+    // commentLikers 已砍：/ajax/comments/attitudes、/ajax/comments/likeShow、/ajax/comments/like
+    // 实测均 404，前端 bundle 亦无任何调用点，见 docs/observations.md A.4。
+  };
+
+  async function paginate(spec, opts = {}) {
+    const { onProgress, shouldStop, max = Infinity } = opts;
+    const doFetch = opts.fetchJson || weiboGet;
+    const ids = [];
+    const seen = new Set();
+    let pointer = spec.initial;
+    let total = null;
+    let pages = 0;
+    let endReason = 'exhausted';
+
+    while (true) {
+      if (shouldStop && shouldStop()) { endReason = 'stopped'; break; }
+      const resp = await doFetch(spec.url(pointer, opts.arg));
+      const users = spec.list(resp) || [];
+      if (total == null) { const t = spec.total(resp); total = (t == null ? null : Number(t)); }
+      if (users.length === 0) { endReason = 'exhausted'; break; }
+
+      let addedThisPage = 0;
+      for (const u of users) {
+        const id = normalizeUid(spec.uid(u));
+        if (id && !seen.has(id)) { seen.add(id); ids.push(id); addedThisPage++; }
+        if (ids.length >= max) break;
+      }
+      pages++;
+      if (onProgress) onProgress(ids.length, total);
+      if (ids.length >= max) { endReason = 'max'; break; }
+
+      // 推进 / 终止（cursor 语义以 A.2 实测为准）
+      if (spec.pageMode === 'cursor') {
+        const next = spec.next(resp);
+        if (next == null || next === 0 || next === pointer) { endReason = 'exhausted'; break; }
+        pointer = next;
+      } else { // page
+        if (addedThisPage === 0) { endReason = 'exhausted'; break; } // 无新增即到底，防原地打转
+        pointer += 1;
+      }
+      await sleep(RATE.PAGE_MS);
+    }
+
+    const reachedWall = endReason === 'exhausted' && total != null && ids.length < total;
+    if (reachedWall) log(`已达平台可翻上限 ${ids.length}，total 自报 ${total}`);
+    return { ids, total, pages, endReason, reachedWall };
+  }
+
+  const api = { RATE, LIMITS, sleep, getXsrfToken, normalizeUid, log, warn,
+    weiboGet, weiboPost, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
