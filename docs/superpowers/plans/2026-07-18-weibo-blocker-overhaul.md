@@ -2,7 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 修复微博批量拉黑插件的分页失效 bug，移除"拉黑粉丝"，为"拉黑关注"加入"跳过我已关注的人"白名单，并新增"一键拉黑帖子/评论点赞者"功能。
+**Goal:** 修复微博批量拉黑插件的分页失效 bug，移除"拉黑粉丝"，为"拉黑关注"加入"跳过我已关注的人"白名单，并新增"一键拉黑帖子点赞者"功能。
+
+> **2026-07-19 实测范围变更**：Task 2 校准阶段实测确认微博**不提供**"查看评论点赞者名单"的任何接口——`/ajax/comments/attitudes`、`/ajax/comments/likeShow`、`/ajax/comments/like` 均 404（"你访问的地址不存在"），且当前前端 bundle（`index-B5WoL3JW.js`）里没有任何调用评论点赞名单的代码路径（对比之下，帖子点赞接口 `/ajax/statuses/likeShow` 在 bundle 里有明确调用点，且实测可用）。这与 §2 砍"拉黑粉丝"是同一性质的问题——技术上不可行，不是代码能修的。**"拉黑评论点赞者"已从本计划范围内移除**，本计划下方 Task 8/9 只实现帖子点赞者。详见 `docs/observations.md` A.4。
 
 **Architecture:** 现有单文件 `content.js`（384 行，注入式浮窗 + 直连 weibo.com 私有 AJAX 接口）按职责拆成 `core / uid / whitelist / likers / blocker / ui` 六个模块 + 一个薄 `content.js` 引导器，全部以 classic script 形式在 manifest `js` 数组里按序加载、共享 `window.WB` 命名空间。所有纯逻辑函数采用**依赖注入**（collaborator 作参数传入），既供浏览器 UI 层用真实实现装配，也供 Node 内置 `node:test` 用假实现单测。**所有微博接口端点、字段名、分页机制先实测校准（附录 A → `docs/observations.md`）再写循环**，代码只保留一份集中的 `API_SPEC` 数据，值由校准填入。
 
@@ -34,9 +36,9 @@
 | `core.js` | 双导出 shim 约定 + 常量(`RATE`/`LIMITS`) + util(`sleep`/`getXsrfToken`/`normalizeUid`/`log`) + `API_SPEC`(校准数据) + `weiboGet`/`weiboPost` + 通用 `paginate` | Create |
 | `uid.js` | `extractTargetUid`（迁移不改）+ `extractMyUid`（新增，取登录用户 UID） | Create |
 | `whitelist.js` | `buildMyWhitelist`（拉我的关注→Set，强制含自己）+ storage 缓存(P1) | Create |
-| `likers.js` | `fetchPostLikers`/`fetchCommentLikers` + `extractMidFromPost`/`extractCidFromComment` | Create |
+| `likers.js` | `fetchPostLikers` + `extractMblogidFromPost`/`resolveNumericMid`（评论点赞者接口实测不存在，已砍，见顶部范围变更说明） | Create |
 | `blocker.js` | `blockUid` + `blockWithWhitelist`（跳过白名单 / 中断 / 成功失败跳过分计 / 收集失败项） | Create |
-| `ui.js` | 个人主页浮窗（删粉丝、接白名单）+ 帖子/评论"拉黑点赞者"按钮注入 + MutationObserver + 抓取/拉黑分离确认流 | Create |
+| `ui.js` | 个人主页浮窗（删粉丝、接白名单）+ 帖子"拉黑点赞者"按钮注入 + MutationObserver + 抓取/拉黑分离确认流 | Create |
 | `content.js` | 薄引导器：SPA 路由钩子 + 触发 `ui.js` 的两套注入 | Modify（从 384 行瘦身） |
 | `manifest.json` | `js` 数组按序登记全部模块 | Modify |
 | `popup.html` / `popup.js` | 文案更新（去粉丝、加新功能说明） | Modify |
@@ -351,7 +353,7 @@ git commit -m "docs: 实测校准附录A，锁定接口字段/分页机制/拉�
 - Produces:
   - `weiboGet(path) -> Promise<Object>`（解析失败抛错，不吞）
   - `weiboPost(path, bodyObj) -> Promise<Object>`
-  - `API_SPEC`：`{ following, postLikers, commentLikers }`，每项形如 `{ url(pointer,ids), pageMode:'page'|'cursor', initial, list(resp), uid(u), total(resp), next(resp) }`
+  - `API_SPEC`：`{ following, postLikers }`（`commentLikers` 已砍，见计划顶部范围变更说明与 `docs/observations.md` A.4），每项形如 `{ url(pointer,ids), pageMode:'page'|'cursor', initial, list(resp), uid(u), total(resp), next(resp) }`
   - `paginate(spec, opts) -> Promise<{ ids:string[], total:number|null, pages:number, endReason:'exhausted'|'max'|'stopped', reachedWall:boolean }>`
     - `opts = { onProgress(count,total), shouldStop()->bool, max=Infinity, fetchJson=weiboGet }`
 
@@ -476,34 +478,31 @@ Expected: FAIL — `paginate is not a function`
     }
   }
 
-  // API_SPEC：全部字段从 docs/observations.md 抄入。以下 following 为「实测确认后」的填法示例，
-  // pageMode/字段名/终止条件必须与 A.2 实测一致——若实测是 cursor，改 pageMode 与 url/next。
+  // API_SPEC：全部字段照抄 docs/observations.md 实测结果（2026-07-19 实测，见 A.2/A.3）。
+  // following：cursor query 参数已实测确认被服务端忽略（cursor=0 与 cursor=20 返回完全相同的第1页数据），
+  // 真正生效的是 page 参数（page=1/2/3 各自返回不同用户）——因此 pageMode 定死为 'page'，不留 cursor 分支。
   const API_SPEC = {
     following: {
       url: (page, uid) => `/ajax/friendships/friends?uid=${uid}&count=20&page=${page}`,
-      pageMode: 'page',                 // ← A.2 实测：page or cursor
-      initial: 1,                       // ← A.2 实测初始值
-      list: (r) => (r && (r.data ? r.data.users : r.users)) || [],
-      uid: (u) => u.id,                 // ← A.2 实测 UID 字段
-      total: (r) => (r && (r.data ? r.data.total_number : r.total_number)),
-      next: (r) => (r && (r.data ? r.data.next_cursor : r.next_cursor)), // cursor 模式才用
+      pageMode: 'page',
+      initial: 1,
+      list: (r) => (r && r.users) || [],           // 响应是扁平结构，实测 r.data 恒为 undefined
+      uid: (u) => u.id,
+      total: (r) => r && r.total_number,
+      next: () => null,                             // page 模式不使用；cursor 字段虽存在于响应但服务端不认输入
     },
     postLikers: {
-      url: (page, mid) => `/ajax/statuses/likeShow?id=${mid}&attitude=heart&count=20&page=${page}`, // ← A.3 实测端点
-      pageMode: 'page', initial: 1,
-      list: (r) => (r && (r.data ? r.data.data || r.data.users : r.data)) || [], // ← A.3 实测路径
-      uid: (u) => (u.user ? u.user.id : u.id),  // ← A.3 实测：点赞者 UID 可能嵌在 user 里
-      total: (r) => (r && (r.data ? r.data.total_number : r.total_number)),
-      next: (r) => null,
+      // 实测确认：不是 attitude=heart，是 attitude_type=0 + attitude_enable=1（从前端 bundle 反查得到）
+      url: (page, mid) => `/ajax/statuses/likeShow?id=${mid}&attitude_type=0&attitude_enable=1&count=20&page=${page}`,
+      pageMode: 'page',
+      initial: 1,
+      list: (r) => (r && r.data) || [],             // 响应 { ok, data:[...], total_number }，data 直接是数组
+      uid: (u) => u.user.id,                         // 每条记录的 uid 恒嵌在 .user 下
+      total: (r) => r && r.total_number,
+      next: () => null,
     },
-    commentLikers: {
-      url: (page, cid) => `/ajax/comments/attitudes?cid=${cid}&count=20&page=${page}`, // ← A.4 实测端点
-      pageMode: 'page', initial: 1,
-      list: (r) => (r && (r.data ? r.data.data || r.data.users : r.data)) || [],
-      uid: (u) => (u.user ? u.user.id : u.id),
-      total: (r) => (r && (r.data ? r.data.total_number : r.total_number)),
-      next: (r) => null,
-    },
+    // commentLikers 已砍：/ajax/comments/attitudes、/ajax/comments/likeShow、/ajax/comments/like
+    // 实测均 404，前端 bundle 亦无任何调用点，见 docs/observations.md A.4。
   };
 
   async function paginate(spec, opts = {}) {
@@ -1221,9 +1220,11 @@ git commit -m "feat: 浮窗改造——移除拉黑粉丝(§2)，关注拉黑接
 
 ---
 
-## Task 8: `likers.js` —— 抓帖子/评论点赞者 + mid/cid 的 DOM 提取（§5 数据层）
+## Task 8: `likers.js` —— 抓帖子点赞者 + mid 的 DOM 提取（§5 数据层）
 
-> 开写前确认 `docs/observations.md` A.3/A.4 已填（端点、列表路径、UID 字段、mid/cid 的 DOM 路径）。
+> **范围变更**：评论点赞者子功能已砍（见计划顶部说明 + `docs/observations.md` A.4：`/ajax/comments/attitudes`/`likeShow`/`like` 三个变体名均 404，前端 bundle 无引用）。本任务只做帖子点赞者。
+>
+> mid 的 DOM 提取路径也已实测更新：当前 weibo.com 桌面版前端（Vue/Vite 重写版，bundle `index-B5WoL3JW.js`）**没有** `[mid]` 属性，真实来源是卡片内的永久链接 `<a href="https://weibo.com/{uid}/{mblogid}">`（`mblogid` 是 base62 短码）。但 `likeShow` 接口要求的 `id` 参数必须是**数字型长整数** mid，不是这个 base62 短码——需要额外一次 `/ajax/statuses/mymblog?uid={uid}&page=1&feature=0` 调用，在返回列表里按 `mblogid` 匹配找到对应的数字 `id` 字段。这个"base62短码→数字mid"的转换逻辑必须封在 `likers.js` 里，不能假设 DOM 上能直接拿到数字 mid。
 
 **Files:**
 - Create: `$HOME/Downloads/开发与代码/weibo-blocker/likers.js`
@@ -1231,47 +1232,62 @@ git commit -m "feat: 浮窗改造——移除拉黑粉丝(§2)，关注拉黑接
 - Modify: `$HOME/Downloads/开发与代码/weibo-blocker/manifest.json`
 
 **Interfaces:**
-- Consumes: `paginate` + `API_SPEC.postLikers`/`API_SPEC.commentLikers`（Task 3）、`LIMITS.LIKERS_DEFAULT_MAX`（Task 1）。
+- Consumes: `paginate` + `API_SPEC.postLikers`（Task 3）、`weiboGet`（Task 3）、`LIMITS.LIKERS_DEFAULT_MAX`（Task 1）。
 - Produces:
-  - `fetchPostLikers(mid, opts) -> Promise<{ids,total,endReason,reachedWall}>`（默认 `max=LIKERS_DEFAULT_MAX`）
-  - `fetchCommentLikers(cid, opts) -> Promise<...>`（同上）
-  - `extractMidFromPost(node) -> string|null`（DOM 路径来自 A.3）
-  - `extractCidFromComment(node) -> string|null`（DOM 路径来自 A.4）
+  - `extractMblogidFromPost(node) -> string|null`（从卡片内永久链接 `<a href>` 提取 base62 短码，DOM 路径见下）
+  - `resolveNumericMid(uid, mblogid, opts) -> Promise<string|null>`（调 `mymblog` 接口，按 `mblogid` 匹配拿数字 `id`；找不到返回 null，不抛错）
+  - `fetchPostLikers(numericMid, opts) -> Promise<{ids,total,endReason,reachedWall}>`（默认 `max=LIKERS_DEFAULT_MAX`；`numericMid` 必须已经是数字型字符串，调用方负责先过一遍 `resolveNumericMid`）
 
-- [ ] **Step 1: 写失败测试（DOM 提取用 fixture；抓取用假 paginate）**
+- [ ] **Step 1: 写失败测试**
 
 ```js
 // test/likers.test.js
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { fetchPostLikers, extractMidFromPost, extractCidFromComment } = require('../likers.js');
+const { fetchPostLikers, extractMblogidFromPost, resolveNumericMid } = require('../likers.js');
 
-// mid/cid 提取：用最小 fake node（getAttribute），路径以 A.3/A.4 实测为准
-test('extractMidFromPost 从节点 mid 属性提取', () => {
-  const node = { getAttribute: (k) => (k === 'mid' ? '5012345678901234' : null), querySelector: () => null };
-  assert.strictEqual(extractMidFromPost(node), '5012345678901234');
+test('extractMblogidFromPost 从永久链接 href 提取 base62 短码', () => {
+  const node = {
+    querySelectorAll: () => [
+      { getAttribute: () => '//weibo.com/u/8100000005' },
+      { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+    ],
+  };
+  assert.strictEqual(extractMblogidFromPost(node), 'Qrs1DefGh');
 });
 
-test('extractCidFromComment 从节点 comment_id 提取', () => {
-  const node = { getAttribute: (k) => (k === 'comment_id' ? '4098765432109876' : null), querySelector: () => null };
-  assert.strictEqual(extractCidFromComment(node), '4098765432109876');
+test('extractMblogidFromPost 找不到永久链接时返回 null（不抛错）', () => {
+  const node = { querySelectorAll: () => [{ getAttribute: () => '//weibo.com/u/8100000005' }] };
+  assert.strictEqual(extractMblogidFromPost(node), null);
 });
 
-test('提取失败返回 null（不抛错）', () => {
-  const node = { getAttribute: () => null, querySelector: () => null };
-  assert.strictEqual(extractMidFromPost(node), null);
+test('resolveNumericMid 按 mblogid 匹配返回数字 id', async () => {
+  const fakeGet = async () => ({
+    data: { list: [
+      { id: 1111111111111111, mblogid: 'AAAAAAAAA' },
+      { id: 4900000000000002, mblogid: 'Qrs1DefGh' },
+    ] },
+  });
+  const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet });
+  assert.strictEqual(mid, '4900000000000002');
+});
+
+test('resolveNumericMid 匹配不到时返回 null（不抛错）', async () => {
+  const fakeGet = async () => ({ data: { list: [{ id: 1, mblogid: 'other' }] } });
+  const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet });
+  assert.strictEqual(mid, null);
 });
 
 test('fetchPostLikers 默认套用 LIKERS_DEFAULT_MAX 上限', async () => {
   const fakePaginate = async (spec, opts) => { assert.strictEqual(opts.max, 500); return { ids: [], total: 0, endReason: 'max' }; };
-  await fetchPostLikers('123', { paginate: fakePaginate, spec: {} });
+  await fetchPostLikers('4900000000000002', { paginate: fakePaginate, spec: {} });
 });
 
 test('fetchPostLikers 透传 shouldStop 与自定义 max', async () => {
   let seen;
   const fakePaginate = async (spec, opts) => { seen = opts; return { ids: ['1'], total: 1, endReason: 'exhausted' }; };
-  await fetchPostLikers('123', { paginate: fakePaginate, spec: {}, max: 50, shouldStop: () => true });
+  await fetchPostLikers('4900000000000002', { paginate: fakePaginate, spec: {}, max: 50, shouldStop: () => true });
   assert.strictEqual(seen.max, 50);
   assert.strictEqual(typeof seen.shouldStop, 'function');
 });
@@ -1284,57 +1300,44 @@ Expected: FAIL — `Cannot find module '../likers.js'`
 
 - [ ] **Step 3: 写 `likers.js`**
 
-> `extractMidFromPost`/`extractCidFromComment` 的属性名与 querySelector 路径**照 A.3/A.4 实测填**（下方为常见形态：`mid` 属性、`comment_id` 属性、以及点赞按钮 `action-data` 兜底）。
-
 ```js
 'use strict';
 (function (root) {
   const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
 
-  function extractMidFromPost(node) {
-    if (!node) return null;
-    const direct = node.getAttribute && node.getAttribute('mid');
-    if (direct && /^\d{6,}$/.test(direct)) return direct;
-    // 兜底：点赞按钮 action-data 里的 mid=...（A.3 实测路径）
-    const ad = node.querySelector && node.querySelector('[action-data*="mid"]');
-    if (ad) {
-      const m = (ad.getAttribute('action-data') || '').match(/mid=(\d{6,})/);
+  // 卡片内永久链接形如 https://weibo.com/{uid}/{mblogid}（区别于 /u/{uid} 这种主页链接）
+  const PERMALINK_RE = /weibo\.com\/\d{7,12}\/([A-Za-z0-9]{6,})/;
+
+  function extractMblogidFromPost(node) {
+    if (!node || !node.querySelectorAll) return null;
+    const links = node.querySelectorAll('a');
+    for (const a of links) {
+      const href = (a.getAttribute && a.getAttribute('href')) || '';
+      const m = href.match(PERMALINK_RE);
       if (m) return m[1];
     }
     return null;
   }
 
-  function extractCidFromComment(node) {
-    if (!node) return null;
-    const direct = node.getAttribute && (node.getAttribute('comment_id') || node.getAttribute('cid'));
-    if (direct && /^\d{6,}$/.test(direct)) return direct;
-    const ad = node.querySelector && node.querySelector('[action-data*="cid"]');
-    if (ad) {
-      const m = (ad.getAttribute('action-data') || '').match(/cid=(\d{6,})/);
-      if (m) return m[1];
-    }
-    return null;
+  // base62短码 -> 数字mid：mymblog 接口返回的每条微博同时带 mblogid 与数字 id，按 mblogid 匹配
+  async function resolveNumericMid(uid, mblogid, opts = {}) {
+    const get = opts.weiboGet || core.weiboGet;
+    const resp = await get(`/ajax/statuses/mymblog?uid=${uid}&page=1&feature=0`);
+    const list = (resp && resp.data && resp.data.list) || [];
+    const hit = list.find((s) => s.mblogid === mblogid);
+    return hit ? String(hit.id) : null;
   }
 
-  async function fetchPostLikers(mid, opts = {}) {
+  async function fetchPostLikers(numericMid, opts = {}) {
     const paginate = opts.paginate || core.paginate;
     const spec = opts.spec || core.API_SPEC.postLikers;
     return paginate(spec, {
-      arg: mid, max: opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX,
+      arg: numericMid, max: opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX,
       shouldStop: opts.shouldStop, onProgress: opts.onProgress,
     });
   }
 
-  async function fetchCommentLikers(cid, opts = {}) {
-    const paginate = opts.paginate || core.paginate;
-    const spec = opts.spec || core.API_SPEC.commentLikers;
-    return paginate(spec, {
-      arg: cid, max: opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX,
-      shouldStop: opts.shouldStop, onProgress: opts.onProgress,
-    });
-  }
-
-  const api = { fetchPostLikers, fetchCommentLikers, extractMidFromPost, extractCidFromComment };
+  const api = { fetchPostLikers, extractMblogidFromPost, resolveNumericMid };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
@@ -1343,7 +1346,7 @@ Expected: FAIL — `Cannot find module '../likers.js'`
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cd "$HOME/Downloads/开发与代码/weibo-blocker" && node --test test/likers.test.js`
-Expected: PASS — 5 tests
+Expected: PASS — 6 tests
 
 - [ ] **Step 5: manifest 登记 `likers.js`（在 ui.js 前）**
 
@@ -1351,42 +1354,48 @@ Expected: PASS — 5 tests
 
 - [ ] **Step 6: 浏览器 live 校验提取与抓取**
 
-在某条微博的 feed 页 Console：手动取一条微博根节点，验证 `WB.extractMidFromPost(node)` 返回 mid；`WB.fetchPostLikers(mid).then(r=>console.log(r.ids.length, r.total, r.reachedWall))` 抓到点赞者且**能翻过第 1 页**。评论同理。若提取为 null → 回 A.3/A.4 修 DOM 路径。
+在某条微博的 feed 页 Console：手动取一条微博卡片根节点，验证 `WB.extractMblogidFromPost(node)` 返回 base62 短码；再用 `WB.resolveNumericMid(uid, mblogid).then(id => WB.fetchPostLikers(id).then(r=>console.log(r.ids.length, r.total, r.reachedWall)))` 确认能抓到点赞者且**能翻过第 1 页**（也会遇到 §3 同款的约 200 条平台墙，属预期行为，`reachedWall` 应为 `true`）。若提取为 null → 回 `docs/observations.md` A.3 复核 DOM 路径（可能是永久链接的 `href` 格式变了）。
 
 - [ ] **Step 7: 提交**
 
 ```bash
 cd "$HOME/Downloads/开发与代码/weibo-blocker"
 git add likers.js test/likers.test.js manifest.json
-git commit -m "feat: likers 模块——抓帖子/评论点赞者(复用paginate,默认上限500)+mid/cid DOM提取"
+git commit -m "feat: likers 模块——抓帖子点赞者(复用paginate,默认上限500)+mblogid DOM提取+数字mid解析"
 ```
 
 ---
 
 ## Task 9: `ui.js` 点赞按钮注入 + MutationObserver + 抓取/拉黑分离确认流（§5 UI）
 
+> **范围变更**：评论点赞者子功能已砍（见 Task 8 顶部说明），本任务只在帖子操作栏注入按钮，不再有评论分支。因此 `runLikerBlock` 不需要 `kind` 参数——单一场景不该留一个只有一条分支的 dispatch 参数，直接砍掉。
+
 **Files:**
 - Modify: `$HOME/Downloads/开发与代码/weibo-blocker/ui.js`（追加 `mountLikerButtons` + 点赞拉黑流程）
 - Modify: `$HOME/Downloads/开发与代码/weibo-blocker/content.js`（引导器里启动点赞按钮注入 Observer）
 
 **Interfaces:**
-- Consumes: `fetchPostLikers`/`fetchCommentLikers`/`extractMidFromPost`/`extractCidFromComment`（Task 8）、`extractMyUid`/`buildMyWhitelist`/`paginate`+`API_SPEC.following`（Task 3–5）、`blockWithWhitelist`（Task 6）、`LIMITS`（Task 1）。
+- Consumes: `fetchPostLikers`/`extractMblogidFromPost`/`resolveNumericMid`（Task 8）、`extractMyUid`/`extractTargetUid`/`buildMyWhitelist`/`paginate`+`API_SPEC.following`（Task 3–5）、`blockWithWhitelist`（Task 6）、`LIMITS`（Task 1）。
 - Produces:
-  - `WB.mountLikerButtons()`：扫描当前 DOM，为每条微博操作栏 / 每条评论补注"拉黑点赞者"按钮（幂等，靠 `data-wb-liker` 标记去重）
-  - `WB.runLikerBlock(kind, id, statusSink)`：`kind='post'|'comment'`，执行抓取→显示总数→confirm→白名单拉黑
+  - `WB.mountLikerButtons()`：扫描当前 DOM，为每条微博操作栏补注"拉黑点赞者"按钮（幂等，靠 `data-wb-liker` 标记去重）
+  - `WB.runLikerBlock(mblogid, ownerUid, statusSink)`：执行 mblogid→数字mid 解析 → 抓取 → 显示总数 → confirm → 白名单拉黑
 
 - [ ] **Step 1: 追加点赞拉黑流程与按钮注入到 `ui.js`（`api` 定义之前）**
 
-> 微博 feed/评论的选择器**以实测为准**（下方用 spec/A.3/A.4 里出现的候选：`[action-type="feed_list_item"]` / `article` 作帖子根，评论根 `[comment_id]`）。按钮注入前用 `dataset.wbLiker` 标记去重。抓取用共享 `stopFlag`；抓完先 `confirm(总数)` 再拉黑；拉黑复用白名单。
+> 帖子卡片的选择器**以实测为准**（当前前端用 `<article>` 作帖子根，见 `docs/observations.md` A.3）。按钮注入前用 `dataset.wbLiker` 标记去重。抓取用共享 `stopFlag`；抓完先 `confirm(总数)` 再拉黑；拉黑复用白名单。`ownerUid` 是这条微博的作者 UID（`resolveNumericMid` 需要它去查 `mymblog` 接口）。
 
 ```js
-  // ── §5 点赞拉黑：抓取(带上限/中断) → 显示总数 → 确认 → 白名单拉黑 ──
-  async function runLikerBlock(kind, id, sink) {
+  // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 显示总数 → 确认 → 白名单拉黑 ──
+  async function runLikerBlock(mblogid, ownerUid, sink) {
     let stopFlag = false;
     const stopHint = sink.attachStop ? sink.attachStop(() => { stopFlag = true; }) : null;
     try {
       const myUid = WB.extractMyUid();
       if (!myUid) { sink.set('❌ 无法获取我的 UID，白名单不可用，已中止'); return; }
+
+      sink.set('解析微博 mid…');
+      const numericMid = await WB.resolveNumericMid(ownerUid, mblogid);
+      if (!numericMid) { sink.set('❌ 无法解析这条微博的 mid，已中止'); return; }
 
       sink.set('构建白名单（拉我的关注）…');
       const whitelist = await WB.buildMyWhitelist({
@@ -1395,8 +1404,7 @@ git commit -m "feat: likers 模块——抓帖子/评论点赞者(复用paginate
       });
 
       sink.set('抓取点赞者名单…');
-      const fetchFn = kind === 'post' ? WB.fetchPostLikers : WB.fetchCommentLikers;
-      const { ids, total, reachedWall } = await fetchFn(id, {
+      const { ids, total, reachedWall } = await WB.fetchPostLikers(numericMid, {
         shouldStop: () => stopFlag,
         onProgress: (n, t) => sink.set(`抓取点赞者… ${n}/${t ?? '?'}`),
       });
@@ -1442,29 +1450,26 @@ git commit -m "feat: likers 模块——抓帖子/评论点赞者(复用paginate
     };
   }
 
-  function addLikerButton(container, kind, id) {
+  function addLikerButton(container, mblogid, ownerUid) {
     if (!container || container.dataset.wbLiker) return;
     container.dataset.wbLiker = '1';
     const btn = document.createElement('button');
     btn.textContent = '拉黑点赞者';
     btn.style.cssText = 'margin-left:8px;border:1px solid #e6162d;background:#fff;color:#e6162d;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:12px;';
-    btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); runLikerBlock(kind, id, makeFloatingSink()); });
+    btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); runLikerBlock(mblogid, ownerUid, makeFloatingSink()); });
     container.appendChild(btn);
   }
 
   function mountLikerButtons() {
-    // 帖子：选择器以 A.3 实测为准
-    document.querySelectorAll('[action-type="feed_list_item"], article').forEach((post) => {
-      const mid = WB.extractMidFromPost(post);
-      if (!mid) return;
+    // 帖子：选择器以 A.3 实测为准（当前前端用 <article> 作帖子根）
+    document.querySelectorAll('article').forEach((post) => {
+      const mblogid = WB.extractMblogidFromPost(post);
+      if (!mblogid) return;
+      const ownerLink = post.querySelector('a[href*="/u/"]');
+      const ownerMatch = ownerLink && (ownerLink.getAttribute('href') || '').match(/\/u\/(\d{7,12})/);
+      if (!ownerMatch) return;
       const bar = post.querySelector('.woo-box-flex, footer, [class*="toolbar"]') || post;
-      addLikerButton(bar, 'post', mid);
-    });
-    // 评论：选择器以 A.4 实测为准
-    document.querySelectorAll('[comment_id], [action-type="comment_list_item"]').forEach((cmt) => {
-      const cid = WB.extractCidFromComment(cmt);
-      if (!cid) return;
-      addLikerButton(cmt, 'comment', cid);
+      addLikerButton(bar, mblogid, ownerMatch[1]);
     });
   }
 ```
@@ -1478,7 +1483,7 @@ git commit -m "feat: likers 模块——抓帖子/评论点赞者(复用paginate
 - [ ] **Step 2: 引导器 `content.js` 启动点赞按钮 Observer（追加到 IIFE 内）**
 
 ```js
-  // §5：监听 feed/评论渲染，动态补注"拉黑点赞者"按钮（SPA/加载更多兼容）
+  // §5：监听 feed 渲染，动态补注"拉黑点赞者"按钮（SPA/加载更多兼容）
   let likerScheduled = false;
   const likerObs = new MutationObserver(() => {
     if (likerScheduled) return;
@@ -1497,18 +1502,18 @@ Expected: PASS — 全部既有单测通过
 - [ ] **Step 4: 浏览器手动验收（§5 Given/When/Then）**
 
 重新加载插件，打开有多人点赞的微博 feed：
-- 每条微博操作栏 / 每条评论旁出现"拉黑点赞者"按钮；**加载更多 / 翻页后新内容也有按钮**（Observer 生效）。
-- 点击 → 先抓取并弹出"共抓取到 N 名点赞者…继续拉黑？"（**抓取/拉黑分离**）。
+- 每条微博操作栏出现"拉黑点赞者"按钮；**加载更多 / 翻页后新内容也有按钮**（Observer 生效）。
+- 点击 → 先解析 mid、抓取并弹出"共抓取到 N 名点赞者…继续拉黑？"（**抓取/拉黑分离**）。
 - 确认后逐个拉黑，状态条显示"成功/跳过（已关注）/失败"；**点赞者中我关注的人被跳过**。
 - 抓取与拉黑过程"中断"按钮可随时停；中断后已拉黑不回滚。
-- 点赞者分页**能翻过第 1 页**（复用 §3）；若受平台限制，确认框注明"仅抓到前 N，自报 X"。
+- 点赞者分页**能翻过第 1 页**（复用 §3）；会遇到约 200 条的平台墙（属预期），确认框注明"仅抓到前 N，自报 X"。
 
 - [ ] **Step 5: 提交**
 
 ```bash
 cd "$HOME/Downloads/开发与代码/weibo-blocker"
 git add ui.js content.js
-git commit -m "feat: §5 点赞拉黑——操作栏/评论按钮注入+Observer补注+抓取拉黑分离确认+复用白名单"
+git commit -m "feat: §5 点赞拉黑——帖子操作栏按钮注入+Observer补注+抓取拉黑分离确认+复用白名单"
 ```
 
 ---
@@ -1531,7 +1536,7 @@ git commit -m "feat: §5 点赞拉黑——操作栏/评论按钮注入+Observer
 ```html
   <div class="hint">
     打开任意微博用户主页，右上角面板可批量屏蔽 TA 的关注（会自动跳过你已关注的人）。<br>
-    在微博/评论的操作栏点击"拉黑点赞者"，可批量屏蔽给该内容点赞的人（先抓取、确认后再执行）。
+    在微博操作栏点击"拉黑点赞者"，可批量屏蔽给该微博点赞的人（先抓取、确认后再执行）。
   </div>
 ```
 
@@ -1539,17 +1544,18 @@ git commit -m "feat: §5 点赞拉黑——操作栏/评论按钮注入+Observer
 
 ```json
   "version": "2.0.0",
-  "description": "微博批量屏蔽：TA 的关注（跳过我已关注的人）/ 帖子·评论点赞者",
+  "description": "微博批量屏蔽：TA 的关注（跳过我已关注的人）/ 帖子点赞者",
 ```
 
 - [ ] **Step 3: 死代码扫描**
 
-Run: `cd "$HOME/Downloads/开发与代码/weibo-blocker" && grep -rn "fetchFollowers\|filterUser\|next_cursor\|MWeibo-Pwa" --include=*.js .`
+Run: `cd "$HOME/Downloads/开发与代码/weibo-blocker" && grep -rn "fetchFollowers\|filterUser\|MWeibo-Pwa\|commentLikers\|CommentLikers\|attitude=heart" --include=*.js .`
 Expected：
 - `fetchFollowers`（粉丝抓取）**不应再出现**（§2 已删）；若仍在旧 content.js 残留 → 删除。
 - `filterUser` 只应出现在 `blocker.js`（拉黑端点）。
-- `next_cursor` 只应出现在 `core.js` 的 cursor 分支（且与 A.2 实测一致）。
-- `MWeibo-Pwa` 不应出现（除非 A.2 实测确认 weibo.com 需要它）。
+- `MWeibo-Pwa` 不应出现（A.2/A.5 实测确认 weibo.com 桌面版不需要它）。
+- `commentLikers`/`CommentLikers`（评论点赞者）**不应再出现**——已确认接口不存在并从范围移除；若有残留说明 Task 8/9 没删干净。
+- `attitude=heart` **不应再出现**——这是被 spec 猜测但实测证伪的错误参数，正确参数是 `attitude_type=0&attitude_enable=1`（见 `docs/observations.md` A.3）。
 
 逐条处理直至符合预期。
 
@@ -1702,7 +1708,7 @@ git commit -m "feat(P1): 白名单 chrome.storage 持久化(TTL/按myUid隔离)+
 
 - [ ] **Step 1: `runLikerBlock` 支持 `max` 透传**
 
-签名改 `runLikerBlock(kind, id, sink, runOpts = {})`；调用 `fetchFn(id, { max: runOpts.max, shouldStop, onProgress })`。
+签名改 `runLikerBlock(mblogid, ownerUid, sink, runOpts = {})`；调用 `WB.fetchPostLikers(numericMid, { max: runOpts.max, shouldStop, onProgress })`。
 
 - [ ] **Step 2: `makeFloatingSink` 前置一个上限输入**
 
@@ -1714,7 +1720,7 @@ git commit -m "feat(P1): 白名单 chrome.storage 持久化(TTL/按myUid隔离)+
       const raw = prompt('最多抓取多少名点赞者？', String(WB.LIMITS.LIKERS_DEFAULT_MAX));
       if (raw === null) return;                    // 取消
       const max = Math.max(1, parseInt(raw, 10) || WB.LIMITS.LIKERS_DEFAULT_MAX);
-      runLikerBlock(kind, id, makeFloatingSink(), { max });
+      runLikerBlock(mblogid, ownerUid, makeFloatingSink(), { max });
     });
 ```
 
@@ -1779,7 +1785,7 @@ git commit -m "review: §8 四轴对抗性自审——发现清单/定级/修复
 - §2 非目标：不做粉丝（Task 7 移除入口，Task 2 实证墙）；不做云同步/多账号（未纳入，白名单缓存按 myUid 隔离）；不做对抗手段（Global Constraints 明列）。✅
 - §3 H1–H4 → Task 2 每接口结论对回假设；验收（>20、日志推进、命中墙提示）→ Task 3 Step5 + Task 7 Step5。✅
 - §4 两个 UID → Task 4；白名单公共模块 → Task 5（唯一模块，§4/§5 共用）；防御性含自己 → Task 5/6 测试；验收（跳过日志、成功/跳过分计）→ Task 6/7。P1 持久化 → Task 11。✅
-- §5 帖子/评论两场景 → Task 8/9；DOM 取 mid/cid → Task 8；SPA 补注 → Task 9 Observer；抓取/拉黑分离 + 上限 + 中断 → Task 9（+P1 Task 12 可配置）；白名单复用 → Task 9 调 buildMyWhitelist/blockWithWhitelist。✅
+- §5 帖子点赞者场景 → Task 8/9（评论点赞者子场景经 Task 2 实测确认接口不存在，已从范围移除，见计划顶部说明）；DOM 取 mblogid + 数字mid解析 → Task 8；SPA 补注 → Task 9 Observer；抓取/拉黑分离 + 上限 + 中断 → Task 9（+P1 Task 12 可配置）；白名单复用 → Task 9 调 buildMyWhitelist/blockWithWhitelist。✅
 - §6 weiboGet/Post 封装 + try/catch + 200 字符 → Task 3；限速常量集中 → Task 1；进度/中断/成败分计 → Task 6/7/9；失败收集/重试项 → Task 6（failedIds，UI 重试入口可后续接）；>200 告警 → Task 7/9。✅
 - §7 白名单共用（已定）→ 贯穿；两 Open 项（分页机制、点赞者是否受限）→ Task 2 A.2/A.3/A.4 实测。✅
 - §8 四轴审查 → Task 13。✅
@@ -1788,7 +1794,7 @@ git commit -m "review: §8 四轴对抗性自审——发现清单/定级/修复
 
 **2. Placeholder 扫描**：无 "TODO/后续实现/similar to Task N"；每个代码步骤给了完整代码；接口层"待实测值"集中在 `API_SPEC` 且由 Task 2 校准填入，非散落假设——这是 spec 铁律要求的形态，非占位符。✅
 
-**3. 类型/命名一致性**：`normalizeUid`/`paginate({arg})`/`buildMyWhitelist({myUid,paginate,spec})`/`blockWithWhitelist(ids,whitelist,opts)`/`fetchPostLikers(id,opts)`/`extractMidFromPost`/`mountPanel`/`mountLikerButtons`/`runLikerBlock(kind,id,sink,runOpts)`——跨任务签名一致。`paginate` 用 `opts.arg` 传 uid/mid/cid，各 spec 的 `url(pointer,arg)` 统一。✅
+**3. 类型/命名一致性**：`normalizeUid`/`paginate({arg})`/`buildMyWhitelist({myUid,paginate,spec})`/`blockWithWhitelist(ids,whitelist,opts)`/`fetchPostLikers(numericMid,opts)`/`extractMblogidFromPost`/`resolveNumericMid`/`mountPanel`/`mountLikerButtons`/`runLikerBlock(mblogid,ownerUid,sink,runOpts)`——跨任务签名一致（Task 8/9/12 已同步改为二参数版本，不再有 `kind` 分发参数）。`paginate` 用 `opts.arg` 传 uid/numericMid，各 spec 的 `url(pointer,arg)` 统一。✅
 
 **已知遗留（非阻塞，明确交代）**："重试失败项"入口 spec §6 提及但列为轻量增强，Task 6 已产出 `failedIds`，UI 重试按钮可在 Task 7/9 之上追加；未单列任务以免超范围。拉黑动作沿用 `filterUser`（屏蔽语义），A.5 需确认其与用户"拉黑"意图一致——已在 Task 2 Step7 记录，不擅自改端点。
 

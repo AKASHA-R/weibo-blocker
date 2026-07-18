@@ -1,0 +1,88 @@
+# 附录 A：实测观测记录
+
+> **脱敏说明**：本文件里的账号 UID、昵称、帖子 ID 和部分统计数字已替换成占位值，不对应真实账号；不要拿它们发请求，也不要当成可用的测试对象。
+
+> 事实唯一来源。字段留空 = 未验证。代码（`core.js` 的 `API_SPEC`）只能引用本文件，不得照抄 spec 的假设值。
+> 校准方式：Claude-in-Chrome 无法连通 weibo.com（网络层面直接返回 chrome-error 错误页，example.com 正常，判定为环境级阻塞），改为用户在自己已登录的 weibo.com 会话的 DevTools Console 里执行探测脚本，逐条把输出粘贴回来，本文件据此整理。
+
+## A.0 环境
+
+- 观测日期：2026-07-19
+- 微博域名：weibo.com（桌面版，Vue/Vite 重写版前端，主 bundle `https://h5.sinaimg.cn/m/weibo-pro-next/assets/index-B5WoL3JW.js`）
+- 登录账号 UID：8100000001
+- 浏览器版本：用户本地 Chrome（版本号未取，不影响结论）
+- 插件版本：N/A（本次校准直接在浏览器 Console 里对生产环境发请求，未经插件代码）
+
+## A.1 登录身份（我的 UID）
+
+- 来源：`window.$CONFIG.uid`
+- 具体字段或 DOM 路径：`$CONFIG.uid`；DOM 兜底为右上角"我的主页"链接 `a[href*="/u/"]`，正则 `/\/u\/(\d{7,12})/`
+- 示例值：`8100000001`（`$CONFIG.uid` 与右上角链接 `href="/u/8100000001"` 两个独立来源交叉验证一致）
+- 置信度：高
+- 兜底方案：`$CONFIG.uid` 缺失时用右上角"我的主页"链接的 `href` 正则提取
+
+**重要发现（推翻历史假设）**：`$CONFIG.oid` 和 `$CONFIG.page_id` 在当前前端下**恒为 `undefined`**——不管是在自己主页还是在别人主页上都是 `undefined`。历史版本"目标 UID 取自 `$CONFIG.oid`"这条路径在当前前端已经失效，但 `extractTargetUid()` 的**第一优先级**（`location.pathname` 正则匹配 `/u/(\d{7,12})/`）仍然可靠命中，未受影响——这也是为什么"目标 UID 逻辑不用改"这个前提依然成立（第一优先级顶住了，没走到失效的 `$CONFIG.oid` 分支）。
+
+## A.2 关注列表接口（following）
+
+- URL：`GET https://weibo.com/ajax/friendships/friends?uid={oid}&count=20&page={page}`
+- Method：GET
+- 必需 query 参数：`uid`、`count=20`、`page`（从 1 开始）
+- **关键实测**：`cursor` query 参数被服务端完全忽略——`cursor=0` 与 `cursor=20` 两次请求返回完全相同的第 1 页数据（同一个用户 `id=3100000010` 排第一），而 `page=1/2/3` 三次请求各自返回不同用户。**真正生效的分页参数是 `page`，不是 `cursor`。**
+- 必需请求头：`X-Requested-With: XMLHttpRequest`、`Accept: application/json, text/plain, */*`（无需 `MWeibo-Pwa`）
+- 列表数据路径：`resp.users`（响应是**扁平结构**，`resp.data` 恒为 `undefined`，不是嵌套在 `.data` 下）
+- UID 字段：`resp.users[].id`（数字），另有 `idstr`（字符串，同值）
+- 自报总数字段：`resp.total_number`
+- 分页类型：**page**（不是 cursor；`next_cursor`/`previous_cursor` 字段虽然存在于响应里，但作为输入参数不生效）
+- 翻页字段：`page`（整数，从 1 开始递增）
+- 分页初始值：`page=1`
+- 终止条件：某页 `users` 返回空数组，或该页所有 id 都是已见过的重复（防止原地打转）
+- 第 1 页结果：20 条，首个用户 `id=3100000010 screen_name=示例用户一`
+- 第 2 页结果：JSON 正常返回，20 条，与第 1 页完全不同的用户（用 `page=2` 验证；`cursor=20` 请求则返回与 `cursor=0` 相同的第1页内容，证明 cursor 无效）
+- **可实际翻到的最大数量 vs 自报总数**：目标 `uid=8100000005`（`total_number` 自报 **568**），实测翻到 **page=10（累计 199 人**，因 page5 只返回 19 条），**page=11 返回空**。即非本人访问该接口最多翻约 **200 条 / 10 页**，无论 `total_number` 报多大。
+- **结论：命中 §3 哪个假设**：**H1（字段/机制没有真正生效）+ H4（平台硬限制）组合**——历史代码用 `cursor` 循环推进分页，但 `cursor` 从一开始就不是这个接口真正认的分页方式（H1）；即便改用真正生效的 `page` 参数，非本人访问依然在约 200 条处被平台硬性截断（H4）。**这才是"只抓到 ~20 个用户"的根本原因**：老代码的分页机制本身就没有生效过，不是"差一点点没翻够"，是"翻页这个动作从来没有真正推进过"。
+
+**粉丝墙观测（followers，佐证 §2 砍拉黑粉丝）**：
+- `GET https://weibo.com/ajax/friendships/followers?uid={oid}&count=20&page=1` → **HTTP 404**，`{"ok":0,"message":"你访问的地址不存在"}`
+- 结论：非本人查看目标账号粉丝列表，**连第 1 页都进不去**（比 following 的"翻到约200就墙"更彻底）。强力佐证 §2 砍掉"拉黑粉丝"的决定——这不是代码能修的限制。
+
+## A.3 帖子点赞者接口（post likers）
+
+- 需要的 ID：微博的**数字型 mid**（不是 URL 里的 base62 短码）
+- **mblogid（base62 短码）的 DOM 提取路径**：当前前端帖子卡片根节点是 `<article>`（无 `[mid]` 属性，历史假设已失效），卡片内的永久链接 `<a href="https://weibo.com/{uid}/{mblogid}">` 里的 `{mblogid}` 部分（正则 `weibo\.com\/\d{7,12}\/([A-Za-z0-9]{6,})`）
+- **base62 短码 → 数字 mid 转换**（必需的额外一步）：调用 `GET /ajax/statuses/mymblog?uid={uid}&page=1&feature=0`，列表路径 `resp.data.list`，在列表里按 `mblogid` 字段精确匹配，取同一条记录的 `id` 字段（数字，`likeShow` 接口要求这个数字型 id，直接传 base62 短码会报错 `parameter (id)'s value invalid...but get (0)`）
+- URL：`GET https://weibo.com/ajax/statuses/likeShow?id={numericMid}&attitude_type=0&attitude_enable=1&count=20&page={page}`
+- **关键实测（推翻 spec 假设）**：**不是** `attitude=heart`——这个参数无论怎么试都返回 `{"ok":1,"data":[],"total_number":N}`（total 对但 data 恒空，即便用自己发的帖子测试也是空）。真正必需的参数组合是 **`attitude_type=0` + `attitude_enable=1`**（两个参数缺一不可），是从当前前端主 bundle（`index-B5WoL3JW.js`）里反查到的真实调用代码找到的：`d={id:this.weiboData.idstr,attitude_type:0,attitude_enable:1,page:this.page,count:xe}`
+- Method：GET
+- 必需请求头：同 A.2
+- 列表数据路径：`resp.data`（**数组直接挂在 `data` 下**，不是 `data.data` 或 `data.users`）
+- UID 字段：`resp.data[].user.id`（每条记录的 UID 嵌套在 `.user` 对象里）
+- 自报总数字段：`resp.total_number`
+- 分页类型：page
+- 分页初始值：`page=1`
+- 终止条件：同 A.2
+- 第 1 页结果：用自己一条 13 赞的帖子测试（`id=4900000000000001`），返回 `data.length=13, total_number=13`（完全吻合）；用别人一条 422 赞的帖子测试（`id=4900000000000002`），返回 `data.length=20, total_number=422`
+- 第 2 页结果：422 赞帖子验证，返回 JSON 且是新的 20 条不同用户，非 HTML 降级
+- **可实际翻到的最大数量 vs 自报总数**：422 赞的帖子，翻到 **page=10（累计 200 人**，10 页均整 20 条），**page=11 返回空**——与 following 一模一样的约 200 条 / 10 页平台墙，**证明点赞者列表对非本人同样受此限制**
+- **结论：命中 §3/§5 哪个假设**：**H1（spec 猜测的 `attitude=heart` 参数完全错误，真参数靠反查前端 bundle 才拿到）+ H4（平台硬限制，约 200 条 / 10 页，量级与 following 完全一致）**
+
+## A.4 评论点赞者接口（comment likers）—— 已确认不存在，功能已从范围移除
+
+- 需要的 ID（评论 id/cid）及来源：`GET /ajax/statuses/buildComments?is_reload=1&id={postNumericMid}&is_show_bulletin=2&is_mix=0&max_id=0&count=20&fetch_level=0&locale=zh-CN`，列表路径 `resp.data`，每条评论含 `id`/`idstr`/`like_counts` 等字段
+- **尝试过的"评论点赞者"接口，全部失败**：
+  - `GET /ajax/comments/attitudes?cid={cid}&count=20&page=1` → **HTTP 404** `{"ok":0,"message":"你访问的地址不存在"}`
+  - `GET /ajax/comments/likeShow?id={cid}&attitude_type=0&attitude_enable=1&count=20&page=1` → **HTTP 404**（同上）
+  - `GET /ajax/comments/like?cid={cid}&count=20&page=1` → **HTTP 404**（同上）
+  - `GET /ajax/statuses/likeShow?id={cid}&attitude_type=0&attitude_enable=1&count=20&page=1&type=comment` → HTTP 200 但 `{"ok":0,"message":"该微博不存在","error_code":20101}`（把 cid 当帖子 mid 去查，报"微博不存在"，证明这条路径没有"评论点赞"的语义，纯粹是把 cid 当成错误类型的 ID 使用）
+- **前端 bundle 反查**：在主 bundle 里搜索 `/comments?\/attitude/i` **完全未命中**——当前 weibo.com 桌面版前端代码里**没有任何调用"评论点赞名单"的代码路径**（对比之下，帖子点赞的 `likeShow` 调用在 bundle 里有明确、可读的调用代码）
+- **结论**：这是比 H4（平台限深）更严重的情况——**功能在 API 层面完全不存在**，不是限流限深，是端点本身要么被移除要么从未存在于当前产品里。**已确认并将"拉黑评论点赞者"子功能从本次计划范围内移除**（与 §2 砍"拉黑粉丝"同理：技术上不可行，不留半成品）。详见计划文档顶部 2026-07-19 范围变更说明。
+
+## A.5 拉黑接口（block）
+
+- **状态：待执行**——这一步需要对一个真实账号做拉黑探测（成功样本 + 重复拉黑样本），涉及不可逆的真实操作，需要用户明确指定要拉黑的账号后再补充这部分实测。
+- URL（沿用现有代码，历史上确认过"拉对了人"）：`POST /ajax/statuses/filterUser`
+- Method：POST
+- Body 编码：form-urlencoded，`{uid, status:'1', interact:'1', follow:'1'}`
+- 已知的认证方式：`X-XSRF-TOKEN` 头（从 `document.cookie` 的 `XSRF-TOKEN` 字段解析）
+- 成功响应（历史假设，待重新采样确认）：`data.ok === 1`
+- 已拉黑响应 / 认证失败响应 / 风控响应：**尚未采样，待补充**
