@@ -134,7 +134,95 @@
     document.body.appendChild(panel);
   }
 
-  const api = { mountPanel, isProfilePage };
+  // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 显示总数 → 确认 → 白名单拉黑 ──
+  async function runLikerBlock(mblogid, ownerUid, sink) {
+    let stopFlag = false;
+    const stopHint = sink.attachStop ? sink.attachStop(() => { stopFlag = true; }) : null;
+    try {
+      const myUid = WB.extractMyUid();
+      if (!myUid) { sink.set('❌ 无法获取我的 UID，白名单不可用，已中止'); return; }
+
+      sink.set('解析微博 mid…');
+      const numericMid = await WB.resolveNumericMid(ownerUid, mblogid);
+      if (!numericMid) { sink.set('❌ 无法解析这条微博的 mid，已中止'); return; }
+
+      sink.set('构建白名单（拉我的关注）…');
+      const whitelist = await WB.buildMyWhitelist({
+        myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
+        onProgress: (n) => sink.set(`白名单：已拉我的关注 ${n} 人`),
+      });
+
+      sink.set('抓取点赞者名单…');
+      const { ids, total, reachedWall } = await WB.fetchPostLikers(numericMid, {
+        shouldStop: () => stopFlag,
+        onProgress: (n, t) => sink.set(`抓取点赞者… ${n}/${t ?? '?'}`),
+      });
+
+      const toBlock = ids.filter((x) => !whitelist.has(x));
+      const wallNote = reachedWall ? `（受平台限制，仅抓到前 ${ids.length}，自报 ${total}）` : '';
+      const ok = confirm(`共抓取到 ${ids.length} 名点赞者${wallNote}。\n将拉黑 ${toBlock.length} 人（跳过你已关注的 ${ids.length - toBlock.length} 人）。\n继续拉黑？`);
+      if (!ok) { sink.set('已取消（仅抓取，未拉黑）'); return; }
+      if (toBlock.length > WB.LIMITS.BLOCK_WARN_THRESHOLD &&
+          !confirm(`数量较大（${toBlock.length}），建议分批。仍要继续？`)) { sink.set('已取消'); return; }
+
+      const r = await WB.blockWithWhitelist(ids, whitelist, {
+        shouldStop: () => stopFlag,
+        onProgress: (done, tot, s, skip, f) => sink.set(`拉黑中 ${done}/${tot}｜成功 ${s} 跳过 ${skip} 失败 ${f}`),
+      });
+      sink.set(`✅ 完成：成功 ${r.success}，跳过（已关注）${r.skipped}，失败 ${r.fail}` + (r.aborted ? '（已中断/风控）' : ''));
+    } catch (err) {
+      sink.set(`❌ ${err.message}`);
+    } finally {
+      if (stopHint) stopHint();
+    }
+  }
+
+  // 轻量浮动状态条（点赞按钮触发时显示在右下角），提供 set() 与中断
+  function makeFloatingSink() {
+    let box = document.getElementById('wb-liker-status');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'wb-liker-status';
+      box.style.cssText = ['position:fixed', 'right:20px', 'bottom:20px', 'z-index:99999', 'max-width:280px',
+        'background:#fff', 'border:1px solid #ddd', 'border-radius:8px', 'box-shadow:0 4px 16px rgba(0,0,0,.15)',
+        'padding:10px 12px', 'font:13px/1.5 -apple-system,"PingFang SC",sans-serif', 'color:#333'].join(';');
+      document.body.appendChild(box);
+    }
+    const msg = document.createElement('div');
+    const stopBtn = document.createElement('button');
+    stopBtn.textContent = '中断';
+    stopBtn.style.cssText = 'margin-top:6px;border:none;background:#888;color:#fff;border-radius:5px;padding:4px 10px;cursor:pointer;font-size:12px;';
+    box.innerHTML = ''; box.append(msg, stopBtn);
+    return {
+      set: (t) => { msg.textContent = t; },
+      attachStop: (fn) => { stopBtn.onclick = fn; stopBtn.style.display = 'inline-block'; return () => { stopBtn.style.display = 'none'; }; },
+    };
+  }
+
+  function addLikerButton(container, mblogid, ownerUid) {
+    if (!container || container.dataset.wbLiker) return;
+    container.dataset.wbLiker = '1';
+    const btn = document.createElement('button');
+    btn.textContent = '拉黑点赞者';
+    btn.style.cssText = 'margin-left:8px;border:1px solid #e6162d;background:#fff;color:#e6162d;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:12px;';
+    btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); runLikerBlock(mblogid, ownerUid, makeFloatingSink()); });
+    container.appendChild(btn);
+  }
+
+  function mountLikerButtons() {
+    // 帖子：选择器以 A.3 实测为准（当前前端用 <article> 作帖子根）
+    document.querySelectorAll('article').forEach((post) => {
+      const mblogid = WB.extractMblogidFromPost(post);
+      if (!mblogid) return;
+      const ownerLink = post.querySelector('a[href*="/u/"]');
+      const ownerMatch = ownerLink && (ownerLink.getAttribute('href') || '').match(/\/u\/(\d{7,12})/);
+      if (!ownerMatch) return;
+      const bar = post.querySelector('.woo-box-flex, footer, [class*="toolbar"]') || post;
+      addLikerButton(bar, mblogid, ownerMatch[1]);
+    });
+  }
+
+  const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
