@@ -45,6 +45,10 @@
     btnFollow.textContent = '屏蔽 TA 的所有关注';
     btnFollow.style.cssText = makeButtonStyle('#ff8140');
 
+    const btnRefreshWhitelist = document.createElement('button');
+    btnRefreshWhitelist.textContent = '刷新白名单';
+    btnRefreshWhitelist.style.cssText = makeButtonStyle('#999');
+
     const btnStop = document.createElement('button');
     btnStop.textContent = '中断';
     btnStop.style.cssText = makeButtonStyle('#888');
@@ -58,7 +62,7 @@
     progressBar.style.cssText = 'height:100%;width:0%;background:#e6162d;transition:width .2s;';
     progressWrap.appendChild(progressBar);
 
-    bodyEl.append(btnFollow, btnStop, status, progressWrap);
+    bodyEl.append(btnFollow, btnRefreshWhitelist, btnStop, status, progressWrap);
     panel.append(header, bodyEl);
 
     let stopFlag = false;
@@ -69,6 +73,24 @@
       btnStop.style.display = running ? 'block' : 'none';
     }
     btnStop.addEventListener('click', () => { stopFlag = true; status.textContent = '正在中断…'; });
+
+    btnRefreshWhitelist.addEventListener('click', async () => {
+      const myUid = WB.extractMyUid();
+      if (!myUid) { status.textContent = '❌ 无法获取我的 UID，白名单不可用'; return; }
+      btnRefreshWhitelist.disabled = true;
+      try {
+        status.textContent = '正在刷新白名单（拉我的关注）…';
+        const whitelist = await WB.buildMyWhitelist({
+          myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, forceRefresh: true,
+          onProgress: (n) => { status.textContent = `白名单：已拉我的关注 ${n} 人`; },
+        });
+        status.textContent = `✅ 白名单已刷新（${whitelist.size} 人）`;
+      } catch (err) {
+        status.textContent = `❌ ${err.message}`;
+      } finally {
+        btnRefreshWhitelist.disabled = false;
+      }
+    });
 
     btnFollow.addEventListener('click', async () => {
       stopFlag = false;
