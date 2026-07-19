@@ -222,6 +222,15 @@
     };
   }
 
+  // 解析"最多抓取多少名点赞者"输入框的返回值：空/非数字/0/负数 一律回落到 defaultMax，
+  // 只有合法正整数（parseInt 会自动截断小数部分，如 "20.5" → 20）才采用用户输入。
+  // 注意：不能写成 `parseInt(raw, 10) || defaultMax`——负数在 JS 里是 truthy，
+  // 那种写法对负数不会回落，而是把负数原样传下去（曾是本函数要修的 bug）。
+  function resolveLikerMax(raw, defaultMax) {
+    const n = parseInt(raw, 10);
+    return (Number.isFinite(n) && n > 0) ? n : defaultMax;
+  }
+
   function addLikerButton(container, mblogid, ownerUid) {
     if (!container || container.dataset.wbLiker) return;
     container.dataset.wbLiker = '1';
@@ -232,7 +241,7 @@
       e.preventDefault(); e.stopPropagation();
       const raw = prompt('最多抓取多少名点赞者？', String(WB.LIMITS.LIKERS_DEFAULT_MAX));
       if (raw === null) return;
-      const max = Math.max(1, parseInt(raw, 10) || WB.LIMITS.LIKERS_DEFAULT_MAX);
+      const max = resolveLikerMax(raw, WB.LIMITS.LIKERS_DEFAULT_MAX);
       runLikerBlock(mblogid, ownerUid, makeFloatingSink(), { max });
     });
     container.appendChild(btn);
@@ -251,7 +260,7 @@
     });
   }
 
-  const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock };
+  const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
