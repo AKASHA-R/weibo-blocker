@@ -11,7 +11,7 @@
   "content_scripts": [
     {
       "matches": ["https://weibo.com/*", "https://*.weibo.com/*"],
-      "js": ["core.js", "uid.js", "whitelist.js", "blocker.js", "ui.js", "content.js"],
+      "js": ["core.js", "uid.js", "whitelist.js", "blocker.js", "likers.js", "ui.js", "content.js"],
       "run_at": "document_idle"
     }
   ],
