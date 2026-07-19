@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Weibo Bulk Blocker",
-  "version": "1.0.0",
-  "description": "在微博个人主页批量屏蔽关注（自动跳过已关注的人）",
+  "version": "2.0.0",
+  "description": "微博批量屏蔽：TA 的关注（跳过我已关注的人）/ 帖子点赞者",
   "permissions": ["cookies", "storage"],
   "host_permissions": [
     "https://weibo.com/*",
