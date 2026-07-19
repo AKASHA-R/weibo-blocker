@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { fetchPostLikers, extractMblogidFromPost, resolveNumericMid } = require('../likers.js');
+const core = require('../core.js');
 
 test('extractMblogidFromPost 从永久链接 href 提取 base62 短码', () => {
   const node = {
@@ -16,6 +17,29 @@ test('extractMblogidFromPost 从永久链接 href 提取 base62 短码', () => {
 test('extractMblogidFromPost 找不到永久链接时返回 null（不抛错）', () => {
   const node = { querySelectorAll: () => [{ getAttribute: () => '//weibo.com/u/8100000005' }] };
   assert.strictEqual(extractMblogidFromPost(node), null);
+});
+
+test('extractMblogidFromPost 遇到多条候选永久链接（转发/引用博文场景）：仍返回第一条，且打印警告', () => {
+  const originalWarn = core.warn;
+  const warnCalls = [];
+  core.warn = (...args) => { warnCalls.push(args); };
+  try {
+    const node = {
+      // 第一条：当前博文自己的永久链接；第二条：模拟被转发/引用原博内嵌的永久链接
+      querySelectorAll: () => [
+        { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+        { getAttribute: () => 'https://weibo.com/1234567890/Qzy1AbCdE' },
+      ],
+    };
+    const mid = extractMblogidFromPost(node);
+    assert.strictEqual(mid, 'Qrs1DefGh');
+    assert.strictEqual(warnCalls.length, 1);
+    const warnedText = warnCalls[0].join(' ');
+    assert.match(warnedText, /候选/);
+    assert.match(warnedText, /2/);
+  } finally {
+    core.warn = originalWarn;
+  }
 });
 
 test('resolveNumericMid 按 mblogid 匹配返回数字 id', async () => {

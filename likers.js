@@ -8,12 +8,19 @@
   function extractMblogidFromPost(node) {
     if (!node || !node.querySelectorAll) return null;
     const links = node.querySelectorAll('a');
+    const candidates = [];
     for (const a of links) {
       const href = (a.getAttribute && a.getAttribute('href')) || '';
       const m = href.match(PERMALINK_RE);
-      if (m) return m[1];
+      if (m) candidates.push(m[1]);
     }
-    return null;
+    if (candidates.length > 1) {
+      // 转发/引用博文会在卡片内嵌入原博的永久链接，导致命中不止一条候选。
+      // 没有真机 DOM 数据支撑"选哪条更对"，因此不改变现有的"取第一条"行为，
+      // 只是把潜在的静默取错 mblogid 的风险变成可发现的信号。
+      core.warn(`extractMblogidFromPost: 检测到 ${candidates.length} 条候选永久链接，可能是转发/引用博文，已选取第一条，如遇拉黑错误请反馈`);
+    }
+    return candidates.length ? candidates[0] : null;
   }
 
   // base62短码 -> 数字mid：mymblog 接口返回的每条微博同时带 mblogid 与数字 id，按 mblogid 匹配
