@@ -157,7 +157,7 @@
   }
 
   // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 显示总数 → 确认 → 白名单拉黑 ──
-  async function runLikerBlock(mblogid, ownerUid, sink) {
+  async function runLikerBlock(mblogid, ownerUid, sink, runOpts = {}) {
     let stopFlag = false;
     const stopHint = sink.attachStop ? sink.attachStop(() => { stopFlag = true; }) : null;
     try {
@@ -176,6 +176,7 @@
 
       sink.set('抓取点赞者名单…');
       const { ids, total, reachedWall } = await WB.fetchPostLikers(numericMid, {
+        max: runOpts.max,
         shouldStop: () => stopFlag,
         onProgress: (n, t) => sink.set(`抓取点赞者… ${n}/${t ?? '?'}`),
       });
@@ -227,7 +228,13 @@
     const btn = document.createElement('button');
     btn.textContent = '拉黑点赞者';
     btn.style.cssText = 'margin-left:8px;border:1px solid #e6162d;background:#fff;color:#e6162d;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:12px;';
-    btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); runLikerBlock(mblogid, ownerUid, makeFloatingSink()); });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const raw = prompt('最多抓取多少名点赞者？', String(WB.LIMITS.LIKERS_DEFAULT_MAX));
+      if (raw === null) return;
+      const max = Math.max(1, parseInt(raw, 10) || WB.LIMITS.LIKERS_DEFAULT_MAX);
+      runLikerBlock(mblogid, ownerUid, makeFloatingSink(), { max });
+    });
     container.appendChild(btn);
   }
 
