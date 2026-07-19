@@ -1,8 +1,8 @@
 'use strict';
 (function (root) {
-  const N = (typeof module !== 'undefined' && module.exports)
-    ? require('./core.js').normalizeUid
-    : (root.normalizeUid);
+  const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
+  const N = core.normalizeUid;
+  const WHITELIST_MAX = core.LIMITS.WHITELIST_MAX;
 
   function _store(opts) {
     if (opts && opts.store) return opts.store;
@@ -27,7 +27,7 @@
 
   // 依赖注入：paginate/spec 由调用方传入（浏览器传 WB.paginate/WB.API_SPEC.following）
   async function buildMyWhitelist(opts) {
-    const { myUid, paginate, spec, onProgress } = opts;
+    const { myUid, paginate, spec, onProgress, shouldStop } = opts;
     const self = N(myUid);
     if (!self) throw new Error('无法获取我的 UID（myUid 为空），拒绝构建空白名单以防误伤');
 
@@ -36,7 +36,9 @@
       if (cached) { cached.add(self); return cached; }
     }
 
-    const { ids } = await paginate(spec, { arg: self, onProgress });
+    // max: WHITELIST_MAX 是绝不能是 Infinity 的最后一道防线（本人关注数极大时也不能卡死，
+    // 宁可白名单不完整也要正常返回）；shouldStop 透传给中断按钮，让用户能在这一步就喊停。
+    const { ids } = await paginate(spec, { arg: self, onProgress, shouldStop, max: WHITELIST_MAX });
     const set = new Set(ids.map(N));
     set.add(self);   // 防御性：绝不拉黑自己
     await saveWhitelistCache(self, set, opts).catch(() => {});

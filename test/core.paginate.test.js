@@ -140,3 +140,45 @@ test('weiboGet 遇到非2xx HTTP状态必须抛错，即便body是合法JSON（�
     globalThis.fetch = originalFetch;
   }
 });
+
+test('weiboPost 遇到非2xx HTTP状态必须抛错，即便body是合法JSON（回归：filterUser返回403/XSRF失效场景）', async () => {
+  const { weiboPost } = require('../core.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 403,
+    text: async () => JSON.stringify({ ok: 0, message: '你没有权限执行此操作' }),
+  });
+  try {
+    await assert.rejects(() => weiboPost('/ajax/statuses/filterUser', { uid: '1' }));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// ── paginate 绝对页数硬顶回归测试 ────────────────────────────
+
+test('paginate 达到硬性页数上限时强制终止（endReason=hardcap），防止服务端异常数据导致无限翻页', async () => {
+  const core = require('../core.js');
+  const originalCap = core.LIMITS.PAGINATE_HARD_PAGE_CAP;
+  core.LIMITS.PAGINATE_HARD_PAGE_CAP = 5; // 临时调小，避免测试真实等待数千次 sleep
+  try {
+    let page = 0;
+    // 模拟服务端异常：每页都返回一个"看似新"的 id，addedThisPage 永远 > 0，
+    // 靠"整页零新增"这唯一的既有终止判据永远不会触发——必须靠硬顶兜底才能停下来。
+    const neverEndingFetch = async () => {
+      page++;
+      return { data: { users: [{ id: page }], total_number: 999999 } };
+    };
+    const spec = {
+      url: (p) => `/x?page=${p}`, pageMode: 'page', initial: 1,
+      list: (r) => r.data.users, uid: (u) => u.id, total: (r) => r.data.total_number, next: () => null,
+    };
+    const res = await core.paginate(spec, { fetchJson: neverEndingFetch });
+    assert.strictEqual(res.endReason, 'hardcap');
+    assert.strictEqual(res.pages, 5);
+    assert.strictEqual(page, 5); // 恰好在硬顶处停，没有多翻一页
+  } finally {
+    core.LIMITS.PAGINATE_HARD_PAGE_CAP = originalCap;
+  }
+});

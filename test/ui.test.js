@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { resolveLikerMax } = require('../ui.js');
+const core = require('../core.js');
 
 test('resolveLikerMax 空字符串回落到默认值', () => {
   assert.strictEqual(resolveLikerMax('', 500), 500);
@@ -29,4 +30,8 @@ test('resolveLikerMax null 回落到默认值（函数自身健壮性；实际�
 
 test('resolveLikerMax 带小数部分的正数字符串按 parseInt 截断规则采用整数部分', () => {
   assert.strictEqual(resolveLikerMax('20.5', 500), 20);
+});
+
+test('resolveLikerMax 超大数字被 clamp 到 LIKERS_HARD_MAX，不原样透传（本人帖子是否有平台墙未经验证）', () => {
+  assert.strictEqual(resolveLikerMax('999999999', 500), core.LIMITS.LIKERS_HARD_MAX);
 });

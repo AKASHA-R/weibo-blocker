@@ -68,6 +68,17 @@ test('连续失败计数遇到 ok/already 会清零，不会跨越成功中断�
   assert.strictEqual(calls, 6);   // 前2次fail被第3次ok清零，后3次fail才触发退避，共打了6次
 });
 
+test('whitelist 传 null/undefined 时抛错，不静默降级成空 Set（否则谁都不会被跳过，包括自己）', async () => {
+  await assert.rejects(
+    () => blockWithWhitelist(['1', '2'], null, { blockOne: async () => 'ok', sleep: noSleep, blockMs: 0 }),
+    /whitelist/
+  );
+  await assert.rejects(
+    () => blockWithWhitelist(['1', '2'], undefined, { blockOne: async () => 'ok', sleep: noSleep, blockMs: 0 }),
+    /whitelist/
+  );
+});
+
 test('shouldStop 中途中断，已拉黑的不回滚', async () => {
   let n = 0;
   const r = await blockWithWhitelist(['1', '2', '3', '4'], new Set(), {

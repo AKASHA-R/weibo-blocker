@@ -1,7 +1,17 @@
 'use strict';
 (function (root) {
   const RATE = { PAGE_MS: 800, BLOCK_MS: 1500 };
-  const LIMITS = { LIKERS_DEFAULT_MAX: 500, BLOCK_WARN_THRESHOLD: 200 };
+  const LIMITS = {
+    LIKERS_DEFAULT_MAX: 500, BLOCK_WARN_THRESHOLD: 200,
+    // 白名单构建（拉自己的关注）没有平台墙兜底，理论上可翻到关注数全部——这是绝不能是 Infinity 的
+    // 最后一道防线，正常用户不会触及，纯粹是兜底上限。
+    WHITELIST_MAX: 20000,
+    // 用户在 prompt() 里可输入任意大的数字作为点赞者抓取上限，这里是硬 clamp 上限。
+    LIKERS_HARD_MAX: 2000,
+    // paginate 的绝对页数硬顶：不依赖 max 参数、不依赖"整页零新增"判据的独立第二层保护，
+    // 防止服务端返回异常数据（比如每页都返回看似新的 id）导致无限翻页。
+    PAGINATE_HARD_PAGE_CAP: 2000,
+  };
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -59,6 +69,10 @@
       body: new URLSearchParams(bodyObj).toString(),
     });
     const text = await res.text();
+    if (!res.ok) {
+      warn('weiboPost HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
+      throw new Error(`接口返回 HTTP ${res.status}`);
+    }
     try {
       return JSON.parse(text);
     } catch (e) {
@@ -120,6 +134,11 @@
       pages++;
       if (onProgress) onProgress(ids.length, total);
       if (ids.length >= max) { endReason = 'max'; break; }
+      if (pages >= LIMITS.PAGINATE_HARD_PAGE_CAP) {
+        warn(`paginate 已达硬性页数上限 ${LIMITS.PAGINATE_HARD_PAGE_CAP}，强制终止（可能是服务端返回异常数据）`);
+        endReason = 'hardcap';
+        break;
+      }
 
       // 推进 / 终止（cursor 语义以 A.2 实测为准）
       if (spec.pageMode === 'cursor') {

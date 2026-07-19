@@ -1,6 +1,9 @@
 'use strict';
 (function (root) {
   const WB = root;
+  // Node 测试环境下 root 是一个孤立的空对象（不像浏览器里 WB 就是共享的 window.WB），
+  // resolveLikerMax 等纯函数被直接单测调用时需要能拿到 core.js 的 LIMITS，因此显式 require。
+  const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
 
   function makeButtonStyle(bg) {
     return ['background:' + bg, 'color:#fff', 'border:none', 'border-radius:6px',
@@ -107,6 +110,7 @@
         const whitelist = await WB.buildMyWhitelist({
           myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
           onProgress: (n) => { status.textContent = `白名单：已拉我的关注 ${n} 人`; },
+          shouldStop: () => stopFlag,
         });
 
         status.textContent = '抓取 TA 的关注列表…';
@@ -172,6 +176,7 @@
       const whitelist = await WB.buildMyWhitelist({
         myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
         onProgress: (n) => sink.set(`白名单：已拉我的关注 ${n} 人`),
+        shouldStop: () => stopFlag,
       });
 
       sink.set('抓取点赞者名单…');
@@ -226,9 +231,12 @@
   // 只有合法正整数（parseInt 会自动截断小数部分，如 "20.5" → 20）才采用用户输入。
   // 注意：不能写成 `parseInt(raw, 10) || defaultMax`——负数在 JS 里是 truthy，
   // 那种写法对负数不会回落，而是把负数原样传下去（曾是本函数要修的 bug）。
+  // 还要 clamp 到 LIKERS_HARD_MAX：本人自己发的帖子是否存在约200条平台墙未经验证
+  // （见 docs/observations.md A.3），用户在 prompt() 里可输入任意大的数字，不能原样透传。
   function resolveLikerMax(raw, defaultMax) {
     const n = parseInt(raw, 10);
-    return (Number.isFinite(n) && n > 0) ? n : defaultMax;
+    const resolved = (Number.isFinite(n) && n > 0) ? n : defaultMax;
+    return Math.min(resolved, core.LIMITS.LIKERS_HARD_MAX);
   }
 
   function addLikerButton(container, mblogid, ownerUid) {
@@ -250,13 +258,13 @@
   function mountLikerButtons() {
     // 帖子：选择器以 A.3 实测为准（当前前端用 <article> 作帖子根）
     document.querySelectorAll('article').forEach((post) => {
-      const mblogid = WB.extractMblogidFromPost(post);
-      if (!mblogid) return;
-      const ownerLink = post.querySelector('a[href*="/u/"]');
-      const ownerMatch = ownerLink && (ownerLink.getAttribute('href') || '').match(/\/u\/(\d{7,12})/);
-      if (!ownerMatch) return;
+      // uid 与 mblogid 必须来自同一条永久链接（一次查询取成对值），
+      // 不能分别用两次独立 DOM 查询——卡片内若有转发/引用博文或多个 /u/ 链接，
+      // 两次查询可能取到不属于同一条博文的 uid，导致后续用错误的 uid 去查 mymblog。
+      const permalink = WB.extractPostPermalink(post);
+      if (!permalink) return;
       const bar = post.querySelector('.woo-box-flex, footer, [class*="toolbar"]') || post;
-      addLikerButton(bar, mblogid, ownerMatch[1]);
+      addLikerButton(bar, permalink.mblogid, permalink.uid);
     });
   }
 

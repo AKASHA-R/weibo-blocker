@@ -14,8 +14,8 @@
       return 'ratelimited';
     }
     if (data && data.ok === 1) return 'ok';
-    // A.5 实测：已屏蔽 / 风控 的具体标志填这里
-    const msg = String((data && (data.msg || data.error)) || '');
+    // A.5 未采样，以下为未经验证的启发式猜测（真实响应字段名为 message，见 docs/observations.md A.5）
+    const msg = String((data && (data.message || data.msg || data.error)) || '');
     if (/已|already|重复/i.test(msg)) return 'already';
     if (/频繁|限制|验证|risk|abnormal/i.test(msg)) return 'ratelimited';
     return 'fail';
@@ -32,7 +32,8 @@
     const sleep = opts.sleep || core.sleep;
     const blockMs = opts.blockMs != null ? opts.blockMs : core.RATE.BLOCK_MS;
     const consecutiveFailAbort = opts.consecutiveFailAbort != null ? opts.consecutiveFailAbort : CONSECUTIVE_FAIL_ABORT;
-    const wl = whitelist || new Set();
+    if (!(whitelist instanceof Set)) throw new Error('blockWithWhitelist 需要一个有效的 whitelist Set，不能为空');
+    const wl = whitelist;
 
     let success = 0, skipped = 0, fail = 0, aborted = false, consecutiveFail = 0;
     const failedIds = [];

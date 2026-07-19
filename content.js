@@ -35,7 +35,7 @@
   const likerObs = new MutationObserver(() => {
     if (likerScheduled) return;
     likerScheduled = true;
-    setTimeout(() => { likerScheduled = false; try { WB.mountLikerButtons(); } catch (e) {} }, 500);
+    setTimeout(() => { likerScheduled = false; try { WB.mountLikerButtons(); } catch (e) { WB.warn && WB.warn('mountLikerButtons 执行失败', e); } }, 500);
   });
   likerObs.observe(document.body, { childList: true, subtree: true });
   WB.mountLikerButtons();

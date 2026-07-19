@@ -23,10 +23,11 @@ test('extractMyUid 主来源 $CONFIG.uid，且不等于目标 oid', () => {
   assert.strictEqual(extractMyUid(win, fakeDoc()), '1112222');
 });
 
-test('extractMyUid 主来源缺失时兜底 DOM，仍不误取 oid', () => {
+test('extractMyUid 主来源（$CONFIG.uid）缺失时返回 null，即便 DOM 里存在 /u/ 链接也不应被当成我的 UID（防止误取第三方 UID 建错白名单）', () => {
   const win = { $CONFIG: { oid: '9992222' } };  // 只有 oid（目标），没有 uid
+  // 页面上存在一个 /u/ 链接（可能是被查看博主本人、@提及第三方等），不应被当作"我的主页"链接兜底
   const doc = { querySelector: (s) => s.includes('/u/') ? { getAttribute: () => '/u/2222222' } : null };
-  assert.strictEqual(extractMyUid(win, doc), '2222222');
+  assert.strictEqual(extractMyUid(win, doc), null);
 });
 
 test('extractMyUid 全失败返回 null', () => {

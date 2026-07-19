@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { fetchPostLikers, extractMblogidFromPost, resolveNumericMid } = require('../likers.js');
+const { fetchPostLikers, extractMblogidFromPost, extractPostPermalink, resolveNumericMid } = require('../likers.js');
 const core = require('../core.js');
 
 test('extractMblogidFromPost 从永久链接 href 提取 base62 短码', () => {
@@ -61,6 +61,49 @@ test('extractMblogidFromPost 多个候选但去重后只有 1 个不同的 mblog
   } finally {
     core.warn = originalWarn;
   }
+});
+
+test('extractPostPermalink 从同一条永久链接里成对提取 uid 与 mblogid（回归：不再用两次独立 DOM 查询）', () => {
+  const node = {
+    querySelectorAll: () => [
+      { getAttribute: () => '//weibo.com/u/8100000005' },
+      { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+    ],
+  };
+  assert.deepStrictEqual(extractPostPermalink(node), { uid: '8100000005', mblogid: 'Qrs1DefGh' });
+});
+
+test('extractPostPermalink 找不到永久链接时返回 null', () => {
+  const node = { querySelectorAll: () => [{ getAttribute: () => '//weibo.com/u/8100000005' }] };
+  assert.strictEqual(extractPostPermalink(node), null);
+});
+
+test('extractPostPermalink 遇到多条不同候选（转发/引用博文场景）：取第一条的 uid+mblogid 配对，且打印警告', () => {
+  const originalWarn = core.warn;
+  const warnCalls = [];
+  core.warn = (...args) => { warnCalls.push(args); };
+  try {
+    const node = {
+      querySelectorAll: () => [
+        { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+        { getAttribute: () => 'https://weibo.com/1234567890/Qzy1AbCdE' },
+      ],
+    };
+    const result = extractPostPermalink(node);
+    assert.deepStrictEqual(result, { uid: '8100000005', mblogid: 'Qrs1DefGh' });
+    assert.strictEqual(warnCalls.length, 1);
+  } finally {
+    core.warn = originalWarn;
+  }
+});
+
+test('extractMblogidFromPost 是 extractPostPermalink 的薄包装，只返回 mblogid 字符串', () => {
+  const node = {
+    querySelectorAll: () => [
+      { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+    ],
+  };
+  assert.strictEqual(extractMblogidFromPost(node), 'Qrs1DefGh');
 });
 
 test('resolveNumericMid 按 mblogid 匹配返回数字 id', async () => {
