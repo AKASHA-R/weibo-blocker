@@ -42,6 +42,27 @@ test('extractMblogidFromPost 遇到多条候选永久链接（转发/引用博�
   }
 });
 
+test('extractMblogidFromPost 多个候选但去重后只有 1 个不同的 mblogid（同一博文被多个 <a> 引用）：不打印警告', () => {
+  const originalWarn = core.warn;
+  const warnCalls = [];
+  core.warn = (...args) => { warnCalls.push(args); };
+  try {
+    const node = {
+      // 模拟时间戳链接、"查看详情"链接、转发数链接都指向同一条博文自己的永久链接
+      querySelectorAll: () => [
+        { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+        { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+        { getAttribute: () => 'https://weibo.com/8100000005/Qrs1DefGh' },
+      ],
+    };
+    const mid = extractMblogidFromPost(node);
+    assert.strictEqual(mid, 'Qrs1DefGh');
+    assert.strictEqual(warnCalls.length, 0);
+  } finally {
+    core.warn = originalWarn;
+  }
+});
+
 test('resolveNumericMid 按 mblogid 匹配返回数字 id', async () => {
   const fakeGet = async () => ({
     data: { list: [

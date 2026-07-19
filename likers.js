@@ -14,11 +14,14 @@
       const m = href.match(PERMALINK_RE);
       if (m) candidates.push(m[1]);
     }
-    if (candidates.length > 1) {
-      // 转发/引用博文会在卡片内嵌入原博的永久链接，导致命中不止一条候选。
+    // 同一条博文的永久链接常被多个 <a>（时间戳链接、"查看详情"链接等）重复引用，
+    // 命中多条候选不代表歧义——只有候选去重后指向不同 mblogid，才是真正的转发/引用博文场景。
+    const uniqueCandidates = [...new Set(candidates)];
+    if (uniqueCandidates.length > 1) {
+      // 转发/引用博文会在卡片内嵌入原博的永久链接，导致命中不止一个不同的候选。
       // 没有真机 DOM 数据支撑"选哪条更对"，因此不改变现有的"取第一条"行为，
       // 只是把潜在的静默取错 mblogid 的风险变成可发现的信号。
-      core.warn(`extractMblogidFromPost: 检测到 ${candidates.length} 条候选永久链接，可能是转发/引用博文，已选取第一条，如遇拉黑错误请反馈`);
+      core.warn(`extractMblogidFromPost: 检测到 ${uniqueCandidates.length} 个不同的候选永久链接，可能是转发/引用博文，已选取第一条，如遇拉黑错误请反馈`);
     }
     return candidates.length ? candidates[0] : null;
   }
