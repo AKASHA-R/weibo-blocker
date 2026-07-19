@@ -14,7 +14,9 @@
       return 'ratelimited';
     }
     if (data && data.ok === 1) return 'ok';
-    // A.5 未采样，以下为未经验证的启发式猜测（真实响应字段名为 message，见 docs/observations.md A.5）
+    // A.5（filterUser 本身）未采样，已知/风控/失败的判据仍是未经验证的启发式猜测。
+    // message 字段名不是 A.5 实测得来的——是从同站 A.2/A.4 的兄弟接口错误响应（如
+    // {"ok":0,"message":"..."}）推断沿用；msg/error 保留作兜底，以防 filterUser 实际用别的字段名。
     const msg = String((data && (data.message || data.msg || data.error)) || '');
     if (/已|already|重复/i.test(msg)) return 'already';
     if (/频繁|限制|验证|risk|abnormal/i.test(msg)) return 'ratelimited';
