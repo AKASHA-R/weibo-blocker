@@ -239,6 +239,23 @@
     return Math.min(resolved, core.LIMITS.LIKERS_HARD_MAX);
   }
 
+  // 拉黑前人工审核：ids 是本次抓取到的候选全量，whitelist 在这里被排除掉
+  // （"已在白名单里就不需要呈现给用户"）；labels 是可选的 uid→显示名 Map，
+  // 来自 paginate() 的 spec.label（目前只有 following 列表有，postLikers 没有，
+  // 见 core.js 里 API_SPEC.postLikers 的注释）。缺显示名时 label 留空字符串，
+  // 由渲染层（showBlockReviewModal）回退展示 "UID: {uid}"。
+  function buildReviewList(ids, whitelist, labels) {
+    const lbl = labels || new Map();
+    return ids
+      .filter((id) => !whitelist.has(id))
+      .map((id) => ({ uid: id, label: lbl.get(id) || '' }));
+  }
+
+  // 从审核名单里手动移除一个人（用户在弹窗里点"移除"），返回新数组，不修改入参。
+  function removeFromReviewList(list, uid) {
+    return list.filter((c) => c.uid !== uid);
+  }
+
   function addLikerButton(container, mblogid, ownerUid) {
     if (!container || container.dataset.wbLiker) return;
     container.dataset.wbLiker = '1';
@@ -268,7 +285,8 @@
     });
   }
 
-  const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax };
+  const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
+    buildReviewList, removeFromReviewList };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
