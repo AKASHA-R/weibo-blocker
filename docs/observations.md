@@ -21,6 +21,10 @@
 - 置信度：高
 - 兜底方案：`$CONFIG.uid` 缺失时用右上角"我的主页"链接的 `href` 正则提取
 
+**2026-07-20 真机实测发现（执行环境坑，不是数据本身错）**：以上 `$CONFIG.uid` 是在页面主世界（DevTools Console 默认执行环境）里验证的。真正作为 content script 注入运行时（`content_scripts[0]`，默认隔离世界/isolated world），`typeof window.$CONFIG === 'undefined'`——content script 与页面主世界是两个独立的 JS 环境，不共享全局变量，只共享 DOM。同一账号同一页面对比实测：主世界 `typeof window.$CONFIG` 为 `object`、`window.$CONFIG.uid` 为 `'8100000001'`；隔离世界（content script 里跑 `WB.extractMyUid()`）读到 `undefined`。
+
+修复方式：新增 `config-bridge.js`，在 `manifest.json` 里以独立的 `content_scripts` 条目、`"world": "MAIN"`、`"run_at": "document_start"` 注入页面主世界，读到 `$CONFIG.uid` 后转写到 `document.documentElement` 的 `data-wb-my-uid` 属性上；`uid.js` 的 `extractMyUid()` 在隔离世界里读不到 `window.$CONFIG` 时，改为读这个属性兜底（数据源头仍是同一个 `$CONFIG.uid`，不是猜测性的 DOM 选择器）。**以后任何"简化"改动如果把 `extractMyUid` 改回直接读 `window.$CONFIG` 且去掉这个 DOM 兜底，会在真实安装环境下 100% 复现"无法获取我的 UID"故障——不要在没有真机验证的情况下删掉这条兜底路径。**
+
 **重要发现（推翻历史假设）**：`$CONFIG.oid` 和 `$CONFIG.page_id` 在当前前端下**恒为 `undefined`**——不管是在自己主页还是在别人主页上都是 `undefined`。历史版本"目标 UID 取自 `$CONFIG.oid`"这条路径在当前前端已经失效，但 `extractTargetUid()` 的**第一优先级**（`location.pathname` 正则匹配 `/u/(\d{7,12})/`）仍然可靠命中，未受影响——这也是为什么"目标 UID 逻辑不用改"这个前提依然成立（第一优先级顶住了，没走到失效的 `$CONFIG.oid` 分支）。
 
 ## A.2 关注列表接口（following）
@@ -41,6 +45,8 @@
 - 第 2 页结果：JSON 正常返回，20 条，与第 1 页完全不同的用户（用 `page=2` 验证；`cursor=20` 请求则返回与 `cursor=0` 相同的第1页内容，证明 cursor 无效）
 - **可实际翻到的最大数量 vs 自报总数**：目标 `uid=8100000005`（`total_number` 自报 **568**），实测翻到 **page=10（累计 199 人**，因 page5 只返回 19 条），**page=11 返回空**。即非本人访问该接口最多翻约 **200 条 / 10 页**，无论 `total_number` 报多大。
 - **结论：命中 §3 哪个假设**：**H1（字段/机制没有真正生效）+ H4（平台硬限制）组合**——历史代码用 `cursor` 循环推进分页，但 `cursor` 从一开始就不是这个接口真正认的分页方式（H1）；即便改用真正生效的 `page` 参数，非本人访问依然在约 200 条处被平台硬性截断（H4）。**这才是"只抓到 ~20 个用户"的根本原因**：老代码的分页机制本身就没有生效过，不是"差一点点没翻够"，是"翻页这个动作从来没有真正推进过"。
+
+**2026-07-20 真机实测新发现：目标账号隐私限制（H5）**——目标 `uid=8100000007`，第 1 页请求 `page=1` 直接返回 `HTTP 200` + `{"ok":0,"msg":"博主设置仅针对粉丝展示全部关注","relation_display":1,"error_type":"none"}`，**不是** `{users:[...], total_number:N}` 的正常列表形状，`resp.users`/`resp.total_number` 均为 `undefined`。这与前面 H4 平台墙（翻到约 200 条后页面开始返回空数组）是两种不同的失败模式：H4 是"能拿到部分数据，翻到一定深度后到顶"，H5 是"从第一页就完全拿不到，返回的是一个错误负载而不是列表"。**修复前**：`paginate()` 把 `resp.users` 取不到统一按空数组处理，导致 H5 场景被静默当成"该页返回空"→`endReason=exhausted, ids=[]`，UI 显示"完成：成功0/跳过0/失败0"这种误导性的假成功，实际是"根本没能读到 TA 的关注列表"。**修复后**：`weiboGet()` 检测到 `json.ok === 0` 时直接抛错（用 `json.msg` 作为错误信息），`paginate()`/`buildMyWhitelist()` 均不再吞掉这类接口级错误，UI 会显示真实的错误原因（如"❌ 博主设置仅针对粉丝展示全部关注"）。**以后任何改动如果把这个 `ok===0` 检测从 `weiboGet()` 里删掉，H5 这类场景会重新变成静默假成功——不要在没有新证据的情况下移除。**
 
 **粉丝墙观测（followers，佐证 §2 砍拉黑粉丝）**：
 - `GET https://weibo.com/ajax/friendships/followers?uid={oid}&count=20&page=1` → **HTTP 404**，`{"ok":0,"message":"你访问的地址不存在"}`

@@ -33,3 +33,26 @@ test('extractMyUid 主来源（$CONFIG.uid）缺失时返回 null，即便 DOM �
 test('extractMyUid 全失败返回 null', () => {
   assert.strictEqual(extractMyUid({}, { querySelector: () => null }), null);
 });
+
+function fakeDocWithBridgeAttr(attrValue) {
+  return {
+    documentElement: {
+      getAttribute: (name) => (name === 'data-wb-my-uid' ? attrValue : null),
+    },
+  };
+}
+
+test('extractMyUid：隔离世界下 window.$CONFIG 不可见时，从 config-bridge.js 转写的 data-wb-my-uid 属性兜底取值（2026-07-20 真机实测）', () => {
+  const win = {}; // 隔离世界下 window.$CONFIG === undefined
+  assert.strictEqual(extractMyUid(win, fakeDocWithBridgeAttr('8100000001')), '8100000001');
+});
+
+test('extractMyUid：DOM 兜底属性格式不合法（非 7-12 位纯数字）时仍返回 null', () => {
+  const win = {};
+  assert.strictEqual(extractMyUid(win, fakeDocWithBridgeAttr('not-a-uid')), null);
+});
+
+test('extractMyUid：$CONFIG.uid 命中时优先于 DOM 兜底属性', () => {
+  const win = { $CONFIG: { uid: '1112222' } };
+  assert.strictEqual(extractMyUid(win, fakeDocWithBridgeAttr('9999999999')), '1112222');
+});

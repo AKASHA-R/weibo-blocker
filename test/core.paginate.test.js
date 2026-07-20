@@ -156,6 +156,43 @@ test('weiboPost 遇到非2xx HTTP状态必须抛错，即便body是合法JSON（
   }
 });
 
+test('weiboGet 遇到 HTTP 200 但 body 是 {ok:0} 的接口级错误必须抛错，不能当空列表吞掉（回归：2026-07-20 真机实测「目标账号仅粉丝可见关注列表」场景，此前被 paginate 静默当成「TA 没有关注任何人」）', async () => {
+  const { weiboGet } = require('../core.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ ok: 0, msg: '博主设置仅针对粉丝展示全部关注', relation_display: 1, error_type: 'none' }),
+  });
+  try {
+    await assert.rejects(() => weiboGet('/ajax/friendships/friends?uid=8100000007&count=20&page=1'), /仅针对粉丝展示/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('weiboGet 遇到正常 {ok:1, ...} 响应不受影响，原样返回解析后的 JSON', async () => {
+  const { weiboGet } = require('../core.js');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ ok: 1, users: [{ id: 1 }], total_number: 1 }),
+  });
+  try {
+    const json = await weiboGet('/ajax/whatever');
+    assert.strictEqual(json.ok, 1);
+    assert.strictEqual(json.users.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('paginate 遇到 fetchJson 抛错（接口级错误）必须原样往上抛，不能吞掉后当空列表返回', async () => {
+  const errorFetch = async () => { throw new Error('博主设置仅针对粉丝展示全部关注'); };
+  await assert.rejects(() => paginate(pageSpec, { fetchJson: errorFetch }), /仅针对粉丝展示/);
+});
+
 // ── paginate 绝对页数硬顶回归测试 ────────────────────────────
 
 test('paginate 达到硬性页数上限时强制终止（endReason=hardcap），防止服务端异常数据导致无限翻页', async () => {

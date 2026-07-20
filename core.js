@@ -49,12 +49,24 @@
       warn('weiboGet HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
       throw new Error(`接口返回 HTTP ${res.status}`);
     }
+    let json;
     try {
-      return JSON.parse(text);
+      json = JSON.parse(text);
     } catch (e) {
       warn('weiboGet 非JSON（HTML回退？）', path, 'first200:', text.slice(0, 200));
       throw new Error('接口返回非JSON，可能未登录或被限流');
     }
+    // 2026-07-20 真机实测发现：目标账号设置"仅粉丝可见完整关注列表"时，
+    // /ajax/friendships/friends 返回 HTTP 200，但 body 是 {ok:0, msg:"...", ...}，
+    // 不是 {users:[...], total_number:N} 的正常列表形状。paginate() 原先把 resp.users
+    // 取不到时一律当"空列表"处理，导致这种权限错误被静默吞掉、UI 显示"完成：成功0"
+    // 这种具有误导性的假成功（详见 docs/observations.md A.2）。ok===0 是明确的接口级错误，
+    // 必须在这里就抛出，不能留给上层当空列表处理。
+    if (json && json.ok === 0) {
+      warn('weiboGet 接口级错误（ok:0）', path, 'msg:', json.msg);
+      throw new Error(json.msg || '接口返回错误（ok:0）');
+    }
+    return json;
   }
 
   async function weiboPost(path, bodyObj) {
