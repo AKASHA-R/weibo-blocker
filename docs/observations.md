@@ -72,6 +72,8 @@
 - **可实际翻到的最大数量 vs 自报总数**：422 赞的帖子，翻到 **page=10（累计 200 人**，10 页均整 20 条），**page=11 返回空**——与 following 一模一样的约 200 条 / 10 页平台墙，**证明点赞者列表对非本人同样受此限制**
 - **结论：命中 §3/§5 哪个假设**：**H1（spec 猜测的 `attitude=heart` 参数完全错误，真参数靠反查前端 bundle 才拿到）+ H4（平台硬限制，约 200 条 / 10 页，量级与 following 完全一致）**
 
+**显示名字段（screen_name）未实测确认**：A.2 已确认 `following` 列表 `resp.users[].screen_name` 存在且可用（见上文"首个用户 `id=3100000010 screen_name=示例用户一`"）；本节 `postLikers` 的 `resp.data[].user` 是否同样带 `screen_name` **未经真机验证**（当前只确认了 `.user.id`/`.user.idstr`），`core.js` 的 `API_SPEC.postLikers` 因此不定义 `label`。若要给拉黑点赞者的审核名单也加显示名，需按本文件既有方法（DevTools Console 实测 → 用户粘贴结果 → 回填本文件）验证 `screen_name` 字段后再改代码，不能直接抄 `following` 的假设。
+
 ## A.4 评论点赞者接口（comment likers）—— 已确认不存在，功能已从范围移除
 
 - 需要的 ID（评论 id/cid）及来源：`GET /ajax/statuses/buildComments?is_reload=1&id={postNumericMid}&is_show_bulletin=2&is_mix=0&max_id=0&count=20&fetch_level=0&locale=zh-CN`，列表路径 `resp.data`，每条评论含 `id`/`idstr`/`like_counts` 等字段

@@ -219,3 +219,33 @@ test('paginate 达到硬性页数上限时强制终止（endReason=hardcap），
     core.LIMITS.PAGINATE_HARD_PAGE_CAP = originalCap;
   }
 });
+
+// ── labels（显示名）收集回归测试 ────────────────────────────
+
+test('paginate 在 spec.label 存在时收集 uid→显示名 的 labels Map（用于拉黑前人工审核名单展示）', async () => {
+  const fetchWithNames = async (url) => {
+    const page = Number(new URL('https://x.com' + url).searchParams.get('page'));
+    if (page > 1) return { data: { users: [], total_number: 2 } };
+    return { data: { users: [{ id: 1, screen_name: '张三' }, { id: 2, screen_name: '' }], total_number: 2 } };
+  };
+  const specWithLabel = { ...pageSpec, label: (u) => u.screen_name || '' };
+  const res = await paginate(specWithLabel, { fetchJson: fetchWithNames });
+  assert.strictEqual(res.labels.get('1'), '张三');
+  assert.strictEqual(res.labels.has('2'), false); // 空字符串显示名不写入，调用方回退展示 UID
+});
+
+test('paginate 在 spec 未定义 label 时仍返回空的 labels Map（向后兼容，不因缺失 label 崩溃）', async () => {
+  const res = await paginate(pageSpec, { fetchJson: makePageFetcher(3) });
+  assert.ok(res.labels instanceof Map);
+  assert.strictEqual(res.labels.size, 0);
+});
+
+test('API_SPEC.following.label 读取 screen_name 作为显示名（字段来自 docs/observations.md A.2 实测）', () => {
+  const spec = require('../core.js').API_SPEC.following;
+  assert.strictEqual(spec.label({ id: 1, screen_name: '示例用户一' }), '示例用户一');
+});
+
+test('API_SPEC.postLikers 不应定义 label（user.screen_name 字段未经真机实测确认，禁止凭空假设，见 docs/observations.md A.3 附注）', () => {
+  const spec = require('../core.js').API_SPEC.postLikers;
+  assert.strictEqual(spec.label, undefined);
+});

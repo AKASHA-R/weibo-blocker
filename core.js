@@ -103,6 +103,7 @@
       initial: 1,
       list: (r) => (r && r.users) || [],           // 响应是扁平结构，实测 r.data 恒为 undefined
       uid: (u) => u.id,
+      label: (u) => u.screen_name || '',            // 显示名，字段来自 docs/observations.md A.2 实测（resp.users[].screen_name）
       total: (r) => r && r.total_number,
       next: () => null,                             // page 模式不使用；cursor 字段虽存在于响应但服务端不认输入
     },
@@ -115,6 +116,8 @@
       uid: (u) => u.user.id,                         // 每条记录的 uid 恒嵌在 .user 下
       total: (r) => r && r.total_number,
       next: () => null,
+      // 无 label：resp.data[].user.screen_name 是否存在未经真机实测确认（见 docs/observations.md A.3 附注），
+      // 按铁律不凭空假设，拉黑点赞者的审核弹窗对这份名单只展示 UID + 主页链接。
     },
     // commentLikers 已砍：/ajax/comments/attitudes、/ajax/comments/likeShow、/ajax/comments/like
     // 实测均 404，前端 bundle 亦无任何调用点，见 docs/observations.md A.4。
@@ -124,6 +127,7 @@
     const { onProgress, shouldStop, max = Infinity } = opts;
     const doFetch = opts.fetchJson || weiboGet;
     const ids = [];
+    const labels = new Map();
     const seen = new Set();
     let pointer = spec.initial;
     let total = null;
@@ -140,7 +144,13 @@
       let addedThisPage = 0;
       for (const u of users) {
         const id = normalizeUid(spec.uid(u));
-        if (id && !seen.has(id)) { seen.add(id); ids.push(id); addedThisPage++; }
+        if (id && !seen.has(id)) {
+          seen.add(id); ids.push(id); addedThisPage++;
+          if (spec.label) {
+            const lbl = spec.label(u);
+            if (lbl) labels.set(id, lbl);
+          }
+        }
         if (ids.length >= max) break;
       }
       pages++;
@@ -166,7 +176,7 @@
 
     const reachedWall = endReason === 'exhausted' && total != null && ids.length < total;
     if (reachedWall) log(`已达平台可翻上限 ${ids.length}，total 自报 ${total}`);
-    return { ids, total, pages, endReason, reachedWall };
+    return { ids, total, pages, endReason, reachedWall, labels };
   }
 
   const api = { RATE, LIMITS, sleep, getXsrfToken, normalizeUid, log, warn,
