@@ -17,6 +17,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 
 - **`blocker.js` 的 `already`/`ratelimited` 判据是未经真实数据验证的启发式正则**——用户主动选择跳过了对拉黑接口真实响应的采样（涉及不可逆操作）。`CONSECUTIVE_FAIL_ABORT`（连续失败退避）是对这个风险的兜底，不是完整方案。若拿到真实采样数据，回填 `docs/observations.md` A.5 再校准正则。
 - **整个 UI/DOM 层从未做过真机验证**——所有涉及真实登录会话的验收步骤全程跳过。改动 DOM 选择器（`extractPostPermalink`、`mountLikerButtons` 等）前，先确认能拿到真实浏览器环境测试，别裸改。
+- **`showBlockReviewModal` 拉黑审核弹窗（2026-07-20 新增）同样未经真机验证**——弹窗渲染、"移除"交互、"确认拉黑"/"取消"按钮的完整点击路径全靠 `docs/superpowers/plans/2026-07-20-block-review-confirmation.md` 里 Task 4/5/6 的手动验收清单跑通，别假设它能正常工作。点赞拉黑名单（`API_SPEC.postLikers`）没有显示名，只展示 UID——`resp.data[].user.screen_name` 字段是否存在未经实测确认（见 `docs/observations.md` A.3 附注），不要凭空给它加 `label`。
 
 ## 常用命令
 
