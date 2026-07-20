@@ -114,20 +114,23 @@
         });
 
         status.textContent = '抓取 TA 的关注列表…';
-        const { ids } = await WB.paginate(WB.API_SPEC.following, {
+        const { ids, labels } = await WB.paginate(WB.API_SPEC.following, {
           arg: targetUid, shouldStop: () => stopFlag,
           onProgress: (n, t) => { status.textContent = `抓取 TA 的关注… ${n}/${t ?? '?'}`; },
         });
 
-        const toBlock = ids.filter((id) => !whitelist.has(id));
-        if (toBlock.length > WB.LIMITS.BLOCK_WARN_THRESHOLD) {
-          if (!confirm(`将拉黑约 ${toBlock.length} 人（已排除你已关注的 ${ids.length - toBlock.length} 人）。数量较大，建议分批。继续？`)) {
-            status.textContent = '已取消'; setRunning(false); return;
-          }
+        const reviewList = buildReviewList(ids, whitelist, labels);
+        if (reviewList.length === 0) {
+          status.textContent = `没有需要拉黑的对象（TA 的关注 ${ids.length} 人均已在白名单）`;
+          setRunning(false); return;
         }
 
-        status.textContent = `开始拉黑 ${toBlock.length} 人（已跳过白名单 ${ids.length - toBlock.length}）…`;
-        const r = await WB.blockWithWhitelist(ids, whitelist, {
+        status.textContent = `已排除白名单 ${ids.length - reviewList.length} 人，等待人工审核 ${reviewList.length} 人…`;
+        const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList);
+        if (!confirmed) { status.textContent = '已取消'; setRunning(false); return; }
+
+        status.textContent = `开始拉黑 ${finalIds.length} 人…`;
+        const r = await WB.blockWithWhitelist(finalIds, whitelist, {
           shouldStop: () => stopFlag,
           onProgress: (done, tot, s, skip, f) => {
             progressBar.style.width = `${(done / tot) * 100}%`;
