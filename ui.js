@@ -256,6 +256,105 @@
     return list.filter((c) => c.uid !== uid);
   }
 
+  const REVIEW_ROW_STYLE = ['display:flex', 'align-items:center', 'justify-content:space-between',
+    'padding:6px 4px', 'border-bottom:1px solid #f0f0f0', 'font-size:13px'].join(';');
+
+  // 拉黑前的人工审核弹窗：展示 candidates（调用方已排除白名单），用户可逐条"移除"，
+  // 点"确认拉黑"时 resolve 用户最终保留的 uid 列表；点"取消"或✕一律 resolve confirmed:false，
+  // 调用方必须整体中止，不能只拉黑一部分。
+  function showBlockReviewModal(candidates) {
+    return new Promise((resolve) => {
+      let list = candidates.slice();
+      let settled = false;
+      function settle(result) {
+        if (settled) return;
+        settled = true;
+        overlay.remove();
+        resolve(result);
+      }
+
+      const overlay = document.createElement('div');
+      overlay.id = 'wb-review-overlay';
+      overlay.style.cssText = ['position:fixed', 'inset:0', 'z-index:100000', 'background:rgba(0,0,0,.4)',
+        'display:flex', 'align-items:center', 'justify-content:center'].join(';');
+
+      const modal = document.createElement('div');
+      modal.style.cssText = ['width:360px', 'max-height:70vh', 'display:flex', 'flex-direction:column',
+        'background:#fff', 'border-radius:10px', 'box-shadow:0 8px 30px rgba(0,0,0,.25)',
+        'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif',
+        'font-size:13px', 'color:#333'].join(';');
+
+      const header = document.createElement('div');
+      header.style.cssText = ['display:flex', 'justify-content:space-between', 'align-items:center',
+        'padding:12px 14px', 'border-bottom:1px solid #eee', 'font-weight:600', 'font-size:14px'].join(';');
+      const title = document.createElement('span');
+      const closeBtn = document.createElement('button');
+      closeBtn.textContent = '✕';
+      closeBtn.style.cssText = 'border:none;background:none;cursor:pointer;font-size:15px;color:#888;padding:0;line-height:1;';
+      closeBtn.addEventListener('click', () => settle({ confirmed: false, ids: [] }));
+      header.append(title, closeBtn);
+
+      const warnEl = document.createElement('div');
+      warnEl.style.cssText = 'padding:8px 14px;background:#fff7e6;color:#996a13;font-size:12px;display:none;';
+      if (candidates.length > core.LIMITS.BLOCK_WARN_THRESHOLD) {
+        warnEl.textContent = `数量较大（${candidates.length}），建议分批处理。`;
+        warnEl.style.display = 'block';
+      }
+
+      const listEl = document.createElement('div');
+      listEl.style.cssText = 'overflow-y:auto;flex:1;padding:4px 14px;';
+
+      const footer = document.createElement('div');
+      footer.style.cssText = ['display:flex', 'gap:8px', 'padding:12px 14px', 'border-top:1px solid #eee'].join(';');
+      const cancelBtn = document.createElement('button');
+      cancelBtn.textContent = '取消';
+      cancelBtn.style.cssText = ['flex:1', 'background:#999', 'color:#fff', 'border:none', 'border-radius:6px',
+        'padding:9px 0', 'cursor:pointer', 'font-size:13px', 'font-weight:600'].join(';');
+      cancelBtn.addEventListener('click', () => settle({ confirmed: false, ids: [] }));
+      const confirmBtn = document.createElement('button');
+      confirmBtn.style.cssText = ['flex:1', 'background:#e6162d', 'color:#fff', 'border:none', 'border-radius:6px',
+        'padding:9px 0', 'cursor:pointer', 'font-size:13px', 'font-weight:600'].join(';');
+      confirmBtn.addEventListener('click', () => settle({ confirmed: true, ids: list.map((c) => c.uid) }));
+      footer.append(cancelBtn, confirmBtn);
+
+      function render() {
+        title.textContent = `确认拉黑名单（${list.length} 人）`;
+        listEl.innerHTML = '';
+        if (list.length === 0) {
+          const empty = document.createElement('div');
+          empty.style.cssText = 'padding:16px 0;color:#999;text-align:center;';
+          empty.textContent = '名单已清空，没有需要拉黑的对象';
+          listEl.appendChild(empty);
+        }
+        list.forEach((c) => {
+          const row = document.createElement('div');
+          row.style.cssText = REVIEW_ROW_STYLE;
+          const nameEl = document.createElement('span');
+          nameEl.textContent = c.label || `UID: ${c.uid}`;
+          nameEl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;margin-right:8px;';
+          const removeBtn = document.createElement('button');
+          removeBtn.textContent = '移除';
+          removeBtn.style.cssText = 'border:1px solid #ddd;background:#fff;color:#888;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:12px;flex-shrink:0;';
+          removeBtn.addEventListener('click', () => {
+            list = removeFromReviewList(list, c.uid);
+            render();
+          });
+          row.append(nameEl, removeBtn);
+          listEl.appendChild(row);
+        });
+        confirmBtn.textContent = list.length > 0 ? `确认拉黑（${list.length}）` : '无可拉黑对象';
+        confirmBtn.disabled = list.length === 0;
+        confirmBtn.style.opacity = list.length === 0 ? '0.5' : '1';
+        confirmBtn.style.cursor = list.length === 0 ? 'not-allowed' : 'pointer';
+      }
+
+      render();
+      modal.append(header, warnEl, listEl, footer);
+      overlay.appendChild(modal);
+      document.body.appendChild(overlay);
+    });
+  }
+
   function addLikerButton(container, mblogid, ownerUid) {
     if (!container || container.dataset.wbLiker) return;
     container.dataset.wbLiker = '1';
@@ -286,7 +385,7 @@
   }
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
-    buildReviewList, removeFromReviewList };
+    buildReviewList, removeFromReviewList, showBlockReviewModal };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
