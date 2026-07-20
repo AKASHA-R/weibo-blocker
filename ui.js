@@ -163,7 +163,7 @@
     document.body.appendChild(panel);
   }
 
-  // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 显示总数 → 确认 → 白名单拉黑 ──
+  // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 人工审核确认 → 白名单拉黑 ──
   async function runLikerBlock(mblogid, ownerUid, sink, runOpts = {}) {
     let stopFlag = false;
     const stopHint = sink.attachStop ? sink.attachStop(() => { stopFlag = true; }) : null;
@@ -183,20 +183,25 @@
       });
 
       sink.set('抓取点赞者名单…');
-      const { ids, total, reachedWall } = await WB.fetchPostLikers(numericMid, {
+      const { ids, total, reachedWall, labels } = await WB.fetchPostLikers(numericMid, {
         max: runOpts.max,
         shouldStop: () => stopFlag,
         onProgress: (n, t) => sink.set(`抓取点赞者… ${n}/${t ?? '?'}`),
       });
 
-      const toBlock = ids.filter((x) => !whitelist.has(x));
+      const reviewList = buildReviewList(ids, whitelist, labels);
       const wallNote = reachedWall ? `（受平台限制，仅抓到前 ${ids.length}，自报 ${total}）` : '';
-      const ok = confirm(`共抓取到 ${ids.length} 名点赞者${wallNote}。\n将拉黑 ${toBlock.length} 人（跳过你已关注的 ${ids.length - toBlock.length} 人）。\n继续拉黑？`);
-      if (!ok) { sink.set('已取消（仅抓取，未拉黑）'); return; }
-      if (toBlock.length > WB.LIMITS.BLOCK_WARN_THRESHOLD &&
-          !confirm(`数量较大（${toBlock.length}），建议分批。仍要继续？`)) { sink.set('已取消'); return; }
+      if (reviewList.length === 0) {
+        sink.set(`共抓取到 ${ids.length} 名点赞者${wallNote}，均已在白名单，没有需要拉黑的对象`);
+        return;
+      }
 
-      const r = await WB.blockWithWhitelist(ids, whitelist, {
+      sink.set(`共抓取到 ${ids.length} 名点赞者${wallNote}，已排除白名单 ${ids.length - reviewList.length} 人，等待人工审核 ${reviewList.length} 人…`);
+      const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList);
+      if (!confirmed) { sink.set('已取消（仅抓取，未拉黑）'); return; }
+
+      sink.set(`开始拉黑 ${finalIds.length} 人…`);
+      const r = await WB.blockWithWhitelist(finalIds, whitelist, {
         shouldStop: () => stopFlag,
         onProgress: (done, tot, s, skip, f) => sink.set(`拉黑中 ${done}/${tot}｜成功 ${s} 跳过 ${skip} 失败 ${f}`),
       });
