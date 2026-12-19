@@ -74,3 +74,43 @@ test('removeFromReviewList 不修改原数组（纯函数）', () => {
   removeFromReviewList(list, '1');
   assert.strictEqual(list.length, 2);
 });
+
+// ── 2026-12-18：提速 + 抓全 + 昵称主页（设计见 docs/superpowers/plans/2026-12-18-speed-completeness-namepage.md）──
+const { normalizeSpeed, describeBlockResult } = require('../ui.js');
+
+test('buildReviewList 第 4 参数 blocked：此前已由插件拉黑过的人不再进审核名单', () => {
+  const result = buildReviewList(['1', '2', '3'], new Set(['1']), new Map(), new Set(['3']));
+  assert.deepStrictEqual(result.map((c) => c.uid), ['2']);
+});
+
+test('buildReviewList 不传 blocked 时行为不变（向后兼容）', () => {
+  const result = buildReviewList(['1', '2'], new Set());
+  assert.deepStrictEqual(result.map((c) => c.uid), ['1', '2']);
+});
+
+test('normalizeSpeed 只接受 safe/normal/fast，其余回落 normal', () => {
+  assert.strictEqual(normalizeSpeed('safe'), 'safe');
+  assert.strictEqual(normalizeSpeed('fast'), 'fast');
+  assert.strictEqual(normalizeSpeed('normal'), 'normal');
+  assert.strictEqual(normalizeSpeed(undefined), 'normal');
+  assert.strictEqual(normalizeSpeed('turbo'), 'normal');
+});
+
+test('describeBlockResult 正常完成：报告成功/已拉黑过/跳过/失败', () => {
+  const s = describeBlockResult({ success: 5, already: 2, skipped: 1, fail: 0, aborted: false, remaining: [] });
+  assert.match(s, /完成/);
+  assert.match(s, /成功 5/);
+  assert.match(s, /其中原本已拉黑 2/);
+  assert.match(s, /跳过（已关注）1/);
+});
+
+test('describeBlockResult 限流放弃：说明原因并报告剩余未拉黑人数', () => {
+  const s = describeBlockResult({ success: 3, already: 0, skipped: 0, fail: 0, aborted: true, abortReason: 'ratelimited', remaining: ['a', 'b'] });
+  assert.match(s, /限流/);
+  assert.match(s, /剩余 2 人未拉黑/);
+});
+
+test('describeBlockResult 连续失败 / 用户中断 各有对应说明', () => {
+  assert.match(describeBlockResult({ success: 0, already: 0, skipped: 0, fail: 3, aborted: true, abortReason: 'fails', remaining: ['x'] }), /连续失败/);
+  assert.match(describeBlockResult({ success: 1, already: 0, skipped: 0, fail: 0, aborted: true, abortReason: 'stopped', remaining: [] }), /已中断/);
+});

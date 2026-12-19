@@ -11,12 +11,64 @@
       'display:block', 'margin-bottom:8px'].join(';');
   }
 
-  const SKIP_PATHS = /^\/(hot|search|discover|notifications|messages|setting)/;
+  // 个人主页判定交给 uid.js 的 parseProfilePath：/u/数字、/n/昵称、个性域名三种都算（A.6.1）。
+  // 旧版"非黑名单路径即主页"的判法会在 /n/昵称 页挂面板却拿不到 uid，表现为"识别不出来"。
   function isProfilePage() {
-    const p = location.pathname;
-    if (p === '/') return false;
-    if (SKIP_PATHS.test(p)) return false;
-    return true;
+    return !!(WB.parseProfilePath && WB.parseProfilePath(location.pathname));
+  }
+
+  // ── 速度档位（拉黑并发度，见 core.SPEED_PRESETS；A.6.5 实测 POST 4 并发无 418）──
+  const SPEED_KEY = 'wb_speed';
+  const SPEED_LABELS = { safe: '稳妥', normal: '标准', fast: '极速' };
+  function normalizeSpeed(raw) {
+    return Object.prototype.hasOwnProperty.call(SPEED_LABELS, raw) ? raw : 'normal';
+  }
+  function loadSpeed() {
+    return new Promise((resolve) => {
+      try { chrome.storage.local.get(SPEED_KEY, (o) => resolve(normalizeSpeed(o && o[SPEED_KEY]))); }
+      catch (e) { resolve('normal'); }
+    });
+  }
+  function saveSpeed(speed) {
+    try { chrome.storage.local.set({ [SPEED_KEY]: normalizeSpeed(speed) }); } catch (e) {}
+  }
+
+  // 拉黑结果 → 一句给用户看的总结（纯函数，便于单测）
+  const ABORT_TEXT = {
+    ratelimited: '（触发微博限流，多次冷却仍未恢复，已停止）',
+    fails: '（连续失败，疑似被风控，已主动停止）',
+    stopped: '（已中断）',
+  };
+  function describeBlockResult(r) {
+    const head = r.aborted ? '⚠️ 未全部完成' : '✅ 完成';
+    let s = `${head}：成功 ${r.success}`;
+    if (r.already) s += `（其中原本已拉黑 ${r.already}）`;
+    s += `，跳过（已关注）${r.skipped}，失败 ${r.fail}`;
+    if (r.aborted) s += ABORT_TEXT[r.abortReason] || '（已停止）';
+    const left = (r.remaining || []).length;
+    if (left) s += `，剩余 ${left} 人未拉黑，可稍后重新运行（已拉黑的会自动跳过）`;
+    return s;
+  }
+
+  function cooldownText(ms, nth) {
+    return `触发微博限流（第 ${nth} 次），冷却 ${Math.round(ms / 1000)} 秒后自动继续，自动降速…`;
+  }
+
+  async function loadBlockedSafe(myUid) {
+    try { return WB.getBlockedCache ? await WB.getBlockedCache(myUid) : new Set(); }
+    catch (e) { WB.warn && WB.warn('读取已拉黑记录失败', e); return new Set(); }
+  }
+  async function saveBlockedSafe(myUid, ids) {
+    try { if (WB.addToBlockedCache && ids && ids.length) await WB.addToBlockedCache(myUid, ids); }
+    catch (e) { WB.warn && WB.warn('写入已拉黑记录失败', e); }
+  }
+
+  // 抓取结果的补充说明：平台墙、限流截断
+  function fetchNote(res) {
+    const notes = [];
+    if (res.endReason === 'ratelimited') notes.push(`抓取中途触发限流，只拿到 ${res.ids.length} 人`);
+    if (res.reachedWall && res.total != null) notes.push(`平台只开放 ${res.ids.length}/${res.total}（墙/博主自保护，官方页面同样看不到）`);
+    return notes.length ? `（${notes.join('；')}）` : '';
   }
 
   function mountPanel() {
@@ -44,6 +96,25 @@
     const bodyEl = document.createElement('div');
     bodyEl.style.cssText = 'padding:12px;';
 
+    // 目标身份行：点击后经 profile/info 解析，显示 @昵称 让用户确认没认错人
+    const targetLine = document.createElement('div');
+    targetLine.style.cssText = 'font-size:12px;color:#666;margin-bottom:8px;word-break:break-all;';
+    const pp = WB.parseProfilePath(location.pathname);
+    targetLine.textContent = pp ? (pp.kind === 'uid' ? `目标 UID：${pp.value}` : `目标：@${pp.value}（点击后解析）`) : '';
+
+    const speedRow = document.createElement('label');
+    speedRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#666;margin-bottom:8px;';
+    speedRow.textContent = '拉黑速度';
+    const speedSel = document.createElement('select');
+    speedSel.style.cssText = 'font-size:12px;padding:2px 4px;';
+    for (const k of Object.keys(SPEED_LABELS)) {
+      const o = document.createElement('option'); o.value = k; o.textContent = SPEED_LABELS[k]; speedSel.appendChild(o);
+    }
+    speedSel.value = 'normal';
+    loadSpeed().then((s) => { speedSel.value = s; });
+    speedSel.addEventListener('change', () => saveSpeed(speedSel.value));
+    speedRow.appendChild(speedSel);
+
     const btnFollow = document.createElement('button');
     btnFollow.textContent = '屏蔽 TA 的所有关注';
     btnFollow.style.cssText = makeButtonStyle('#ff8140');
@@ -65,7 +136,7 @@
     progressBar.style.cssText = 'height:100%;width:0%;background:#e6162d;transition:width .2s;';
     progressWrap.appendChild(progressBar);
 
-    bodyEl.append(btnFollow, btnRefreshWhitelist, btnStop, status, progressWrap);
+    bodyEl.append(targetLine, speedRow, btnFollow, btnRefreshWhitelist, btnStop, status, progressWrap);
     panel.append(header, bodyEl);
 
     let stopFlag = false;
@@ -97,15 +168,21 @@
 
     btnFollow.addEventListener('click', async () => {
       stopFlag = false;
-      const targetUid = WB.extractTargetUid();
       const myUid = WB.extractMyUid();
-      if (!targetUid) { status.textContent = '❌ 无法获取目标 UID，请刷新'; return; }
       if (!myUid) { status.textContent = '❌ 无法获取我的 UID，白名单不可用，已中止（防误伤）'; return; }
 
       setRunning(true);
       progressWrap.style.display = 'block';
       progressBar.style.width = '0%';
       try {
+        // /n/昵称、个性域名主页的 URL 里没有 uid，必须经 profile/info 解析（A.6.1）
+        status.textContent = '解析目标用户…';
+        const target = await WB.resolveTargetUser();
+        if (!target || !target.uid) { status.textContent = '❌ 无法解析目标用户，请刷新页面重试'; return; }
+        const targetUid = target.uid;
+        targetLine.textContent = `目标：${target.screenName ? '@' + target.screenName + ' ' : ''}（UID ${targetUid}）`;
+        if (WB.normalizeUid(targetUid) === WB.normalizeUid(myUid)) { status.textContent = '❌ 这是你自己的主页，已中止'; return; }
+
         status.textContent = '构建白名单（拉取我的关注）…';
         const whitelist = await WB.buildMyWhitelist({
           myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
@@ -114,32 +191,42 @@
         });
 
         status.textContent = '抓取 TA 的关注列表…';
-        const { ids, labels } = await WB.paginate(WB.API_SPEC.following, {
+        const fetched = await WB.paginate(WB.API_SPEC.following, {
           arg: targetUid, shouldStop: () => stopFlag,
           onProgress: (n, t) => { status.textContent = `抓取 TA 的关注… ${n}/${t ?? '?'}`; },
         });
+        const { ids, labels } = fetched;
+        if (fetched.endReason === 'stopped') { status.textContent = `已中断（已抓到 ${ids.length} 人，未拉黑任何人）`; return; }
 
-        const reviewList = buildReviewList(ids, whitelist, labels);
+        const blocked = await loadBlockedSafe(myUid);
+        const reviewList = buildReviewList(ids, whitelist, labels, blocked);
+        const inWl = ids.filter((id) => whitelist.has(id)).length;
+        const inBlocked = ids.length - inWl - reviewList.length;
+        const note = fetchNote(fetched);
+        const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
         if (reviewList.length === 0) {
-          status.textContent = `没有需要拉黑的对象（TA 的关注 ${ids.length} 人均已在白名单）`;
-          setRunning(false); return;
+          status.textContent = `共抓到 ${ids.length} 人${note}，${excl}，没有需要拉黑的对象`;
+          return;
         }
 
-        status.textContent = `已排除白名单 ${ids.length - reviewList.length} 人，等待人工审核 ${reviewList.length} 人…`;
+        status.textContent = `共抓到 ${ids.length} 人${note}，${excl}，等待人工审核 ${reviewList.length} 人…`;
         const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList);
-        if (!confirmed) { status.textContent = '已取消'; setRunning(false); return; }
+        if (!confirmed) { status.textContent = '已取消'; return; }
 
-        status.textContent = `开始拉黑 ${finalIds.length} 人…`;
+        const speed = normalizeSpeed(speedSel.value);
+        status.textContent = `开始拉黑 ${finalIds.length} 人（${SPEED_LABELS[speed]}）…`;
         const r = await WB.blockWithWhitelist(finalIds, whitelist, {
+          speed,
           shouldStop: () => stopFlag,
+          onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
           onProgress: (done, tot, s, skip, f) => {
             progressBar.style.width = `${(done / tot) * 100}%`;
             status.textContent = `进行中 ${done}/${tot}｜成功 ${s} 跳过 ${skip} 失败 ${f}`;
           },
         });
+        await saveBlockedSafe(myUid, r.blockedIds);
         progressBar.style.width = '100%';
-        status.textContent = `✅ 完成：成功 ${r.success}，跳过（已关注）${r.skipped}，失败 ${r.fail}` +
-          (r.aborted ? '（已中断/风控退避）' : '');
+        status.textContent = describeBlockResult(r);
       } catch (err) {
         status.textContent = `❌ ${err.message}`;
       } finally {
@@ -183,29 +270,39 @@
       });
 
       sink.set('抓取点赞者名单…');
-      const { ids, total, reachedWall, labels } = await WB.fetchPostLikers(numericMid, {
+      const fetched = await WB.fetchPostLikers(numericMid, {
         max: runOpts.max,
         shouldStop: () => stopFlag,
         onProgress: (n, t) => sink.set(`抓取点赞者… ${n}/${t ?? '?'}`),
       });
+      const { ids, labels } = fetched;
+      if (fetched.endReason === 'stopped') { sink.set(`已中断（已抓到 ${ids.length} 人，未拉黑任何人）`); return; }
 
-      const reviewList = buildReviewList(ids, whitelist, labels);
-      const wallNote = reachedWall ? `（受平台限制，仅抓到前 ${ids.length}，自报 ${total}）` : '';
+      const blocked = await loadBlockedSafe(myUid);
+      const reviewList = buildReviewList(ids, whitelist, labels, blocked);
+      const inWl = ids.filter((id) => whitelist.has(id)).length;
+      const inBlocked = ids.length - inWl - reviewList.length;
+      const note = fetchNote(fetched);
+      const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
       if (reviewList.length === 0) {
-        sink.set(`共抓取到 ${ids.length} 名点赞者${wallNote}，均已在白名单，没有需要拉黑的对象`);
+        sink.set(`共抓取到 ${ids.length} 名点赞者${note}，${excl}，没有需要拉黑的对象`);
         return;
       }
 
-      sink.set(`共抓取到 ${ids.length} 名点赞者${wallNote}，已排除白名单 ${ids.length - reviewList.length} 人，等待人工审核 ${reviewList.length} 人…`);
+      sink.set(`共抓取到 ${ids.length} 名点赞者${note}，${excl}，等待人工审核 ${reviewList.length} 人…`);
       const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList);
       if (!confirmed) { sink.set('已取消（仅抓取，未拉黑）'); return; }
 
-      sink.set(`开始拉黑 ${finalIds.length} 人…`);
+      const speed = await loadSpeed();
+      sink.set(`开始拉黑 ${finalIds.length} 人（${SPEED_LABELS[speed]}）…`);
       const r = await WB.blockWithWhitelist(finalIds, whitelist, {
+        speed,
         shouldStop: () => stopFlag,
+        onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
         onProgress: (done, tot, s, skip, f) => sink.set(`拉黑中 ${done}/${tot}｜成功 ${s} 跳过 ${skip} 失败 ${f}`),
       });
-      sink.set(`✅ 完成：成功 ${r.success}，跳过（已关注）${r.skipped}，失败 ${r.fail}` + (r.aborted ? '（已中断/风控）' : ''));
+      await saveBlockedSafe(myUid, r.blockedIds);
+      sink.set(describeBlockResult(r));
     } catch (err) {
       sink.set(`❌ ${err.message}`);
     } finally {
@@ -252,10 +349,12 @@
   // 来自 paginate() 的 spec.label（目前只有 following 列表有，postLikers 没有，
   // 见 core.js 里 API_SPEC.postLikers 的注释）。缺显示名时 label 留空字符串，
   // 由渲染层（showBlockReviewModal）回退展示 "UID: {uid}"。
-  function buildReviewList(ids, whitelist, labels) {
+  // blocked（可选）：此前已由插件拉黑成功的 uid（blockedcache.js），重复运行时跳过它们以省请求。
+  function buildReviewList(ids, whitelist, labels, blocked) {
     const lbl = labels || new Map();
+    const done = blocked || new Set();
     return ids
-      .filter((id) => !whitelist.has(id))
+      .filter((id) => !whitelist.has(id) && !done.has(id))
       .map((id) => ({ uid: id, label: lbl.get(id) || '' }));
   }
 
@@ -393,7 +492,7 @@
   }
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
-    buildReviewList, removeFromReviewList, showBlockReviewModal };
+    buildReviewList, removeFromReviewList, showBlockReviewModal, normalizeSpeed, describeBlockResult };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
