@@ -107,9 +107,9 @@
         let err = null;
         try {
           // 不强制全量（2026-12-19 真机）：用户关注 3180 人，全量约 159 次 GET，开跑/继续/接手各来一次，
-          // 叠加刚做完的抓取就 418。走 whitelist.js 的增量校验：10 分钟内零请求，之后只查第 1 页，
-          // 总数或首页成员变了（新关注）才全量——新关注的人照样能被排除。
-          set = await buildWhitelist({ shouldStop: halted, throttle: fetchThrottle, onProgress });
+          // 叠加刚做完的抓取就 418。走 whitelist.js 的增量校验 strict 模式：10 分钟内零请求；之后查第 1 页，
+          // 总数或首页成员变了才全量；全量超过 24 小时也全量；校验请求失败则抛错 → 自动暂停（不沿用旧缓存）。
+          set = await buildWhitelist({ shouldStop: halted, throttle: fetchThrottle, onProgress, strict: true });
         } catch (e) {
           err = e;
         }

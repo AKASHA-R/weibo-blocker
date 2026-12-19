@@ -104,6 +104,8 @@ test('开跑与运行超 1 小时前各取一次白名单，都走增量校验�
   assert.strictEqual(h.wlCalls.length, 2);
   assert.ok(!h.wlCalls[0].forceRefresh);
   assert.ok(!h.wlCalls[1].forceRefresh);
+  assert.strictEqual(h.wlCalls[0].strict, true);   // 执行器无人工审核兜底：校验失败即停、全量最长 24 小时
+  assert.strictEqual(h.wlCalls[1].strict, true);
   assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
   // 开跑时一个都没拉；刷新发生在第二个人之前
   assert.deepStrictEqual(blockedAtRefresh, [0, 1]);

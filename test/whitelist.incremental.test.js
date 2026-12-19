@@ -150,3 +150,38 @@ test('旧页面残留脚本（chrome.runtime.id 为空）：报"刷新页面"，
     assert.strictEqual(p.called, 0);
   } finally { delete global.chrome; }
 });
+
+// ── strict 模式（2026-12-19，后台队列执行器用）：执行器拉黑时没有人工审核兜底，
+// 校验失败不能沿用旧缓存（fail-closed），全量最长 24 小时（"关注一个+取关一个"的漏网窗口从 7 天缩到 1 天）。
+test('strict：校验请求失败（418 等）直接抛错，不沿用缓存、也不退回全量', async () => {
+  const store = memStore(); seed(store, { ageMs: 2 * HOUR, checkedAgoMs: HOUR });
+  const p = paginateSpy();
+  const boom = async () => { const e = new Error('接口限流 HTTP 418'); e.code = 'RATE_LIMITED'; throw e; };
+  await assert.rejects(buildMyWhitelist({ myUid: '999', spec: SPEC, store, fetchJson: boom, paginate: p.fn, strict: true }), /白名单校验/);
+  assert.strictEqual(p.called, 0);
+});
+test('strict：全量超过 24 小时即使刚校验过也全量', async () => {
+  const store = memStore(); seed(store, { ageMs: 25 * HOUR, checkedAgoMs: 60 * 1000 });
+  const f = fetchSpy(ALL.slice(0, 20), 60); const p = paginateSpy();
+  await buildMyWhitelist({ myUid: '999', spec: SPEC, store, fetchJson: f.fn, paginate: p.fn, strict: true });
+  assert.strictEqual(p.called, 1);
+});
+test('strict：旧格式缓存（无 total）一律全量', async () => {
+  const store = memStore(); const now = Date.now();
+  store.db.wb_whitelist_999 = { ts: now - HOUR, ids: ALL };
+  const p = paginateSpy();
+  await buildMyWhitelist({ myUid: '999', spec: SPEC, store, fetchJson: fetchSpy([], 60).fn, paginate: p.fn, strict: true });
+  assert.strictEqual(p.called, 1);
+});
+test('strict：24 小时内、校验一致 → 1 次请求复用', async () => {
+  const store = memStore(); seed(store, { ageMs: 20 * HOUR, checkedAgoMs: HOUR });
+  const f = fetchSpy(ALL.slice(0, 20), 60); const p = paginateSpy();
+  const wl = await buildMyWhitelist({ myUid: '999', spec: SPEC, store, fetchJson: f.fn, paginate: p.fn, strict: true });
+  assert.strictEqual(f.calls.length, 1); assert.strictEqual(p.called, 0); assert.ok(wl.has('1000'));
+});
+test('total_number 以字符串返回也按数值比较（不因类型不同每次退回全量）', async () => {
+  const store = memStore(); seed(store, { ageMs: 2 * HOUR, checkedAgoMs: HOUR });
+  const f = fetchSpy(ALL.slice(0, 20), '60'); const p = paginateSpy();
+  await buildMyWhitelist({ myUid: '999', spec: SPEC, store, fetchJson: f.fn, paginate: p.fn });
+  assert.strictEqual(p.called, 0);
+});

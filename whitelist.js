@@ -30,6 +30,11 @@
   const WL_FRESH_MS = 10 * 60 * 1000;
   const WL_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
   const WL_LEGACY_TTL_MS = 24 * 3600 * 1000;
+  // strict（后台队列执行器用，2026-12-19 对抗审查）：执行器拉黑没有人工审核兜底，所以
+  //  - 校验请求失败（418/网络）直接抛错让执行器暂停，不沿用旧缓存，也不在限流墙上硬跑全量；
+  //  - 全量最长 WL_STRICT_MAX_AGE_MS（24h）：把"关注一个+取关一个、新关注不在第 1 页"的漏网窗口从 7 天缩到 1 天；
+  //  - 旧格式（无 total）一律全量。
+  const WL_STRICT_MAX_AGE_MS = 24 * 3600 * 1000;
 
   async function saveWhitelistCache(myUid, set, opts) {
     const store = _store(opts);
@@ -62,22 +67,29 @@
     const fullAge = now - rec.ts;
     const set = new Set(rec.ids.map(N));
     const report = (source) => { if (opts.onSource) opts.onSource({ source, size: set.size + (set.has(self) ? 0 : 1), fullAgeMs: fullAge }); };
-    if (!Number.isFinite(rec.total)) {             // 旧格式（无 total）：保持旧的 24h 语义
-      if (fullAge <= WL_LEGACY_TTL_MS) { report('cache'); return set; }
+    const strict = !!opts.strict;
+    if (!Number.isFinite(rec.total)) {             // 旧格式（无 total）：保持旧的 24h 语义（strict 一律全量）
+      if (!strict && fullAge <= WL_LEGACY_TTL_MS) { report('cache'); return set; }
       return null;
     }
-    if (fullAge > WL_MAX_AGE_MS) return null;
+    if (fullAge > (strict ? WL_STRICT_MAX_AGE_MS : WL_MAX_AGE_MS)) return null;
     if (now - (rec.checkedAt || rec.ts) <= WL_FRESH_MS) { report('cache'); return set; }
 
     const fetchJson = opts.fetchJson || core.weiboGet;
     let resp;
     try { resp = await fetchJson(opts.spec.url(1, self)); } catch (e) {
+      if (strict) {
+        const err = new Error(`白名单校验请求失败（${(e && e.message) || e}），为防误伤已停止，请稍后再继续`);
+        err.code = e && e.code; err.cause = e;
+        throw err;
+      }
       if (fullAge <= WL_LEGACY_TTL_MS) { report('cache'); return set; }
       return null;
     }
     const total = opts.spec.total(resp);
     const head = (opts.spec.list(resp) || []).map((u) => N(opts.spec.uid(u)));
-    if (total !== rec.total || !head.every((id) => set.has(id))) return null;
+    // total_number 统一按数值比（paginate 存的是 Number(t)；接口若返回字符串，!== 会让每次校验都判不一致退回全量）
+    if (Number(total) !== Number(rec.total) || !head.every((id) => set.has(id))) return null;
     try { await _store(opts).set({ [_key(self)]: { ...rec, checkedAt: now } }); } catch (e) { /* 写失败只影响下次多校验一次 */ }
     report('verified');
     return set;
