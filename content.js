@@ -1,5 +1,5 @@
 'use strict';
-// 薄引导器：所有逻辑在 WB.* 模块里（core/uid/whitelist/blocker/ui）。
+// 薄引导器：所有逻辑在 WB.* 模块里（core/uid/whitelist/blocker/queuerunner/ui）。
 (function () {
   // 是个人主页（/u/数字、/n/昵称、个性域名，见 uid.js parseProfilePath）就直接挂面板。
   // 旧版要等页面里出现 uid 才挂——/n/昵称 主页的 URL 和 DOM 里都没有 uid，于是面板永远不出现（A.6.1）。
@@ -44,4 +44,11 @@
   });
   likerObs.observe(document.body, { childList: true, subtree: true });
   WB.mountLikerButtons();
+
+  // 后台拉黑队列：右下角常驻小条 + 本标签页尝试领执行权开跑。
+  // 每 10 秒再试一次 = 接手机制：持有执行权的标签页关闭/租约过期后，别的微博标签页自动接着跑；
+  // 本标签页已有执行器在跑、队列暂停/空闲、取不到我的 UID 时 maybeRunQueue 什么都不做（见 queuerunner.js）。
+  try { WB.mountQueueBar(); } catch (e) { WB.warn && WB.warn('mountQueueBar 执行失败', e); }
+  WB.maybeRunQueue();
+  setInterval(() => WB.maybeRunQueue(), 10000);
 })();

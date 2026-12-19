@@ -76,8 +76,6 @@ test('removeFromReviewList 不修改原数组（纯函数）', () => {
 });
 
 // ── 2026-12-18：提速 + 抓全 + 昵称主页（设计见 docs/superpowers/plans/2026-12-18-speed-completeness-namepage.md）──
-const { normalizeSpeed, describeBlockResult } = require('../ui.js');
-
 test('buildReviewList 第 4 参数 blocked：此前已由插件拉黑过的人不再进审核名单', () => {
   const result = buildReviewList(['1', '2', '3'], new Set(['1']), new Map(), new Set(['3']));
   assert.deepStrictEqual(result.map((c) => c.uid), ['2']);
@@ -86,33 +84,6 @@ test('buildReviewList 第 4 参数 blocked：此前已由插件拉黑过的人�
 test('buildReviewList 不传 blocked 时行为不变（向后兼容）', () => {
   const result = buildReviewList(['1', '2'], new Set());
   assert.deepStrictEqual(result.map((c) => c.uid), ['1', '2']);
-});
-
-test('normalizeSpeed 只接受 safe/normal/fast，其余回落 normal', () => {
-  assert.strictEqual(normalizeSpeed('safe'), 'safe');
-  assert.strictEqual(normalizeSpeed('fast'), 'fast');
-  assert.strictEqual(normalizeSpeed('normal'), 'normal');
-  assert.strictEqual(normalizeSpeed(undefined), 'normal');
-  assert.strictEqual(normalizeSpeed('turbo'), 'normal');
-});
-
-test('describeBlockResult 正常完成：报告成功/已拉黑过/跳过/失败', () => {
-  const s = describeBlockResult({ success: 5, already: 2, skipped: 1, fail: 0, aborted: false, remaining: [] });
-  assert.match(s, /完成/);
-  assert.match(s, /成功 5/);
-  assert.match(s, /其中原本已拉黑 2/);
-  assert.match(s, /跳过（已关注）1/);
-});
-
-test('describeBlockResult 限流放弃：说明原因并报告剩余未拉黑人数', () => {
-  const s = describeBlockResult({ success: 3, already: 0, skipped: 0, fail: 0, aborted: true, abortReason: 'ratelimited', remaining: ['a', 'b'] });
-  assert.match(s, /限流/);
-  assert.match(s, /剩余 2 人未拉黑/);
-});
-
-test('describeBlockResult 连续失败 / 用户中断 各有对应说明', () => {
-  assert.match(describeBlockResult({ success: 0, already: 0, skipped: 0, fail: 3, aborted: true, abortReason: 'fails', remaining: ['x'] }), /连续失败/);
-  assert.match(describeBlockResult({ success: 1, already: 0, skipped: 0, fail: 0, aborted: true, abortReason: 'stopped', remaining: [] }), /已中断/);
 });
 
 // ── 2026-12-18 对抗审查第二轮（浏览器 I4 / M1）──
@@ -144,4 +115,96 @@ test('fetchNote hardcap 不说成平台墙', () => {
 
 test('fetchNote 完整抓到 → 空串', () => {
   assert.strictEqual(fetchNote({ endReason: 'exhausted', reachedWall: false, total: 20, ids: new Array(20) }), '');
+});
+
+// ── 2026-12-18 后台拉黑队列（Task 5）：当场拉黑路径与速度档位已移除，常驻队列小条 ──
+const ui = require('../ui.js');
+const { describeQueue, queueBarVisible } = ui;
+const Q = require('../queue.js');
+
+function qstate(over = {}) {
+  const s = Q.emptyState();
+  return { ...s, ...over, counts: { ...s.counts, ...(over.counts || {}) } };
+}
+const items = (n) => Array.from({ length: n }, (_, i) => ({ uid: String(i + 1), label: '', source: 's', addedAt: 0 }));
+const failedItems = (n) => items(n).map((it) => ({ ...it, failedAt: 0 }));
+
+test('ui.js 不再导出速度档位与当场拉黑结果文案', () => {
+  assert.strictEqual(ui.normalizeSpeed, undefined);
+  assert.strictEqual(ui.describeBlockResult, undefined);
+});
+
+test('describeQueue 运行中：line1 计数、line2 剩余分钟数、只有暂停按钮', () => {
+  const d = describeQueue(qstate({ status: 'running', items: items(1834), counts: { done: 166 } }));
+  assert.strictEqual(d.line1, '拉黑队列  剩 1834 · 已完成 166 · 失败 0');
+  assert.strictEqual(d.line2, '▶ 运行中（每秒 1 个，约 31 分钟）');
+  assert.deepStrictEqual(d.buttons, ['pause']);
+});
+
+test('describeQueue 剩余分钟数向上取整（60 人 1 分钟，61 人 2 分钟，1 人 1 分钟）', () => {
+  assert.match(describeQueue(qstate({ status: 'running', items: items(60) })).line2, /约 1 分钟/);
+  assert.match(describeQueue(qstate({ status: 'running', items: items(61) })).line2, /约 2 分钟/);
+  assert.match(describeQueue(qstate({ status: 'running', items: items(1) })).line2, /约 1 分钟/);
+});
+
+const PAUSE_TEXT = {
+  user: '已暂停',
+  trial: '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续',
+  ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
+  fails: '连续失败 3 次，可能触发了风控或登录失效，已暂停',
+  whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
+};
+for (const [code, text] of Object.entries(PAUSE_TEXT)) {
+  test(`describeQueue 暂停原因 ${code} 文案逐字一致，并说明剩余人数已保留`, () => {
+    const d = describeQueue(qstate({ status: 'paused', pause: { code, at: 0 }, items: items(1834) }));
+    assert.strictEqual(d.line2, `⏸ ${text}（剩余 1834 人已保留）`);
+    assert.deepStrictEqual(d.buttons, ['resume', 'clear']);
+  });
+}
+
+test('describeQueue 暂停原因未知时回落为「已暂停」，不显示 undefined', () => {
+  const d = describeQueue(qstate({ status: 'paused', pause: { code: 'weird', at: 0 }, items: items(2) }));
+  assert.strictEqual(d.line2, '⏸ 已暂停（剩余 2 人已保留）');
+});
+
+test('describeQueue 跑完且有失败：提示失败人数，只有重新入队按钮', () => {
+  const d = describeQueue(qstate({ status: 'idle', items: [], failed: failedItems(4), counts: { done: 196, failed: 4 } }));
+  assert.strictEqual(d.line1, '拉黑队列  剩 0 · 已完成 196 · 失败 4');
+  assert.strictEqual(d.line2, '✅ 已跑完，失败 4 人');
+  assert.deepStrictEqual(d.buttons, ['requeue']);
+});
+
+test('describeQueue 失败列表非空时运行中 / 暂停中也追加重新入队按钮', () => {
+  assert.deepStrictEqual(describeQueue(qstate({ status: 'running', items: items(3), failed: failedItems(1) })).buttons, ['pause', 'requeue']);
+  assert.deepStrictEqual(describeQueue(qstate({ status: 'paused', pause: { code: 'user', at: 0 }, items: items(3), failed: failedItems(1) })).buttons, ['resume', 'clear', 'requeue']);
+});
+
+test('describeQueue 失败数取当前失败列表人数（重新入队后归零，不与累计计数重复）', () => {
+  const d = describeQueue(qstate({ status: 'running', items: items(2), failed: [], counts: { failed: 5 } }));
+  assert.match(d.line1, /失败 0$/);
+});
+
+test('queueBarVisible：队列非空、或暂停、或失败列表非空时显示；空闲且无失败不显示', () => {
+  assert.strictEqual(queueBarVisible(qstate()), false);
+  assert.strictEqual(queueBarVisible(qstate({ status: 'running', items: items(1) })), true);
+  assert.strictEqual(queueBarVisible(qstate({ status: 'paused', pause: { code: 'user', at: 0 } })), true);
+  assert.strictEqual(queueBarVisible(qstate({ failed: failedItems(1) })), true);
+  assert.strictEqual(queueBarVisible(null), false);
+});
+
+test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.3.0', () => {
+  const m = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
+  assert.deepStrictEqual(m.content_scripts[1].js, ['core.js', 'uid.js', 'whitelist.js', 'blockedcache.js', 'blocker.js',
+    'likers.js', 'queuerunner.js', 'ui.js', 'content.js']);
+  assert.strictEqual(m.version, '2.3.0');
+});
+
+test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数）；队列暂停中时提示要点继续', () => {
+  const { describeEnqueue } = require('../ui.js');
+  assert.strictEqual(describeEnqueue({ added: 180, dupes: 20, state: qstate({ status: 'running', items: items(180) }) }),
+    '已加入队列 180 人（重复 20 人），后台每秒拉黑 1 个');
+  const paused = describeEnqueue({ added: 5, dupes: 0, state: qstate({ status: 'paused', pause: { code: 'fails', at: 0 }, items: items(5) }) });
+  assert.ok(paused.startsWith('已加入队列 5 人（重复 0 人），后台每秒拉黑 1 个'));
+  assert.match(paused, /暂停/);
+  assert.match(paused, /继续/);
 });
