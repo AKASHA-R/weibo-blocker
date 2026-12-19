@@ -236,3 +236,15 @@ test('throttle：冷却开始前就已发出、冷却结束后才返回 418 的�
   assert.deepStrictEqual(await Promise.all([a, b]), ['a', 'b']);
   assert.deepStrictEqual(cooldowns, [[1000, 1]]);
 });
+
+test('throttle：先提交先启动（FIFO），等间隔的排队任务不会被后来者插队饿死', async () => {
+  const clock = makeClock();
+  const th = createThrottle({ concurrency: 3, minIntervalMs: 250, sleep: clock.sleep, now: clock.now });
+  // 模拟 paginate 的 worker 池：3 个 worker 按顺序领号提交，fn 瞬间完成后立刻领下一个号
+  const order = [];
+  let next = 0;
+  await Promise.all([0, 1, 2].map(async () => {
+    while (next < 12) { const i = next++; await th.run(async () => { order.push(i); }); }
+  }));
+  assert.deepStrictEqual(order, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+});
