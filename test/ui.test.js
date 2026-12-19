@@ -497,7 +497,7 @@ test('看板 canRemoveTask：与后台 tasklog.removeTask 同一判据——只�
 // ── 看板改版（docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md §5.2 / §5.4 / §5.5）──
 
 test('看板 resumeFlash：四种文案逐字一致', () => {
-  assert.strictEqual(dash.resumeFlash({ added: 120, dupes: 0, status: 'paused' }), '已把 120 人放回队列；队列处于暂停，点「继续」后开跑');
+  assert.strictEqual(dash.resumeFlash({ added: 120, dupes: 0, status: 'paused' }, { autoRetryPending: false }), '已把 120 人放回队列；队列处于暂停，点「继续」后开跑');
   assert.strictEqual(dash.resumeFlash({ added: 4, dupes: 1, status: 'running' }), '已把 4 人放回队列；需要至少开着一个微博页面，约 10 秒内开始');
   assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 3, status: 'running' }), '没有可放回的人（3 人已在队列里）');
   assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 0, status: 'idle' }), '没有可放回的人');
@@ -630,4 +630,42 @@ test('describeQueue：有账号不存在被跳过的人时，第一行多显示�
   const s = { ...Q2.emptyState(), status: 'running', items: [{ uid: '3', label: '', source: 's', addedAt: 0 }] };
   assert.strictEqual(describeQueue({ ...s, counts: { ...s.counts, done: 5, gone: 2 } }).line1, '拉黑队列  剩 1 · 已完成 5 · 失败 0 · 账号不存在 2');
   assert.strictEqual(describeQueue(s).line1, '拉黑队列  剩 1 · 已完成 0 · 失败 0');
+});
+
+// ── Task 13 修复轮 1：暂停且待自动重试时，补拉 / 入队提示不得说「点继续才开跑」（到点会自己开跑）──
+test('看板 resumeFlash(reply, opts)：暂停且待自动重试 → 说到点会一起开跑；不待自动重试 → 原句；不知道 → 中性句，不说要点继续', () => {
+  const paused = { added: 4, dupes: 0, status: 'paused' };
+  assert.strictEqual(dash.resumeFlash(paused, { autoRetryPending: true }),
+    '已把 4 人放回队列；队列暂停中，到点自动重试时会一起开跑（不想自动开跑请点「停止自动重试」）');
+  assert.strictEqual(dash.resumeFlash(paused, { autoRetryPending: false }), '已把 4 人放回队列；队列处于暂停，点「继续」后开跑');
+  for (const opts of [undefined, null, {}, { autoRetryPending: null }, { autoRetryPending: 'yes' }]) {
+    assert.strictEqual(dash.resumeFlash(paused, opts), '已把 4 人放回队列；队列处于暂停', JSON.stringify(opts));
+  }
+  // 不在暂停：与 opts 无关，原样
+  for (const opts of [undefined, { autoRetryPending: true }, { autoRetryPending: false }]) {
+    assert.strictEqual(dash.resumeFlash({ added: 4, dupes: 1, status: 'running' }, opts), '已把 4 人放回队列；需要至少开着一个微博页面，约 10 秒内开始');
+    assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 3, status: 'paused' }, opts), '没有可放回的人（3 人已在队列里）');
+    assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 0, status: 'paused' }, opts), '没有可放回的人');
+  }
+});
+
+test('describeEnqueue：暂停且待自动重试 → 说到点会一起开跑、可点小条「停止自动重试」；已停止自动重试（held）与其他暂停 → 仍说点继续', () => {
+  const { describeEnqueue } = require('../ui.js');
+  const at = Date.now();
+  const head = '已加入队列 5 人（重复 0 人），后台每秒拉黑 1 个';
+  const old = `${head}；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑`;
+  const pending = `${head}；队列当前处于暂停，到点自动重试时会一起开跑（不想自动开跑请点小条的「停止自动重试」）`;
+  const st = (pause) => qstate({ status: 'paused', pause, items: items(5) });
+  for (const code of ['ratelimited', 'fails', 'whitelist']) {
+    assert.strictEqual(describeEnqueue({ added: 5, dupes: 0, state: st({ code, at, retryAt: at + 600000 }) }), pending, code);
+  }
+  assert.strictEqual(describeEnqueue({ added: 5, dupes: 0, state: st({ code: 'ratelimited', at, held: true }) }), old);
+  assert.strictEqual(describeEnqueue({ added: 5, dupes: 0, state: st({ code: 'fails', at, exhausted: true }) }), old);
+  for (const code of ['user', 'trial', 'gone']) assert.strictEqual(describeEnqueue({ added: 5, dupes: 0, state: st({ code, at }) }), old, code);
+  // 判据与小条显示「停止自动重试」按钮同源
+  const { describeQueue } = require('../ui.js');
+  for (const pause of [{ code: 'fails', at, retryAt: at + 1 }, { code: 'fails', at, held: true }, { code: 'user', at, retryAt: at + 1 }]) {
+    const s = st(pause);
+    assert.strictEqual(describeEnqueue({ added: 5, dupes: 0, state: s }) === pending, describeQueue(s).buttons.includes('hold'), JSON.stringify(pause));
+  }
 });
