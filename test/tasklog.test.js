@@ -391,3 +391,74 @@ test('createTaskLog.removeTask：队列里还有本任务的人时拒绝，否�
   assert.deepStrictEqual(store.data[IDX].tasks.map((m) => m.id), [B_ID]);
   assert.deepStrictEqual(store.data[IDX].owner, { 2: B_ID });
 });
+
+// ── 对抗审查补充 ─────────────────────────────────────────
+
+// 照 background.js 的 store 包装：只有 get/set，没有 remove
+function getSetOnlyStore() {
+  const s = memStore();
+  delete s.remove;
+  return s;
+}
+
+test('createTaskLog：移除任务后同来源再入队，人员从空开始，不复活旧记录（store 无 remove）', async () => {
+  const store = getSetOnlyStore();
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, task, ent('1', '2', '3')); s = e1.after; log.onQueueCommit(e1.evt);
+  for (const uid of ['1', '2', '3']) { const r = qReport(s, uid, 'ok'); s = r.after; log.onQueueCommit(r.evt); }
+  await log.idle('9');
+  const yes = await log.removeTask('9', A_ID, s);
+  assert.strictEqual(yes.removed, true);
+  assert.ok(warns.length >= 1, 'store 没有 remove 时要告警');
+  const e2 = qEnqueue(s, task, ent('4')); s = e2.after; log.onQueueCommit(e2.evt);
+  await log.idle('9');
+  assert.deepStrictEqual(Object.keys(store.data[PK(A_ID)].people), ['4']);
+  assert.strictEqual(store.data[IDX].tasks.length, 1);
+});
+
+test('recordEnqueue：已存在任务再入队且没带 title 时保留旧 title，不被 source 覆盖', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  const r = T.recordEnqueue(st.index, st.peopleByTask[A_ID],
+    { task: { kind: 'follows', targetUid: 8100000003 }, source: '旧来源串', entries: ent('2'), inQueueBefore: ['1'] }, 20);
+  assert.strictEqual(r.index.tasks[0].title, '@示例博主乙 的关注');
+});
+
+test('uid 带空格/数字：entries、inQueueBefore、removeTask 的队列 uid 都过 normalizeUid', () => {
+  // entries 带空格 → 人员键与 owner 都是 '7'
+  const r = T.recordEnqueue(T.emptyIndex(), {}, { task, source: 's', entries: [{ uid: ' 7 ', label: 'a' }], inQueueBefore: [] }, 1);
+  assert.deepStrictEqual(Object.keys(r.people), ['7']);
+  assert.deepStrictEqual(r.index.owner, { 7: A_ID });
+  // inQueueBefore 带空格：别的任务名下在队列里的 7 → dup
+  const r2 = T.recordEnqueue(r.index, {}, { task: taskB, source: 's', entries: ent('7'), inQueueBefore: [' 7'] }, 2);
+  assert.strictEqual(r2.people['7'].status, 'dup');
+  assert.strictEqual(r2.index.owner['7'], A_ID);
+  // removeTask 的队列 uid 带空格也能对上 → 拒绝移除
+  assert.strictEqual(T.removeTask(r.index, A_ID, [' 7 ']).removed, false);
+});
+
+test('recordEnqueue：本任务 already 的人此刻在别的任务名下排队 → 保留 already，不改成 dup', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  const rep = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'already', 11);
+  st = { index: rep.index, peopleByTask: { [A_ID]: rep.people } };
+  st = enq(st.index, st.peopleByTask, taskB, ent('1'), [], 12);
+  st = enq(st.index, st.peopleByTask, task, ent('1'), ['1'], 13);
+  assert.strictEqual(st.peopleByTask[A_ID]['1'].status, 'already');
+});
+
+test('createTaskLog.removeTask：store.set 抛错时解析为 removed:false 与非空 reason，不 reject', async () => {
+  const store = memStore();
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, task, ent('1')); s = e1.after; log.onQueueCommit(e1.evt);
+  const r = qReport(s, '1', 'ok'); s = r.after; log.onQueueCommit(r.evt);
+  await log.idle('9');
+  store.set = async () => { throw new Error('quota'); };
+  const res = await log.removeTask('9', A_ID, s);
+  assert.strictEqual(res.removed, false);
+  assert.ok(typeof res.reason === 'string' && res.reason.length > 0);
+  assert.strictEqual(warns.length, 1);
+  assert.ok(store.data[IDX].tasks.some((m) => m.id === A_ID), '写失败时索引不变');
+});

@@ -53,7 +53,8 @@
       fetchedCount: null, excludedWhitelist: null, excludedBlocked: null, createdAt: now, updatedAt: now,
     };
     const fresh = { ...(task || {}) };
-    if (fresh.title == null && source != null && String(source)) fresh.title = String(source);
+    // source 兜底标题只用于新建任务；已有任务没带 title 时保留旧标题
+    if (!old && fresh.title == null && source != null && String(source)) fresh.title = String(source);
     for (const k of META_FIELDS) {
       const v = cleanField(k, fresh[k]);
       if (v != null) meta[k] = v;
@@ -257,7 +258,10 @@
       if (op === 'enqueue') {
         const before = (evt.before && evt.before.items) || [];
         const taskId = taskIdFor(msg.task, msg.source);
-        const cur = await loadPeople(myUid, [taskId]);
+        // 索引里没有这个任务（新建，或被移除过）时人员一律从空开始，不读存储里可能残留的旧人员键：
+        // 移除任务时人员键删除可能失败或 store 不支持 remove，读了会把旧记录复活到新任务下
+        const known = index.tasks.some((m) => m.id === taskId);
+        const cur = known ? await loadPeople(myUid, [taskId]) : { [taskId]: {} };
         const r = recordEnqueue(index, cur[taskId], {
           task: msg.task, source: msg.source, entries: msg.entries, inQueueBefore: before.map((i) => i.uid),
         }, now);
@@ -315,9 +319,11 @@
         const r = removeTask(index, taskId, items.map((i) => i.uid));
         if (!r.removed) return { removed: false, reason: r.reason };
         await store.set({ [indexKey(u)]: r.index });
-        // 人员键删除失败只留下孤立键（索引里已无此任务，看板不会显示），只告警
-        try { if (typeof store.remove === 'function') await store.remove(peopleKey(u, taskId)); }
-        catch (e) { warn('任务人员记录删除失败', e); }
+        // 人员键删除失败只留下孤立键（索引里已无此任务，看板不会显示；同来源再入队时也不会读它），只告警
+        try {
+          if (typeof store.remove === 'function') await store.remove(peopleKey(u, taskId));
+          else warn('任务人员记录未删除：store 不支持 remove', peopleKey(u, taskId));
+        } catch (e) { warn('任务人员记录删除失败', e); }
         return { removed: true };
       }).catch((e) => {
         warn('任务记录写入失败', e);
