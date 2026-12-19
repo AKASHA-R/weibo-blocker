@@ -155,6 +155,54 @@ test('运行中白名单刷新失败 → 暂停 whitelist，不再拉黑下一�
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
 });
 
+// 运行中 1 小时刷新白名单期间（真实环境里隐藏标签页可能刷很久）发生的事，刷新完必须重新问后台：
+// 刷新本身不经后台、不续约，也看不到暂停/清空；拿刷新前领到的队头直接拉黑就会越权。
+function refreshHook(h, during) {
+  let n = 0;
+  const buildWhitelist = async (o) => { h.wlCalls.push(o); if (++n === 2) await during(); return new Set([MY]); };
+  const blockOne = async (uid) => { h.blocked.push(uid); if (uid === '1') h.now.advance(3600001); return 'ok'; };
+  return { buildWhitelist, blockOne };
+}
+
+test('运行中刷新白名单期间用户点暂停：刷新完不再发拉黑请求', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const d = refreshHook(h, async () => { h.now.advance(300000); await h.svc.handle({ op: 'pause', myUid: MY }, 2); });
+  const r = await R.runQueue(h.deps(1, d));
+  assert.strictEqual(h.wlCalls.length, 2);
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.strictEqual(r.stopReason, 'not-running');
+  const s = await h.getState();
+  assert.strictEqual(s.pause.code, 'user');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
+});
+
+test('运行中刷新白名单期间用户点清空：被清掉的人不得再被拉黑', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const d = refreshHook(h, async () => { await h.svc.handle({ op: 'clear', myUid: MY }, 2); });
+  await R.runQueue(h.deps(1, d));
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.deepStrictEqual(h.saved, ['1']);
+});
+
+test('运行中刷新白名单超过租约、被另一标签页接手：本标签页刷新完不再发拉黑请求', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3, 4]);
+  const byTab = [];
+  const tag = (tab, blockOne) => async (uid) => { byTab.push([tab, uid]); return blockOne(uid); };
+  let tab2 = null;
+  const d = refreshHook(h, async () => {
+    h.now.advance(31000);
+    // 第二个标签页在租约过期后接手并跑完整个队列
+    tab2 = await R.runQueue(h.deps(2, { blockOne: tag('tab2', h.blockOne) }));
+  });
+  const r1 = await R.runQueue(h.deps(1, { ...d, blockOne: tag('tab1', d.blockOne) }));
+  assert.strictEqual(tab2.stopReason, 'empty');
+  assert.deepStrictEqual(byTab, [['tab1', '1'], ['tab2', '2'], ['tab2', '3'], ['tab2', '4']]);
+  assert.ok(['lock', 'not-running', 'empty'].includes(r1.stopReason), r1.stopReason);
+});
+
 test('blockOne 持续 ratelimited → 冷却用尽后暂停 ratelimited', async () => {
   const h = setup({ blockResult: () => 'ratelimited' });
   await h.enqueue([1, 2]);

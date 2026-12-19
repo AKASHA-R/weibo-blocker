@@ -204,7 +204,7 @@ test('并发到达的 enqueue 不丢人（串行处理）', async () => { /* Pro
     1. `call('claim')` 不 ok → `{stopReason:'not-claimed'}`。
     2. `buildWhitelist({forceRefresh:true})` 抛错 → `call('autoPause',{code:'whitelist'})` → 返回。
     3. 建 throttle：`SPEED_PRESETS.safe`，`sleep` 注入为 `ms => call('sleep',{ms})` 且回 `keepGoing:false` 时置本地停止标志；`shouldStop` 读该标志。
-    4. 循环：`call('next')` 得 `stop` → 返回；距上次白名单刷新 > `WHITELIST_MAX_AGE_MS` 先刷新（失败同 2）；在白名单（`normalizeUid` 比较）→ `report skipped`；否则 `throttle.run` 里调 `blockOne`，`'ratelimited'` 抛 `RateLimitedError`；throttle 最终抛 `RATE_LIMITED` → `autoPause ratelimited` 返回；抛 `STOPPED` → 直接返回（不上报、不暂停）；其余结果 `report`，`ok`/`already` 再 `saveBlocked([uid])`（失败只 warn）。
+    4. 循环：距上次白名单刷新 > `WHITELIST_MAX_AGE_MS` 先刷新（失败同 2）——**必须在 `call('next')` 之前**：刷新不经后台、不续约、看不到暂停/清空，可能超过 30 秒租约，刷新后拿旧队头去拉黑会在暂停/清空/被接手后越权发请求；然后 `call('next')` 得 `stop` → 返回；在白名单（`normalizeUid` 比较）→ `report skipped`；否则 `throttle.run` 里调 `blockOne`，`'ratelimited'` 抛 `RateLimitedError`；throttle 最终抛 `RATE_LIMITED` → `autoPause ratelimited` 返回；抛 `STOPPED` → 直接返回（不上报、不暂停）；其余结果 `report`，`ok`/`already` 再 `saveBlocked([uid])`（失败只 warn）。
     5. 任何 `call` reject → 立即返回 `{stopReason:'bg-unavailable'}`，不再发拉黑请求。
   - `maybeRunQueue() -> void`：本标签页已有执行器在跑则什么都不做；否则 `extractMyUid()` 为空直接返回，否则启动 `runQueue()`（错误只 warn）。
 

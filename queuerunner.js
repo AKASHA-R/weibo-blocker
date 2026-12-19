@@ -110,10 +110,11 @@
 
       while (true) {
         if (stopped) return { stopReason: 'stopped' };
+        // 白名单过期先刷新、后取人：刷新不经后台、不续约、看不到暂停/清空，可能远超 30 秒租约。
+        // 必须在刷新之后再 next——由 next 重新确认运行状态与执行权、拿最新队头，绝不拉刷新前领到的旧队头。
+        if (now() - wlAt > WHITELIST_MAX_AGE_MS && !(await refreshWhitelist())) return { stopReason: 'whitelist' };
         const n = await call('next');
         if (!n || n.stop || !n.item) return { stopReason: (n && n.stop) || 'empty' };
-
-        if (now() - wlAt > WHITELIST_MAX_AGE_MS && !(await refreshWhitelist())) return { stopReason: 'whitelist' };
 
         const uid = N(n.item.uid);
         if (wl.has(uid)) {
