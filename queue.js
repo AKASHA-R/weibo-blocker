@@ -177,6 +177,11 @@
     const store = opts.store;
     const now = opts.now || (() => Date.now());
     const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+    // 提交后回调（看板任务记录的旁路，见 docs/superpowers/specs/2026-12-19-task-dashboard-design.md §10）：
+    // 每次让状态提交（commit 落盘成功 / commitStop 内存已更新）的消息处理完后，在串行链内调用一次
+    // onCommit({ op, myUid, msg, before, after, reply })。回调同步抛错或返回被拒绝的 promise 都只告警，
+    // 不等待它、不改变回复。get/claim/next/sleep 与被忽略的 report（未提交）不调用。
+    const onCommit = typeof opts.onCommit === 'function' ? opts.onCommit : null;
 
     const states = new Map();   // myUid -> State（已从存储加载的）
     const leases = new Map();   // myUid -> { tabId, until }
@@ -228,16 +233,18 @@
       return s;
     }
     // 让队列前进的操作：先落盘再提交到内存，落盘失败则内存不前进，保持两者一致
-    async function commit(myUid, next) {
+    async function commit(myUid, next, ctx) {
       await store.set({ [storeKey(myUid)]: next });
       states.set(myUid, next);
+      if (ctx) ctx.after = next;
       return next;
     }
     // 让队列停下的操作（暂停/自动暂停/清空）：先改内存并吊销执行权，再落盘。
     // 落盘失败也照样停（否则用户点了暂停执行器还在跑），只在回复里附 persistError。
-    async function commitStop(myUid, next) {
+    async function commitStop(myUid, next, ctx) {
       states.set(myUid, next);
       revoke(myUid);
+      if (ctx) ctx.after = next;                           // 内存已停：不论落盘成败都通知
       try {
         await store.set({ [storeKey(myUid)]: next });
         return { state: next };
@@ -253,24 +260,25 @@
       return run;
     }
 
-    async function process(msg, myUid, tabId) {
+    async function process(msg, myUid, tabId, ctx) {
       const s = await load(myUid);
+      if (ctx) ctx.before = s;
       switch (msg.op) {
         case 'get':
           return { state: s };
         case 'enqueue': {
           const r = enqueue(s, msg.entries, msg.source, now());
-          await commit(myUid, r.state);
+          await commit(myUid, r.state, ctx);
           return { state: r.state, added: r.added, dupes: r.dupes };
         }
         case 'pause':
-          return commitStop(myUid, pauseQueue(s, 'user', now()));
+          return commitStop(myUid, pauseQueue(s, 'user', now()), ctx);
         case 'resume':
-          return { state: await commit(myUid, resumeQueue(s)) };
+          return { state: await commit(myUid, resumeQueue(s), ctx) };
         case 'clear':
-          return commitStop(myUid, clearQueue(s));
+          return commitStop(myUid, clearQueue(s), ctx);
         case 'requeueFailed':
-          return { state: await commit(myUid, requeueFailed(s, now())) };
+          return { state: await commit(myUid, requeueFailed(s, now()), ctx) };
         case 'claim': {
           const h = holder(myUid);
           const ok = runnable(s) && (h === null || h === tabId) && tabId != null && !closedTabs.has(tabId);
@@ -292,7 +300,7 @@
           // applyResult 自己会忽略不在队头的 uid，不会复活或重复计数
           if (h !== null && h !== tabId) return { stop: 'lock' };
           const next = applyResult(s, msg.uid, msg.result, now());
-          if (next !== s) await commit(myUid, next);
+          if (next !== s) await commit(myUid, next, ctx);
           // 本次上报让队列停下（自动暂停 fails/trial，或跑空转 idle）：本次运行到此结束，
           // 之后即使用户点继续/再入队，也要走新的 claim 开跑
           if (s.status === 'running' && next.status !== 'running') revoke(myUid);
@@ -301,13 +309,30 @@
         }
         case 'autoPause': {
           if (!AUTO_PAUSE_CODES.has(msg.code)) return { error: `未知的自动暂停原因：${msg.code}` };
-          return commitStop(myUid, pauseQueue(s, msg.code, now()));
+          return commitStop(myUid, pauseQueue(s, msg.code, now()), ctx);
         }
         case 'sleepCheck':
           return { keepGoing: touch(myUid, tabId, s) === tabId && s.status === 'running' };
         default:
           return { error: `未知的队列操作：${msg.op}` };
       }
+    }
+
+    function notify(evt) {
+      try {
+        const r = onCommit(evt);
+        if (r && typeof r.then === 'function') r.then(null, (e) => console.warn('[WB] 队列提交后回调失败', e));
+      } catch (e) {
+        console.warn('[WB] 队列提交后回调失败', e);
+      }
+    }
+
+    // 串行链内：处理消息，若有提交则在回复确定后通知 onCommit
+    async function processAndNotify(msg, myUid, tabId) {
+      const ctx = onCommit ? {} : null;
+      const reply = await process(msg, myUid, tabId, ctx);
+      if (ctx && 'after' in ctx) notify({ op: msg.op, myUid, msg, before: ctx.before, after: ctx.after, reply });
+      return reply;
     }
 
     const OPS = new Set(['get', 'enqueue', 'pause', 'resume', 'clear', 'requeueFailed',
@@ -325,7 +350,7 @@
           await sleep(ms);
           return await serial(myUid, () => process({ op: 'sleepCheck' }, myUid, tabId));
         }
-        return await serial(myUid, () => process(msg, myUid, tabId));
+        return await serial(myUid, () => processAndNotify(msg, myUid, tabId));
       } catch (e) {
         return { error: String((e && e.message) || e) };
       }

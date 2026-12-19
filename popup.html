@@ -23,6 +23,20 @@
       color: #555;
       line-height: 1.6;
     }
+    .dash-btn {
+      display: block;
+      width: 100%;
+      margin-top: 12px;
+      padding: 8px 0;
+      border: none;
+      border-radius: 6px;
+      background: #1E5EC8;
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .dash-btn:hover { background: #184EA6; }
     .hint {
       margin-top: 12px;
       padding: 10px;
@@ -42,6 +56,7 @@
     打开任意微博用户主页，右上角面板可批量屏蔽 TA 的关注（会自动跳过你已关注的人）。<br>
     在微博操作栏点击"拉黑点赞者"，可批量屏蔽给该微博点赞的人（先抓取、确认后再执行）。
   </div>
+  <button id="open-dashboard" class="dash-btn" type="button">打开看板</button>
   <script src="popup.js"></script>
 </body>
 </html>

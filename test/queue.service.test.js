@@ -541,3 +541,170 @@ test('store.set 失败时 clear 仍立即生效：执行器取不到人', async 
   assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'empty' });
   assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
 });
+
+// ── 看板计划 Task 2：提交后回调 onCommit（任务记录旁路，不改变队列语义）─────────────
+
+function setupCommit(onCommitImpl) {
+  const store = memStore();
+  const now = clock();
+  const calls = [];
+  const onCommit = (evt) => { calls.push(evt); if (onCommitImpl) return onCommitImpl(evt); };
+  const svc = createQueueService({ store, now, sleep: async () => {}, onCommit });
+  return { store, now, calls, svc };
+}
+
+test('onCommit：enqueue/report/clear/requeueFailed/pause 各调用一次，带 before/after', async () => {
+  const { store, calls, svc } = setupCommit();
+  const enqMsg = { op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's', task: { kind: 'follows', targetUid: '7' } };
+  await svc.handle(enqMsg, 1);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].op, 'enqueue');
+  assert.strictEqual(calls[0].myUid, '9');
+  assert.strictEqual(calls[0].msg, enqMsg);                       // 原消息原样转入（含 task 字段）
+  assert.strictEqual(calls[0].before.items.length, 0);
+  assert.deepStrictEqual(calls[0].after.items.map((i) => i.uid), ['1', '2']);
+  // 回调时状态已落盘：after 与存储一致
+  assert.deepStrictEqual(store.data[KEY].items.map((i) => i.uid), ['1', '2']);
+
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'fail' }, 1);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(calls[1].op, 'report');
+  assert.strictEqual(calls[1].msg.uid, '1');
+  assert.deepStrictEqual(calls[1].before.items.map((i) => i.uid), ['1', '2']);
+  assert.deepStrictEqual(calls[1].after.items.map((i) => i.uid), ['2']);
+  assert.deepStrictEqual(calls[1].after.failed.map((f) => f.uid), ['1']);
+
+  await svc.handle({ op: 'requeueFailed', myUid: '9' }, -1);
+  assert.strictEqual(calls.length, 3);
+  assert.strictEqual(calls[2].op, 'requeueFailed');
+  assert.deepStrictEqual(calls[2].before.failed.map((f) => f.uid), ['1']);
+  assert.deepStrictEqual(calls[2].after.items.map((i) => i.uid), ['2', '1']);
+  assert.deepStrictEqual(calls[2].after.failed, []);
+
+  await svc.handle({ op: 'pause', myUid: '9' }, -1);
+  assert.strictEqual(calls.length, 4);
+  assert.strictEqual(calls[3].op, 'pause');
+  assert.strictEqual(calls[3].before.status, 'running');
+  assert.strictEqual(calls[3].after.status, 'paused');
+
+  await svc.handle({ op: 'clear', myUid: '9' }, 1);
+  assert.strictEqual(calls.length, 5);
+  assert.strictEqual(calls[4].op, 'clear');
+  assert.strictEqual(calls[4].before.items.length, 2);
+  assert.strictEqual(calls[4].after.items.length, 0);
+
+  // 回复也随事件交出，与 handle 的返回一致
+  assert.strictEqual(calls[0].reply.added, 2);
+  assert.deepStrictEqual(calls.map((c) => c.op), ['enqueue', 'report', 'requeueFailed', 'pause', 'clear']);
+});
+
+test('onCommit：resume 与 autoPause 也在提交后调用', async () => {
+  const { calls, svc } = setupCommit();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  await svc.handle({ op: 'resume', myUid: '9' }, -1);
+  assert.deepStrictEqual(calls.map((c) => c.op), ['enqueue', 'autoPause', 'resume']);
+  assert.strictEqual(calls[2].before.status, 'paused');
+  assert.strictEqual(calls[2].after.status, 'running');
+  // 未知的 autoPause 原因不提交，不回调
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'nope' }, 1);
+  assert.strictEqual(calls.length, 3);
+});
+
+test('onCommit：get/claim/next/sleep 与被忽略的 report 不调用', async () => {
+  const { calls, svc } = setupCommit();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  calls.length = 0;
+  await svc.handle({ op: 'get', myUid: '9' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1);
+  // 不在队头的 uid：applyResult 返回原对象，不提交
+  const ignored = await svc.handle({ op: 'report', myUid: '9', uid: '2', result: 'ok' }, 1);
+  assert.deepStrictEqual(ignored.state.items.map((i) => i.uid), ['1', '2']);
+  // 未知结果：同样忽略
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'weird' }, 1);
+  // 非持有者上报被拒
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 2);
+  assert.strictEqual(calls.length, 0);
+});
+
+test('onCommit：store.set 失败时 commit 不回调；commitStop（pause）照样回调', async () => {
+  const { store, calls, svc } = setupCommit();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  calls.length = 0;
+  store.set = async () => { throw new Error('quota'); };
+  const r = await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(2), source: 's' }, 1);
+  assert.ok(r.error);
+  assert.strictEqual(calls.length, 0);                              // 内存未前进，不通知
+  const p = await svc.handle({ op: 'pause', myUid: '9' }, 1);
+  assert.ok(p.persistError);
+  assert.strictEqual(calls.length, 1);                              // 内存已停，照样通知
+  assert.strictEqual(calls[0].op, 'pause');
+  assert.strictEqual(calls[0].after.status, 'paused');
+});
+
+test('onCommit 抛错不影响队列回复', async () => {
+  const warned = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => { warned.push(a); };
+  try {
+    const { store, svc } = setupCommit(() => { throw new Error('x'); });
+    const r = await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+    assert.strictEqual(r.added, 1);
+    assert.strictEqual(r.error, undefined);
+    assert.deepStrictEqual(store.data[KEY].items.map((i) => i.uid), ['1']);
+    // 后续操作照常
+    const g = await svc.handle({ op: 'get', myUid: '9' }, 1);
+    assert.deepStrictEqual(g.state.items.map((i) => i.uid), ['1']);
+    const p = await svc.handle({ op: 'pause', myUid: '9' }, 1);
+    assert.strictEqual(p.state.status, 'paused');
+    assert.strictEqual(p.error, undefined);
+    assert.ok(warned.length >= 2);
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('onCommit 返回被拒绝的 promise：只告警，回复不变', async () => {
+  const warned = [];
+  const origWarn = console.warn;
+  console.warn = (...a) => { warned.push(a); };
+  try {
+    const { svc } = setupCommit(() => Promise.reject(new Error('async-x')));
+    const r = await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+    assert.strictEqual(r.added, 1);
+    await new Promise((res) => setImmediate(res));
+    assert.strictEqual(warned.length, 1);
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('onCommit：在串行链内按提交顺序调用（并发 enqueue）', async () => {
+  const store = memStore();
+  const rawSet = store.set;
+  const log = [];
+  store.set = async function (o) {
+    // 在调用时（而非完成时）记录：链外通知的变异里，第二次落盘会在第一次 onCommit 之前就开始
+    log.push('set:' + o[KEY].items.map((i) => i.uid).join(','));
+    await new Promise((r) => setTimeout(r, 5));
+    return rawSet.call(this, o);
+  };
+  const calls = [];
+  const svc = createQueueService({
+    store, now: clock(), sleep: async () => {},
+    onCommit: (e) => { log.push('onCommit:' + e.msg.source); calls.push(e); },
+  });
+  await Promise.all([
+    svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 'a' }, 1),
+    svc.handle({ op: 'enqueue', myUid: '9', entries: ents(3), source: 'b' }, 2),
+  ]);
+  assert.deepStrictEqual(calls.map((c) => c.msg.source), ['a', 'b']);
+  // 「在链内」：第二次落盘开始之前，第一次的 onCommit 必须已经调用（严格交替）
+  assert.deepStrictEqual(log, ['set:1,2', 'onCommit:a', 'set:1,2,3', 'onCommit:b']);
+  // 第二次的 before 就是第一次的 after
+  assert.strictEqual(calls[1].before, calls[0].after);
+});

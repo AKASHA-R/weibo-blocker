@@ -204,3 +204,42 @@ test('fetchPostLikers 透传 onCooldown 与 throttle 给 paginate', async () => 
   assert.strictEqual(seen.onCooldown, onCooldown);
   assert.strictEqual(seen.throttle, throttle);
 });
+
+// ── 看板（2026-12-19）：点赞任务标题要博主昵称，resolveNumericMid 经 onOwner 把已读到的作者信息交出来 ──
+test('resolveNumericMid 调用 onOwner 且返回值不变', async () => {
+  const seen = [];
+  const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { idstr: '8100000005', screen_name: '示例博主丁' } });
+  const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet, onOwner: (o) => seen.push(o) });
+  assert.strictEqual(mid, '4900000000000002');
+  assert.deepStrictEqual(seen, [{ uid: '8100000005', screenName: '示例博主丁' }]);
+  // 不传 onOwner 时行为不变
+  assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet }), '4900000000000002');
+});
+
+test('resolveNumericMid：作者缺 screen_name 时 onOwner 拿到空串', async () => {
+  const seen = [];
+  const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { id: 8100000005 } });
+  await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet, onOwner: (o) => seen.push(o) });
+  assert.deepStrictEqual(seen, [{ uid: '8100000005', screenName: '' }]);
+});
+
+test('resolveNumericMid：作者对不上（中止返回 null）时不调用 onOwner；onOwner 抛错不影响返回值', async () => {
+  await withWarnSpy(async () => {
+    const seen = [];
+    const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { idstr: '1111111111', screen_name: '别人' } });
+    assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet, onOwner: (o) => seen.push(o) }), null);
+    assert.deepStrictEqual(seen, []);
+    const okGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { idstr: '8100000005', screen_name: 'a' } });
+    assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: okGet, onOwner: () => { throw new Error('x'); } }),
+      '4900000000000002');
+  });
+});
+
+test('m 通道回落时也调用 onOwner（data.user.screen_name）', async () => {
+  const seen = [];
+  const web = async () => { throw new core.RateLimitedError(); };
+  const m = async () => ({ ok: 1, data: { id: '4900000000000003', mid: '4900000000000003', user: { id: 8100000006, screen_name: '示例博主戊' } } });
+  const mid = await resolveNumericMid('8100000006', 'Qrs2DefGh', { weiboGet: web, mGet: m, onOwner: (o) => seen.push(o) });
+  assert.strictEqual(mid, '4900000000000003');
+  assert.deepStrictEqual(seen, [{ uid: '8100000006', screenName: '示例博主戊' }]);
+});
