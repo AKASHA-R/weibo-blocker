@@ -3,7 +3,9 @@
   const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
   const N = core.normalizeUid;
 
-  // 单个拉黑：返回 'ok' | 'already' | 'ratelimited' | 'fail'
+  // 单个拉黑：返回 'ok' | 'already' | 'ratelimited' | 'fail' | 'transient'
+  // 'fail' = 确定性失败（接口有响应且明确拒绝）；'transient' = 临时性失败（HTTP 错误/非 JSON/网络错误/XSRF 失效），
+  // 后台队列据此把人留在队头重试，两者都计入连续失败停机（docs/superpowers/specs/2026-12-18-background-block-queue-design.md §5.2）。
   // 判据：docs/observations.md A.6.5 实测——新拉黑与重复拉黑都是 ok:1，重复拉黑带 is_new:false。
   async function blockUid(uid, deps = {}) {
     const post = deps.weiboPost || core.weiboPost;
@@ -12,11 +14,11 @@
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
     } catch (e) {
       // 只有真 418（weiboPost 抛 RateLimitedError，code=RATE_LIMITED）才交给 throttle 冷却重试。
-      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按 fail 计——连续 3 次即停，
+      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按临时性失败 transient 计——连续 3 次即停，
       // 并把真实原因打到控制台，而不是冷却 7 分钟后以"限流"名义中止（2026-12-18 对抗审查）。
       if (e && e.code === 'RATE_LIMITED') return 'ratelimited';
-      (core.warn || console.warn)('拉黑请求失败（非限流）', N(uid), e && e.message);
-      return 'fail';
+      (core.warn || console.warn)('拉黑请求失败（非限流，临时性）', N(uid), e && e.message);
+      return 'transient';
     }
     if (data && data.ok === 1) return data.is_new === false ? 'already' : 'ok';
     // ok 非 1 的情况 A.6.5 未采样到，下面的文本判据仍是启发式兜底。

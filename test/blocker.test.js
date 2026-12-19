@@ -102,10 +102,12 @@ test('blockUid: {ok:1} → ok；{ok:1,is_new:true} → ok', async () => {
 });
 
 // 2026-12-18 对抗审查（并发 I1）推翻旧语义"任何抛错都按限流"：XSRF 失效（403）/非 JSON 等会被冷却 7 分钟后
-// 才以"限流"名义中止，掩盖真实原因。现在只有真 418（code=RATE_LIMITED）走冷却，其余算 fail（连续 3 次即停）。
-test('blockUid: 只有 RATE_LIMITED（HTTP 418）→ ratelimited；其他抛错 → fail', async () => {
-  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('接口返回 HTTP 403'); } }), 'fail');
-  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('拉黑接口返回非JSON'); } }), 'fail');
+// 才以"限流"名义中止，掩盖真实原因。现在只有真 418（code=RATE_LIMITED）走冷却。
+// 2026-12-18 后台队列：其余抛错（HTTP 错误/非 JSON/网络错误）是临时性失败 → 'transient'（队列里留在队头重试，
+// 仍计入连续失败 3 次停机）；接口有响应且明确拒绝的才是确定性失败 'fail'（见下方 ok:0 未知）。
+test('blockUid: 只有 RATE_LIMITED（HTTP 418）→ ratelimited；其他抛错 → transient', async () => {
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('接口返回 HTTP 403'); } }), 'transient');
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('拉黑接口返回非JSON'); } }), 'transient');
   assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw Object.assign(new Error('418'), { code: 'RATE_LIMITED', status: 418 }); } }), 'ratelimited');
 });
 
