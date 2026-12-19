@@ -1,0 +1,355 @@
+'use strict';
+// 任务记录：按来源（某人的关注 / 某条微博的点赞者）记录入队人员与处理结果，供看板显示进度。
+// 设计见 docs/superpowers/specs/2026-12-19-task-dashboard-design.md（§10 优先），
+// 计划见 docs/superpowers/plans/2026-12-19-task-dashboard.md Task 1。
+// 本文件上半是纯状态迁移（不修改入参，返回新对象）；下半是后台服务包装。
+// 任务记录是队列的**旁路**：只在队列服务提交状态之后被动更新，写失败只告警，绝不影响队列；
+// 本模块不读写 wb_queue_*。
+//
+// 存储：索引 wb_tasks_${myUid} = { tasks: TaskMeta[], owner: { [uid]: taskId } }
+//       人员 wb_task_${myUid}_${taskId} = { people: { [uid]: { label, status, at } } }
+// owner 只登记状态为 queued 或 failed 的人（即「此刻由哪个任务负责」）。
+(function (root) {
+  const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
+  const N = core.normalizeUid;
+
+  // 上报结果 -> 人员状态；transient 等不在表里的结果不改记录
+  const RESULT_STATUS = { ok: 'done', already: 'already', skipped: 'skipped', fail: 'failed' };
+  const OWNED = new Set(['queued', 'failed']);
+  const META_FIELDS = ['title', 'targetUid', 'targetName', 'postId', 'totalCount', 'fetchedCount',
+    'excludedWhitelist', 'excludedBlocked'];
+  const NUM_FIELDS = new Set(['totalCount', 'fetchedCount', 'excludedWhitelist', 'excludedBlocked']);
+
+  function emptyIndex() {
+    return { tasks: [], owner: {} };
+  }
+
+  function taskIdFor(task, source) {
+    if (task && task.kind === 'follows' && N(task.targetUid)) return `follows:${N(task.targetUid)}`;
+    if (task && task.kind === 'likers' && task.postId != null && String(task.postId).trim()) {
+      return `likers:${String(task.postId).trim()}`;
+    }
+    return `source:${source == null ? '' : String(source)}`;
+  }
+
+  function ownerOf(index, uid) {
+    const u = N(uid);
+    if (!u || !index || !index.owner) return null;
+    return Object.prototype.hasOwnProperty.call(index.owner, u) ? index.owner[u] : null;
+  }
+
+  function cleanField(k, v) {
+    if (v == null) return null;
+    if (k === 'targetUid') return N(v) || null;
+    if (NUM_FIELDS.has(k)) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+    return String(v);
+  }
+
+  // 新建或合并任务元数据：新值为 null/undefined 时保留旧值；createdAt 不变，updatedAt = now
+  function mergeMeta(old, taskId, task, source, now) {
+    const kind = taskId.startsWith('follows:') ? 'follows' : taskId.startsWith('likers:') ? 'likers' : 'source';
+    const meta = old ? { ...old } : {
+      id: taskId, kind, title: null, targetUid: null, targetName: null, postId: null, totalCount: null,
+      fetchedCount: null, excludedWhitelist: null, excludedBlocked: null, createdAt: now, updatedAt: now,
+    };
+    const fresh = { ...(task || {}) };
+    // source 兜底标题只用于新建任务；已有任务没带 title 时保留旧标题
+    if (!old && fresh.title == null && source != null && String(source)) fresh.title = String(source);
+    for (const k of META_FIELDS) {
+      const v = cleanField(k, fresh[k]);
+      if (v != null) meta[k] = v;
+    }
+    if (meta.title == null) meta.title = taskId;
+    meta.updatedAt = now;
+    return meta;
+  }
+
+  // 只改 updatedAt 的任务列表拷贝
+  function touchTasks(tasks, ids, now) {
+    return tasks.map((m) => (ids.has(m.id) ? { ...m, updatedAt: now } : m));
+  }
+
+  function copyIndex(index) {
+    return { tasks: (index.tasks || []).slice(), owner: { ...(index.owner || {}) } };
+  }
+
+  // 入队：entries 里的人归入 taskId 任务。inQueueBefore = 入队前队列 items 的 uid。
+  // - 入队前已在队列里、且归别的任务负责 → 本任务记 dup，owner 不变（本任务已拉黑过的人保留原状态）
+  // - 入队前已在队列里、且归本任务 → 保持 queued（同来源重抓不改成 dup）
+  // - 入队前已在队列里、但 owner 里没有（看板上线前入队 / 记录落后）→ 认领为 queued
+  // - 入队前不在队列里 → queued，owner 指向本任务。若此前 owner 是别的任务（例如那边失败的人被
+  //   本次重新入队，队列会把他从失败列表收回），返回 moved: { uid: 原任务 id }，由调用方把原任务里的
+  //   这个人改记为 dup。
+  function recordEnqueue(index, people, opts, now) {
+    const { task, source, entries, inQueueBefore } = opts || {};
+    const taskId = taskIdFor(task, source);
+    const inQ = new Set((inQueueBefore || []).map(N));
+    const seen = new Set();
+    const list = [];
+    for (const e of entries || []) {
+      const uid = N(e && e.uid);
+      if (!uid || seen.has(uid)) continue;                 // 同 queue.enqueue：空 uid 丢弃、同批重复只取第一个
+      seen.add(uid);
+      list.push({ uid, label: String((e && e.label) || '') });
+    }
+    const idx = copyIndex(index);
+    const existing = idx.tasks.findIndex((m) => m.id === taskId);
+    if (!list.length && existing < 0) return { index, people, taskId, moved: {} };
+
+    const p = { ...(people || {}) };
+    const moved = {};
+    for (const { uid, label } of list) {
+      const cur = p[uid];
+      const own = Object.prototype.hasOwnProperty.call(idx.owner, uid) ? idx.owner[uid] : null;
+      if (inQ.has(uid)) {
+        if (own === taskId) {
+          if (!cur || cur.status !== 'queued') p[uid] = { label: (cur && cur.label) || label, status: 'queued', at: now };
+        } else if (own) {
+          if (!cur || (cur.status !== 'done' && cur.status !== 'already')) p[uid] = { label, status: 'dup', at: now };
+        } else {
+          p[uid] = { label, status: 'queued', at: now };
+          idx.owner[uid] = taskId;
+        }
+      } else {
+        if (own && own !== taskId) moved[uid] = own;
+        p[uid] = { label, status: 'queued', at: now };
+        idx.owner[uid] = taskId;
+      }
+    }
+    const meta = mergeMeta(existing >= 0 ? idx.tasks[existing] : null, taskId, task, source, now);
+    if (existing >= 0) idx.tasks[existing] = meta; else idx.tasks.push(meta);
+    return { index: idx, people: p, taskId, moved };
+  }
+
+  // 把别的任务里被本次入队接手的人改记为 dup（recordEnqueue 的 moved 的配套）
+  function markMoved(people, uids, now) {
+    const p = { ...(people || {}) };
+    for (const uid of uids) {
+      const cur = p[uid];
+      if (cur && OWNED.has(cur.status)) p[uid] = { ...cur, status: 'dup', at: now };
+    }
+    return p;
+  }
+
+  function recordReport(index, people, uid, result, now) {
+    const u = N(uid);
+    const taskId = ownerOf(index, u);
+    const status = RESULT_STATUS[result];
+    if (!taskId || !status) return { index, people };
+    const p = { ...(people || {}) };
+    p[u] = { label: (p[u] && p[u].label) || '', status, at: now };
+    const idx = copyIndex(index);
+    if (!OWNED.has(status)) delete idx.owner[u];
+    idx.tasks = touchTasks(idx.tasks, new Set([taskId]), now);
+    return { index: idx, people: p };
+  }
+
+  // 清空：队列的 clearQueue 同时清掉 items 与失败列表，所以 queued 与 failed 都记为 cleared
+  function recordClear(index, peopleByTask, now) {
+    const out = { ...(peopleByTask || {}) };
+    const changed = new Set();
+    for (const taskId of Object.keys(out)) {
+      const p = out[taskId] || {};
+      let next = null;
+      for (const uid of Object.keys(p)) {
+        if (!OWNED.has(p[uid] && p[uid].status)) continue;
+        if (!next) next = { ...p };
+        next[uid] = { ...p[uid], status: 'cleared', at: now };
+      }
+      if (next) { out[taskId] = next; changed.add(taskId); }
+    }
+    const idx = copyIndex(index);
+    idx.owner = {};
+    idx.tasks = touchTasks(idx.tasks, changed, now);
+    return { index: idx, peopleByTask: out };
+  }
+
+  // 失败重新入队：uids = 被收回队列的失败者，failed -> queued，owner 保留
+  function recordRequeue(index, peopleByTask, uids, now) {
+    const out = { ...(peopleByTask || {}) };
+    const changed = new Set();
+    for (const raw of uids || []) {
+      const uid = N(raw);
+      const taskId = ownerOf(index, uid);
+      if (!taskId || !out[taskId]) continue;
+      const cur = out[taskId][uid];
+      if (!cur || cur.status !== 'failed') continue;
+      if (!changed.has(taskId)) out[taskId] = { ...out[taskId] };
+      out[taskId][uid] = { ...cur, status: 'queued', at: now };
+      changed.add(taskId);
+    }
+    if (!changed.size) return { index, peopleByTask: out };
+    const idx = copyIndex(index);
+    idx.tasks = touchTasks(idx.tasks, changed, now);
+    return { index: idx, peopleByTask: out };
+  }
+
+  // 移除任务：只要本任务名下没有「仍在队列 items 里」的人即可移除。
+  // 记录为 queued 却已不在队列里的人（待核对）不挡移除。
+  // queueFailedUids：队列失败列表里的 uid。本任务名下还有失败者时拒绝移除——移除会删掉他们的 owner，
+  // 之后全局「失败的重新入队」把他们放回队列，就不再属于任何任务，看板数字与队列对不上（spec 反目标 2）。
+  function removeTask(index, taskId, queueItemUids, queueFailedUids) {
+    if (!index || !(index.tasks || []).some((m) => m.id === taskId)) {
+      return { index, removed: false, reason: '任务不存在或已被移除' };
+    }
+    const inQ = new Set((queueItemUids || []).map(N));
+    const owner = index.owner || {};
+    const pending = Object.keys(owner).filter((uid) => owner[uid] === taskId && inQ.has(uid)).length;
+    if (pending) return { index, removed: false, reason: `该任务还有 ${pending} 人在队列里等待拉黑，处理完后才能移除` };
+    const inFailed = new Set((queueFailedUids || []).map(N));
+    const failed = Object.keys(owner).filter((uid) => owner[uid] === taskId && inFailed.has(uid)).length;
+    if (failed) return { index, removed: false, reason: `该任务还有 ${failed} 人拉黑失败，请先点「失败的重新入队」处理完再移除` };
+    const idx = copyIndex(index);
+    idx.tasks = idx.tasks.filter((m) => m.id !== taskId);
+    for (const uid of Object.keys(idx.owner)) if (idx.owner[uid] === taskId) delete idx.owner[uid];
+    return { index: idx, removed: true };
+  }
+
+  // ── 后台服务（本文件下半）─────────────────────────────────
+  // 只在扩展后台实例化一份，由队列服务的 onCommit 回调驱动。同一账号的更新串行处理（照 queue.js 的 serial）。
+
+  const indexKey = (myUid) => `wb_tasks_${myUid}`;
+  const peopleKey = (myUid, taskId) => `wb_task_${myUid}_${taskId}`;
+  const HANDLED_OPS = new Set(['enqueue', 'report', 'clear', 'requeueFailed']);
+
+  function reviveIndex(raw) {
+    if (!raw || typeof raw !== 'object') return emptyIndex();
+    return {
+      tasks: Array.isArray(raw.tasks) ? raw.tasks.filter((m) => m && typeof m.id === 'string') : [],
+      owner: (raw.owner && typeof raw.owner === 'object') ? raw.owner : {},
+    };
+  }
+  function revivePeople(raw) {
+    return (raw && raw.people && typeof raw.people === 'object') ? raw.people : {};
+  }
+
+  function createTaskLog(opts) {
+    const store = opts.store;
+    const warn = opts.warn || ((...a) => console.warn(...a));
+    const clock = opts.now || (() => Date.now());
+    const chains = new Map();   // myUid -> Promise
+
+    function serial(myUid, fn) {
+      const prev = chains.get(myUid) || Promise.resolve();
+      const run = prev.then(fn, fn);
+      chains.set(myUid, run.catch(() => {}));
+      return run;
+    }
+
+    async function loadIndex(myUid) {
+      const k = indexKey(myUid);
+      return reviveIndex(((await store.get(k)) || {})[k]);
+    }
+    async function loadPeople(myUid, taskIds) {
+      const ids = [...new Set(taskIds)];
+      const out = {};
+      if (!ids.length) return out;
+      const rec = (await store.get(ids.map((id) => peopleKey(myUid, id)))) || {};
+      for (const id of ids) out[id] = revivePeople(rec[peopleKey(myUid, id)]);
+      return out;
+    }
+    // 索引与改动过的人员键一次 set 写入
+    async function save(myUid, index, peopleByTask, changedIds) {
+      const o = { [indexKey(myUid)]: index };
+      for (const id of changedIds) o[peopleKey(myUid, id)] = { people: peopleByTask[id] };
+      await store.set(o);
+    }
+
+    async function apply(evt, myUid) {
+      const { op } = evt;
+      const msg = evt.msg || {};
+      const index = await loadIndex(myUid);
+      const now = clock();
+      if (op === 'enqueue') {
+        const before = (evt.before && evt.before.items) || [];
+        const taskId = taskIdFor(msg.task, msg.source);
+        // 索引里没有这个任务（新建，或被移除过）时人员一律从空开始，不读存储里可能残留的旧人员键：
+        // 移除任务时人员键删除可能失败或 store 不支持 remove，读了会把旧记录复活到新任务下
+        const known = index.tasks.some((m) => m.id === taskId);
+        const cur = known ? await loadPeople(myUid, [taskId]) : { [taskId]: {} };
+        const r = recordEnqueue(index, cur[taskId], {
+          task: msg.task, source: msg.source, entries: msg.entries, inQueueBefore: before.map((i) => i.uid),
+        }, now);
+        if (r.index === index) return;
+        const byTask = { [taskId]: r.people };
+        const movedFrom = {};
+        for (const [uid, from] of Object.entries(r.moved || {})) (movedFrom[from] = movedFrom[from] || []).push(uid);
+        const others = await loadPeople(myUid, Object.keys(movedFrom));
+        for (const from of Object.keys(movedFrom)) byTask[from] = markMoved(others[from], movedFrom[from], now);
+        await save(myUid, r.index, byTask, Object.keys(byTask));
+      } else if (op === 'report') {
+        const taskId = ownerOf(index, msg.uid);
+        if (!taskId) return;
+        const cur = await loadPeople(myUid, [taskId]);
+        const r = recordReport(index, cur[taskId], msg.uid, msg.result, now);
+        if (r.index === index) return;
+        await save(myUid, r.index, { [taskId]: r.people }, [taskId]);
+      } else if (op === 'clear') {
+        const ids = Object.values(index.owner);
+        if (!ids.length) return;
+        const cur = await loadPeople(myUid, ids);
+        const r = recordClear(index, cur, now);
+        await save(myUid, r.index, r.peopleByTask, Object.keys(r.peopleByTask));
+      } else if (op === 'requeueFailed') {
+        const after = new Set(((evt.after && evt.after.items) || []).map((i) => N(i.uid)));
+        const uids = ((evt.before && evt.before.failed) || []).map((f) => N(f.uid)).filter((u) => after.has(u));
+        const ids = uids.map((u) => ownerOf(index, u)).filter(Boolean);
+        if (!ids.length) return;
+        const cur = await loadPeople(myUid, ids);
+        const r = recordRequeue(index, cur, uids, now);
+        if (r.index === index) return;
+        await save(myUid, r.index, r.peopleByTask, Object.keys(r.peopleByTask));
+      }
+    }
+
+    // 队列服务 onCommit 回调：同步返回，工作挂到该账号的串行链上；任何异常只告警
+    function onQueueCommit(evt) {
+      try {
+        if (!evt || !HANDLED_OPS.has(evt.op)) return;
+        const myUid = N(evt.myUid);
+        if (!myUid) return;
+        serial(myUid, () => apply(evt, myUid)).catch((e) => warn('任务记录写入失败', e));
+      } catch (e) {
+        warn('任务记录写入失败', e);
+      }
+    }
+
+    // 看板「移除任务」：queueState 为队列服务当前状态（只读），判断本任务是否还有人在队列里
+    function removeTaskFor(myUid, taskId, queueState) {
+      const u = N(myUid);
+      if (!u) return Promise.resolve({ removed: false, reason: 'myUid 为空' });
+      return serial(u, async () => {
+        const index = await loadIndex(u);
+        const items = (queueState && Array.isArray(queueState.items)) ? queueState.items : [];
+        const failed = (queueState && Array.isArray(queueState.failed)) ? queueState.failed : [];
+        const r = removeTask(index, taskId, items.map((i) => i.uid), failed.map((f) => f.uid));
+        if (!r.removed) return { removed: false, reason: r.reason };
+        await store.set({ [indexKey(u)]: r.index });
+        // 人员键删除失败只留下孤立键（索引里已无此任务，看板不会显示；同来源再入队时也不会读它），只告警
+        try {
+          if (typeof store.remove === 'function') await store.remove(peopleKey(u, taskId));
+          else warn('任务人员记录未删除：store 不支持 remove', peopleKey(u, taskId));
+        } catch (e) { warn('任务人员记录删除失败', e); }
+        return { removed: true };
+      }).catch((e) => {
+        warn('任务记录写入失败', e);
+        return { removed: false, reason: `移除失败：${String((e && e.message) || e)}` };
+      });
+    }
+
+    // 等待串行链跑完（测试用）：不给 myUid 时等所有账号
+    function idle(myUid) {
+      if (myUid != null) return chains.get(N(myUid)) || Promise.resolve();
+      return Promise.all([...chains.values()]).then(() => {});
+    }
+
+    return { onQueueCommit, removeTask: removeTaskFor, idle };
+  }
+
+  const api = {
+    emptyIndex, taskIdFor, ownerOf, recordEnqueue, recordReport, recordClear, recordRequeue, removeTask,
+    createTaskLog,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else Object.assign(root, api);
+})(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : (typeof self !== 'undefined' ? (self.WB = self.WB || {}) : {}));

@@ -1,0 +1,492 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const T = require('../tasklog.js');
+const Q = require('../queue.js');
+
+const task = { kind: 'follows', targetUid: 8100000003, targetName: '示例博主乙', title: '@示例博主乙 的关注',
+  totalCount: 2840, fetchedCount: 192, excludedWhitelist: 1, excludedBlocked: 0 };
+const taskB = { kind: 'likers', postId: 'Qrs1', targetUid: '123', targetName: '博主', title: '@博主 的一条微博',
+  totalCount: 500, fetchedCount: 180, excludedWhitelist: 0, excludedBlocked: 2 };
+const A_ID = 'follows:8100000003';
+const B_ID = 'likers:Qrs1';
+const ent = (...u) => u.map((uid) => ({ uid, label: 'n' + uid }));
+const deepCopy = (o) => JSON.parse(JSON.stringify(o));
+
+// 依次执行入队，返回 { index, peopleByTask }
+function enq(index, peopleByTask, t, entries, inQueueBefore, now) {
+  const id = T.taskIdFor(t, 's');
+  const r = T.recordEnqueue(index, peopleByTask[id] || {}, { task: t, source: 's', entries, inQueueBefore }, now);
+  return { index: r.index, peopleByTask: { ...peopleByTask, [r.taskId]: r.people }, r };
+}
+
+test('taskIdFor：关注/点赞/旧消息', () => {
+  assert.strictEqual(T.taskIdFor(task, 's'), 'follows:8100000003');
+  assert.strictEqual(T.taskIdFor({ kind: 'likers', postId: 'Qrs1' }, 's'), 'likers:Qrs1');
+  assert.strictEqual(T.taskIdFor(null, '@X 的关注'), 'source:@X 的关注');
+  // 任务信息不完整（缺 targetUid / postId）时退回 source，不生成 'follows:' 这种空 id
+  assert.strictEqual(T.taskIdFor({ kind: 'follows' }, 'src'), 'source:src');
+  assert.strictEqual(T.taskIdFor({ kind: 'likers' }, 'src'), 'source:src');
+  assert.strictEqual(T.taskIdFor({ kind: 'follows', targetUid: ' 42 ' }, 'src'), 'follows:42');
+});
+
+test('emptyIndex：每次返回新对象', () => {
+  const a = T.emptyIndex();
+  assert.deepStrictEqual(a, { tasks: [], owner: {} });
+  a.owner.x = 1;
+  assert.deepStrictEqual(T.emptyIndex(), { tasks: [], owner: {} });
+});
+
+test('recordEnqueue：新任务，人员 queued，owner 登记', () => {
+  const r = T.recordEnqueue(T.emptyIndex(), {}, { task, source: 's', entries: ent('1', 2), inQueueBefore: [] }, 100);
+  assert.strictEqual(r.taskId, 'follows:8100000003');
+  assert.deepStrictEqual(r.people['2'], { label: 'n2', status: 'queued', at: 100 });
+  assert.deepStrictEqual(r.index.owner, { 1: r.taskId, 2: r.taskId });
+  assert.strictEqual(r.index.tasks[0].createdAt, 100);
+  assert.strictEqual(r.index.tasks[0].fetchedCount, 192);
+  const m = r.index.tasks[0];
+  assert.strictEqual(m.id, A_ID);
+  assert.strictEqual(m.kind, 'follows');
+  assert.strictEqual(m.title, '@示例博主乙 的关注');
+  assert.strictEqual(m.targetUid, '8100000003');
+  assert.strictEqual(m.targetName, '示例博主乙');
+  assert.strictEqual(m.totalCount, 2840);
+  assert.strictEqual(m.excludedWhitelist, 1);
+  assert.strictEqual(m.excludedBlocked, 0);
+  assert.strictEqual(m.updatedAt, 100);
+});
+
+test('recordEnqueue：没带任务信息的旧消息按 source 建任务', () => {
+  const r = T.recordEnqueue(T.emptyIndex(), {}, { task: undefined, source: '@X 的关注', entries: ent('1'), inQueueBefore: [] }, 5);
+  assert.strictEqual(r.taskId, 'source:@X 的关注');
+  assert.strictEqual(r.index.tasks[0].kind, 'source');
+  assert.strictEqual(r.index.tasks[0].title, '@X 的关注');
+  assert.strictEqual(r.index.tasks[0].totalCount, null);
+});
+
+test('recordEnqueue：空 uid 丢弃、同批重复只记一次；全部无效时不建任务', () => {
+  const r = T.recordEnqueue(T.emptyIndex(), {}, { task, source: 's',
+    entries: [{ uid: '' }, { uid: null }, { uid: '1', label: 'a' }, { uid: 1, label: 'b' }], inQueueBefore: [] }, 1);
+  assert.deepStrictEqual(Object.keys(r.people), ['1']);
+  assert.strictEqual(r.people['1'].label, 'a');
+  const idx = T.emptyIndex();
+  const r2 = T.recordEnqueue(idx, {}, { task, source: 's', entries: [{ uid: '' }], inQueueBefore: [] }, 1);
+  assert.strictEqual(r2.index.tasks.length, 0);
+});
+
+test('别的任务名下还在队列里的人记 dup，owner 不变', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  st = enq(st.index, st.peopleByTask, taskB, ent('1', '3'), ['1'], 20);
+  const B = st.peopleByTask[B_ID];
+  assert.deepStrictEqual(B['1'], { label: 'n1', status: 'dup', at: 20 });
+  assert.strictEqual(B['3'].status, 'queued');
+  assert.strictEqual(st.index.owner['1'], A_ID);
+  assert.strictEqual(st.index.owner['3'], B_ID);
+  assert.strictEqual(st.index.tasks.length, 2);
+});
+
+test('同来源重抓不把自己的人改成 dup', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1', '2'), [], 10);
+  st = enq(st.index, st.peopleByTask, { ...task, fetchedCount: 195, totalCount: null }, ent('1', '3'), ['1', '2'], 20);
+  const A = st.peopleByTask[A_ID];
+  assert.strictEqual(A['1'].status, 'queued');
+  assert.strictEqual(A['1'].at, 10, '仍在排队的人不改时间戳');
+  assert.strictEqual(A['2'].status, 'queued');
+  assert.strictEqual(A['3'].status, 'queued');
+  assert.strictEqual(st.index.tasks.length, 1);
+  const m = st.index.tasks[0];
+  assert.strictEqual(m.fetchedCount, 195);
+  assert.strictEqual(m.totalCount, 2840, '新值为 null 时保留旧值');
+  assert.strictEqual(m.createdAt, 10);
+  assert.strictEqual(m.updatedAt, 20);
+  assert.deepStrictEqual(st.index.owner, { 1: A_ID, 2: A_ID, 3: A_ID });
+});
+
+test('在队列里但 owner 里没有（看板上线前入队的）→ 认领为 queued', () => {
+  const r = T.recordEnqueue(T.emptyIndex(), {}, { task, source: 's', entries: ent('7'), inQueueBefore: [7] }, 30);
+  assert.deepStrictEqual(r.people['7'], { label: 'n7', status: 'queued', at: 30 });
+  assert.strictEqual(r.index.owner['7'], A_ID);
+});
+
+test('recordEnqueue：别的任务里失败的人被本任务重新入队 → 归本任务，原任务记为 dup', () => {
+  let st = enq(T.emptyIndex(), {}, taskB, ent('1'), [], 10);
+  const rep = T.recordReport(st.index, st.peopleByTask[B_ID], '1', 'fail', 11);
+  st = { index: rep.index, peopleByTask: { [B_ID]: rep.people } };
+  assert.strictEqual(st.index.owner['1'], B_ID);
+  // 队列 enqueue 会把失败列表里的人收回队列（不在 items 里，所以 inQueueBefore 不含他）
+  st = enq(st.index, st.peopleByTask, task, ent('1'), [], 20);
+  assert.strictEqual(st.peopleByTask[A_ID]['1'].status, 'queued');
+  assert.strictEqual(st.index.owner['1'], A_ID);
+  assert.deepStrictEqual(st.r.moved, { 1: B_ID });
+});
+
+test('recordEnqueue：本任务已拉黑的人此刻在别的任务名下排队 → 保留 done，不改成 dup', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  const rep = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'ok', 11);
+  st = { index: rep.index, peopleByTask: { [A_ID]: rep.people } };
+  st = enq(st.index, st.peopleByTask, taskB, ent('1'), [], 12);           // B 把 1 又入队
+  st = enq(st.index, st.peopleByTask, task, ent('1'), ['1'], 13);         // A 重抓
+  assert.strictEqual(st.peopleByTask[A_ID]['1'].status, 'done');
+  assert.strictEqual(st.index.owner['1'], B_ID);
+});
+
+test('recordReport：ok→done / already→already / skipped→skipped 并移出 owner；fail→failed 保留 owner；transient 不变', () => {
+  const st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3', '4', '5'), [], 10);
+  const P = st.peopleByTask[A_ID];
+  const cases = [['1', 'ok', 'done', false], ['2', 'already', 'already', false], ['3', 'skipped', 'skipped', false],
+    ['4', 'fail', 'failed', true]];
+  for (const [uid, result, status, keepOwner] of cases) {
+    const r = T.recordReport(st.index, P, uid, result, 50);
+    assert.deepStrictEqual(r.people[uid], { label: 'n' + uid, status, at: 50 }, result);
+    assert.strictEqual(uid in r.index.owner, keepOwner, result);
+    assert.strictEqual(r.index.tasks[0].updatedAt, 50);
+  }
+  const t = T.recordReport(st.index, P, '5', 'transient', 50);
+  assert.strictEqual(t.people, P);
+  assert.strictEqual(t.index, st.index);
+  assert.deepStrictEqual(t.people['5'], { label: 'n5', status: 'queued', at: 10 });
+  // 数字 uid 也能对上
+  const n = T.recordReport(st.index, P, 1, 'ok', 60);
+  assert.strictEqual(n.people['1'].status, 'done');
+});
+
+test('recordReport：uid 不在 owner 里时原样返回', () => {
+  const st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  const P = st.peopleByTask[A_ID];
+  const r = T.recordReport(st.index, P, '999', 'ok', 50);
+  assert.strictEqual(r.index, st.index);
+  assert.strictEqual(r.people, P);
+  assert.strictEqual(T.ownerOf(st.index, '999'), null);
+  assert.strictEqual(T.ownerOf(st.index, 1), A_ID);
+});
+
+test('recordClear：所有 queued 与 failed 改为 cleared，owner 清空，其余状态不动', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3', '4'), [], 10);
+  st = enq(st.index, st.peopleByTask, taskB, ent('5', '1'), ['1', '2', '3', '4'], 11);   // B: 5 queued, 1 dup
+  let r = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'ok', 12);
+  st = { index: r.index, peopleByTask: { ...st.peopleByTask, [A_ID]: r.people } };
+  r = T.recordReport(st.index, st.peopleByTask[A_ID], '2', 'fail', 13);
+  st = { index: r.index, peopleByTask: { ...st.peopleByTask, [A_ID]: r.people } };
+  const c = T.recordClear(st.index, st.peopleByTask, 99);
+  const A = c.peopleByTask[A_ID], B = c.peopleByTask[B_ID];
+  assert.deepStrictEqual(c.index.owner, {});
+  assert.strictEqual(A['1'].status, 'done');
+  assert.strictEqual(A['1'].at, 12);
+  assert.deepStrictEqual(A['2'], { label: 'n2', status: 'cleared', at: 99 });
+  assert.strictEqual(A['3'].status, 'cleared');
+  assert.strictEqual(A['4'].status, 'cleared');
+  assert.strictEqual(B['5'].status, 'cleared');
+  assert.strictEqual(B['1'].status, 'dup');
+  assert.strictEqual(c.index.tasks.length, 2);
+  assert.ok(c.index.tasks.every((m) => m.updatedAt === 99));
+});
+
+test('recordRequeue：指定 uid 由 failed 改回 queued，owner 保留', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3'), [], 10);
+  for (const uid of ['1', '2']) {
+    const r = T.recordReport(st.index, st.peopleByTask[A_ID], uid, 'fail', 20);
+    st = { index: r.index, peopleByTask: { [A_ID]: r.people } };
+  }
+  const q = T.recordRequeue(st.index, st.peopleByTask, ['1', 999], 30);
+  const A = q.peopleByTask[A_ID];
+  assert.deepStrictEqual(A['1'], { label: 'n1', status: 'queued', at: 30 });
+  assert.strictEqual(A['2'].status, 'failed', '未被收回的失败者不变');
+  assert.strictEqual(A['3'].status, 'queued');
+  assert.strictEqual(A['3'].at, 10);
+  assert.deepStrictEqual(q.index.owner, { 1: A_ID, 2: A_ID, 3: A_ID });
+  assert.strictEqual(q.index.tasks[0].updatedAt, 30);
+});
+
+test('removeTask 只看仍在队列里的 queued', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  st = enq(st.index, st.peopleByTask, taskB, ent('5'), ['1'], 11);
+  // A 有 '1' queued 但 queueItemUids=[] → removed:true，tasks 与 owner 中 A 的条目都删除
+  const ok = T.removeTask(st.index, A_ID, []);
+  assert.strictEqual(ok.removed, true);
+  assert.deepStrictEqual(ok.index.tasks.map((m) => m.id), [B_ID]);
+  assert.deepStrictEqual(ok.index.owner, { 5: B_ID });
+  // A 有 '1' queued 且 queueItemUids=['1'] → removed:false，reason 为非空中文
+  const no = T.removeTask(st.index, A_ID, ['1']);
+  assert.strictEqual(no.removed, false);
+  assert.ok(typeof no.reason === 'string' && /[\u4e00-\u9fa5]/.test(no.reason));
+  assert.strictEqual(no.index, st.index);
+  // 数字 uid 的队列也能对上
+  assert.strictEqual(T.removeTask(st.index, A_ID, [1]).removed, false);
+  // 别的任务的人在队列里不挡本任务
+  assert.strictEqual(T.removeTask(st.index, A_ID, ['5']).removed, true);
+  // 不存在的任务
+  const none = T.removeTask(st.index, 'follows:0', []);
+  assert.strictEqual(none.removed, false);
+  assert.ok(none.reason);
+});
+
+test('纯函数：不修改入参', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3'), [], 10);
+  st = enq(st.index, st.peopleByTask, taskB, ent('4', '1'), ['1', '2', '3'], 11);
+  const r1 = T.recordReport(st.index, st.peopleByTask[A_ID], '2', 'fail', 12);
+  st = { index: r1.index, peopleByTask: { ...st.peopleByTask, [A_ID]: r1.people } };
+  const snapIndex = deepCopy(st.index);
+  const snapPeople = deepCopy(st.peopleByTask);
+  const snapTask = deepCopy(task);
+  const entries = ent('1', '5');
+  const snapEntries = deepCopy(entries);
+  const inQ = ['1', '3', '4'];
+
+  T.recordEnqueue(st.index, st.peopleByTask[A_ID], { task, source: 's', entries, inQueueBefore: inQ }, 20);
+  T.recordEnqueue(st.index, st.peopleByTask[B_ID], { task: taskB, source: 's', entries, inQueueBefore: inQ }, 20);
+  T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'ok', 20);
+  T.recordReport(st.index, st.peopleByTask[A_ID], '3', 'fail', 20);
+  T.recordClear(st.index, st.peopleByTask, 20);
+  T.recordRequeue(st.index, st.peopleByTask, ['2'], 20);
+  T.removeTask(st.index, A_ID, []);
+
+  assert.deepStrictEqual(st.index, snapIndex);
+  assert.deepStrictEqual(st.peopleByTask, snapPeople);
+  assert.deepStrictEqual(task, snapTask);
+  assert.deepStrictEqual(entries, snapEntries);
+  assert.deepStrictEqual(inQ, ['1', '3', '4']);
+});
+
+// ── createTaskLog ─────────────────────────────────────────
+
+// 内存版 store，形状同 chrome.storage.local：get(字符串|数组) -> {[k]: v}
+function memStore() {
+  const data = {};
+  return {
+    data,
+    sets: 0,
+    async get(keys) {
+      const out = {};
+      for (const k of [].concat(keys)) if (k in data) out[k] = JSON.parse(JSON.stringify(data[k]));
+      return out;
+    },
+    async set(o) { this.sets++; for (const k of Object.keys(o)) data[k] = JSON.parse(JSON.stringify(o[k])); },
+    async remove(keys) { for (const k of [].concat(keys)) delete data[k]; },
+  };
+}
+const IDX = 'wb_tasks_9';
+const PK = (id) => `wb_task_9_${id}`;
+
+// 用 queue.js 的纯函数构造一次 enqueue 提交的 before/after
+function qEnqueue(before, t, entries, source = 's') {
+  const after = Q.enqueue(before, entries, source, 1).state;
+  return { evt: { op: 'enqueue', myUid: '9', msg: { op: 'enqueue', myUid: '9', task: t, source, entries }, before, after }, after };
+}
+function qReport(before, uid, result) {
+  const after = Q.applyResult(before, uid, result, 2);
+  return { evt: { op: 'report', myUid: '9', msg: { op: 'report', myUid: '9', uid, result }, before, after }, after };
+}
+
+test('createTaskLog：enqueue→report 两次提交后，存储里索引与人员键正确（假 store）', async () => {
+  const store = memStore();
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, task, ent('1', '2')); s = e1.after;
+  assert.strictEqual(log.onQueueCommit(e1.evt), undefined, 'onQueueCommit 同步返回');
+  const r1 = qReport(s, '1', 'ok'); s = r1.after;
+  log.onQueueCommit(r1.evt);
+  await log.idle('9');
+  assert.deepStrictEqual(warns, []);
+  assert.deepStrictEqual(store.data[IDX].owner, { 2: A_ID });
+  assert.strictEqual(store.data[IDX].tasks.length, 1);
+  assert.strictEqual(store.data[IDX].tasks[0].id, A_ID);
+  assert.strictEqual(store.data[PK(A_ID)].people['1'].status, 'done');
+  assert.strictEqual(store.data[PK(A_ID)].people['2'].status, 'queued');
+
+  // 第二个任务里同一个人 → dup；失败 → requeueFailed → queued；clear → cleared
+  const e2 = qEnqueue(s, taskB, ent('2', '3')); s = e2.after;
+  log.onQueueCommit(e2.evt);
+  const r2 = qReport(s, '2', 'fail'); s = r2.after;
+  log.onQueueCommit(r2.evt);
+  const before = s; s = Q.requeueFailed(s, 3);
+  log.onQueueCommit({ op: 'requeueFailed', myUid: '9', msg: { op: 'requeueFailed', myUid: '9' }, before, after: s });
+  await log.idle();
+  assert.strictEqual(store.data[PK(B_ID)].people['2'].status, 'dup');
+  assert.strictEqual(store.data[PK(A_ID)].people['2'].status, 'queued');
+  assert.strictEqual(store.data[IDX].owner['2'], A_ID);
+  const b2 = s; s = Q.clearQueue(s);
+  log.onQueueCommit({ op: 'clear', myUid: '9', msg: { op: 'clear', myUid: '9' }, before: b2, after: s });
+  await log.idle('9');
+  assert.deepStrictEqual(store.data[IDX].owner, {});
+  assert.strictEqual(store.data[PK(A_ID)].people['2'].status, 'cleared');
+  assert.strictEqual(store.data[PK(B_ID)].people['3'].status, 'cleared');
+  assert.strictEqual(store.data[PK(A_ID)].people['1'].status, 'done');
+  assert.deepStrictEqual(warns, []);
+});
+
+test('createTaskLog：别的任务失败的人被重新入队，原任务的人员键也改为 dup', async () => {
+  const store = memStore();
+  const log = T.createTaskLog({ store, warn: () => {} });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, taskB, ent('1')); s = e1.after; log.onQueueCommit(e1.evt);
+  const r1 = qReport(s, '1', 'fail'); s = r1.after; log.onQueueCommit(r1.evt);
+  const e2 = qEnqueue(s, task, ent('1')); s = e2.after; log.onQueueCommit(e2.evt);
+  await log.idle('9');
+  assert.strictEqual(store.data[PK(B_ID)].people['1'].status, 'dup');
+  assert.strictEqual(store.data[PK(A_ID)].people['1'].status, 'queued');
+  assert.strictEqual(store.data[IDX].owner['1'], A_ID);
+});
+
+test('createTaskLog：store.set 抛错只调用 warn，不抛出', async () => {
+  const store = memStore();
+  const origSet = store.set;
+  store.set = async () => { throw new Error('quota'); };
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
+  const e1 = qEnqueue(Q.emptyState(), task, ent('1'));
+  assert.doesNotThrow(() => log.onQueueCommit(e1.evt));
+  await log.idle('9');
+  assert.strictEqual(warns.length, 1);
+  assert.strictEqual(warns[0][0], '任务记录写入失败');
+  // 链没有被卡死：之后的提交照常处理（store 恢复后能写入）
+  store.set = origSet;
+  log.onQueueCommit(e1.evt);
+  await log.idle('9');
+  assert.strictEqual(store.data[PK(A_ID)].people['1'].status, 'queued');
+  // store.get 抛错同样只 warn
+  store.get = async () => { throw new Error('gone'); };
+  log.onQueueCommit(e1.evt);
+  await log.idle('9');
+  assert.strictEqual(warns.length, 2);
+});
+
+test('createTaskLog：op 为 pause/resume/autoPause/claim 时不写存储', async () => {
+  const store = memStore();
+  const log = T.createTaskLog({ store, warn: () => {} });
+  const s = Q.enqueue(Q.emptyState(), ent('1'), 's', 1).state;
+  for (const op of ['pause', 'resume', 'autoPause', 'claim', 'get', 'next', 'sleep']) {
+    log.onQueueCommit({ op, myUid: '9', msg: { op, myUid: '9' }, before: s, after: s });
+  }
+  await log.idle();
+  assert.strictEqual(store.sets, 0);
+  assert.deepStrictEqual(store.data, {});
+});
+
+test('createTaskLog：myUid 为空时不写存储；不同账号键隔离', async () => {
+  const store = memStore();
+  const log = T.createTaskLog({ store, warn: () => {} });
+  const e1 = qEnqueue(Q.emptyState(), task, ent('1'));
+  log.onQueueCommit({ ...e1.evt, myUid: '' });
+  log.onQueueCommit({ ...e1.evt, myUid: 77 });
+  await log.idle();
+  assert.deepStrictEqual(Object.keys(store.data).sort(), ['wb_task_77_' + A_ID, 'wb_tasks_77']);
+});
+
+test('createTaskLog.removeTask：队列里还有本任务的人时拒绝，否则删索引与人员键', async () => {
+  const store = memStore();
+  const log = T.createTaskLog({ store, warn: () => {} });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, task, ent('1')); s = e1.after; log.onQueueCommit(e1.evt);
+  const e2 = qEnqueue(s, taskB, ent('2')); s = e2.after; log.onQueueCommit(e2.evt);
+  await log.idle('9');
+  const no = await log.removeTask('9', A_ID, s);
+  assert.strictEqual(no.removed, false);
+  assert.ok(no.reason);
+  assert.ok(store.data[PK(A_ID)]);
+  const r = qReport(s, '1', 'ok'); s = r.after; log.onQueueCommit(r.evt);
+  const yes = await log.removeTask(9, A_ID, s);
+  assert.deepStrictEqual(yes, { removed: true });
+  assert.ok(!(PK(A_ID) in store.data));
+  assert.deepStrictEqual(store.data[IDX].tasks.map((m) => m.id), [B_ID]);
+  assert.deepStrictEqual(store.data[IDX].owner, { 2: B_ID });
+});
+
+// ── 对抗审查补充 ─────────────────────────────────────────
+
+// 照 background.js 的 store 包装：只有 get/set，没有 remove
+function getSetOnlyStore() {
+  const s = memStore();
+  delete s.remove;
+  return s;
+}
+
+test('createTaskLog：移除任务后同来源再入队，人员从空开始，不复活旧记录（store 无 remove）', async () => {
+  const store = getSetOnlyStore();
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, task, ent('1', '2', '3')); s = e1.after; log.onQueueCommit(e1.evt);
+  for (const uid of ['1', '2', '3']) { const r = qReport(s, uid, 'ok'); s = r.after; log.onQueueCommit(r.evt); }
+  await log.idle('9');
+  const yes = await log.removeTask('9', A_ID, s);
+  assert.strictEqual(yes.removed, true);
+  assert.ok(warns.length >= 1, 'store 没有 remove 时要告警');
+  const e2 = qEnqueue(s, task, ent('4')); s = e2.after; log.onQueueCommit(e2.evt);
+  await log.idle('9');
+  assert.deepStrictEqual(Object.keys(store.data[PK(A_ID)].people), ['4']);
+  assert.strictEqual(store.data[IDX].tasks.length, 1);
+});
+
+test('recordEnqueue：已存在任务再入队且没带 title 时保留旧 title，不被 source 覆盖', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  const r = T.recordEnqueue(st.index, st.peopleByTask[A_ID],
+    { task: { kind: 'follows', targetUid: 8100000003 }, source: '旧来源串', entries: ent('2'), inQueueBefore: ['1'] }, 20);
+  assert.strictEqual(r.index.tasks[0].title, '@示例博主乙 的关注');
+});
+
+test('uid 带空格/数字：entries、inQueueBefore、removeTask 的队列 uid 都过 normalizeUid', () => {
+  // entries 带空格 → 人员键与 owner 都是 '7'
+  const r = T.recordEnqueue(T.emptyIndex(), {}, { task, source: 's', entries: [{ uid: ' 7 ', label: 'a' }], inQueueBefore: [] }, 1);
+  assert.deepStrictEqual(Object.keys(r.people), ['7']);
+  assert.deepStrictEqual(r.index.owner, { 7: A_ID });
+  // inQueueBefore 带空格：别的任务名下在队列里的 7 → dup
+  const r2 = T.recordEnqueue(r.index, {}, { task: taskB, source: 's', entries: ent('7'), inQueueBefore: [' 7'] }, 2);
+  assert.strictEqual(r2.people['7'].status, 'dup');
+  assert.strictEqual(r2.index.owner['7'], A_ID);
+  // removeTask 的队列 uid 带空格也能对上 → 拒绝移除
+  assert.strictEqual(T.removeTask(r.index, A_ID, [' 7 ']).removed, false);
+});
+
+test('recordEnqueue：本任务 already 的人此刻在别的任务名下排队 → 保留 already，不改成 dup', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  const rep = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'already', 11);
+  st = { index: rep.index, peopleByTask: { [A_ID]: rep.people } };
+  st = enq(st.index, st.peopleByTask, taskB, ent('1'), [], 12);
+  st = enq(st.index, st.peopleByTask, task, ent('1'), ['1'], 13);
+  assert.strictEqual(st.peopleByTask[A_ID]['1'].status, 'already');
+});
+
+test('createTaskLog.removeTask：store.set 抛错时解析为 removed:false 与非空 reason，不 reject', async () => {
+  const store = memStore();
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, task, ent('1')); s = e1.after; log.onQueueCommit(e1.evt);
+  const r = qReport(s, '1', 'ok'); s = r.after; log.onQueueCommit(r.evt);
+  await log.idle('9');
+  store.set = async () => { throw new Error('quota'); };
+  const res = await log.removeTask('9', A_ID, s);
+  assert.strictEqual(res.removed, false);
+  assert.ok(typeof res.reason === 'string' && res.reason.length > 0);
+  assert.strictEqual(warns.length, 1);
+  assert.ok(store.data[IDX].tasks.some((m) => m.id === A_ID), '写失败时索引不变');
+});
+
+test('removeTask：本任务还有失败的人（仍在队列失败列表里）时拒绝移除，提示先重新入队', () => {
+  let s = enq(T.emptyIndex(), {}, task, ent('1', '2'), [], 1);
+  let rep = T.recordReport(s.index, s.peopleByTask[A_ID], '1', 'fail', 2);
+  rep = T.recordReport(rep.index, rep.people, '2', 'ok', 3);
+  const r = T.removeTask(rep.index, A_ID, [], [' 1 ']);
+  assert.strictEqual(r.removed, false);
+  assert.match(r.reason, /失败/);
+  assert.match(r.reason, /重新入队/);
+  // 失败列表里已经没有他（例如被清空）时可以移除
+  assert.strictEqual(T.removeTask(rep.index, A_ID, [], []).removed, true);
+});
+
+test('createTaskLog.removeTask：用队列状态的 failed 判断失败者', async () => {
+  const data = {};
+  const store = { get: async (k) => { const o = {}; for (const x of [].concat(k)) if (x in data) o[x] = data[x]; return o; },
+    set: async (o) => { Object.assign(data, o); } };
+  const log = T.createTaskLog({ store, warn: () => {} });
+  let q = Q.emptyState();
+  const e = Q.enqueue(q, ent('1'), 's', 1);
+  log.onQueueCommit({ op: 'enqueue', myUid: '9', msg: { task, source: 's', entries: ent('1') }, before: q, after: e.state });
+  const after = Q.applyResult(e.state, '1', 'fail', 2);
+  log.onQueueCommit({ op: 'report', myUid: '9', msg: { uid: '1', result: 'fail' }, before: e.state, after });
+  await log.idle('9');
+  const r = await log.removeTask('9', A_ID, after);
+  assert.strictEqual(r.removed, false);
+  assert.match(r.reason, /失败/);
+});
