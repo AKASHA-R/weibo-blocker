@@ -369,7 +369,7 @@ function loadServiceWorker(opts = {}) {
 
 test('service worker：importScripts 加载 core.js、queue.js，队列消息走通并落盘到 wb_queue_${myUid}', async () => {
   const sw = loadServiceWorker();
-  assert.deepStrictEqual(sw.imported, ['core.js', 'queue.js', 'tasklog.js']);
+  assert.deepStrictEqual(sw.imported, ['core.js', 'queue.js', 'tasklog.js', 'sweeplog.js']);
   assert.strictEqual(typeof sw.sandbox.WB.normalizeUid, 'function');
   assert.strictEqual(typeof sw.sandbox.WB.createQueueService, 'function');
   assert.strictEqual(sw.listeners.message.length, 1);
