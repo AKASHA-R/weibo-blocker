@@ -209,8 +209,13 @@
 
     // 一键抓取 TA 的受众：关注 + 最近 N 条本人微博中有赞帖子的点赞者，合并审核一次、按来源分组入队
     const btnSweep = document.createElement('button');
-    btnSweep.textContent = '一键抓取 TA 的受众';
+    btnSweep.textContent = SWEEP_TEXT;
     btnSweep.style.cssText = makeButtonStyle('#e6162d');
+    // 本页有未完成的一键抓取时显示（见 refreshSweepButton）：不带续抓记录、从头走原流程
+    const btnRestart = document.createElement('button');
+    btnRestart.textContent = '重新开始';
+    btnRestart.style.cssText = 'display:none;border:none;background:none;color:#e6162d;cursor:pointer;'
+      + 'font-size:12px;padding:0;margin:-4px 0 8px;text-decoration:underline;';
 
     const btnRefreshWhitelist = document.createElement('button');
     btnRefreshWhitelist.textContent = '刷新白名单';
@@ -225,14 +230,14 @@
     const status = document.createElement('div');
     status.style.cssText = 'margin-top:10px;font-size:12px;color:#888;min-height:18px;word-break:break-all;';
 
-    bodyEl.append(targetLine, btnFollow, btnSweep, btnRefreshWhitelist, btnStop, status);
+    bodyEl.append(targetLine, btnFollow, btnSweep, btnRestart, btnRefreshWhitelist, btnStop, status);
     panel.append(header, bodyEl);
 
     let stopFlag = false;
     function setRunning(running) {
       // content.js 路由变化时看这个标记：运行中不删面板，否则任务在后台继续跑却没法中断、结果没处显示（浏览器 I2）
       panel.dataset.running = running ? '1' : '';
-      for (const b of [btnFollow, btnSweep]) {
+      for (const b of [btnFollow, btnSweep, btnRestart]) {
         b.disabled = running;
         b.style.opacity = running ? '0.5' : '1';
         b.style.cursor = running ? 'not-allowed' : 'pointer';
@@ -288,7 +293,22 @@
       }
     });
 
-    btnSweep.addEventListener('click', async () => {
+    // 续抓记录只经后台消息读（不发任何微博请求）。按本面板挂载时的路径匹配：uid 主页按 uid，其余按记录的 paths。
+    // 匹配只决定按钮文字；点「续抓」后仍先 resolveTargetUser，uid 与记录不一致就走原流程（runProfileSweepEntry）。
+    let sweepRecord = null;
+    async function refreshSweepButton() {
+      const myUid = core.normalizeUid(WB.extractMyUid());
+      if (!myUid) return;
+      const reply = await sweepCallSafe('get', { myUid });
+      const path = panel.dataset.path;
+      sweepRecord = reply ? findSweepRecord(reply.records, WB.parseProfilePath(path), path) : null;
+      const btnState = sweepButtonState(sweepRecord);
+      btnSweep.textContent = btnState.label;
+      btnRestart.style.display = btnState.showRestart ? 'block' : 'none';
+    }
+    const refreshSweepButtonSafe = () => refreshSweepButton().catch((e) => { WB.warn && WB.warn('刷新续抓按钮失败', e && e.message); });
+
+    async function startSweep(shown) {
       if (location.pathname !== panel.dataset.path) {
         // 同「屏蔽 TA 的所有关注」：页面已站内跳转，重建面板让用户在新页面上确认目标再点
         panel.remove(); if (isProfilePage()) mountPanel();
@@ -300,15 +320,19 @@
 
       setRunning(true);
       try {
+        const { resume } = await resolveSweepStart(myUid, WB.parseProfilePath(panel.dataset.path), panel.dataset.path, shown);
         await runProfileSweepEntry(myUid, { set: (t) => { status.textContent = t; } }, () => stopFlag, (target) => {
           targetLine.textContent = `目标：${target.screenName ? '@' + target.screenName + ' ' : ''}（UID ${target.uid}）`;
-        });
+        }, resume ? { resume } : undefined);
       } catch (err) {
         status.textContent = `❌ ${err.message}`;
       } finally {
         setRunning(false);
+        refreshSweepButtonSafe();
       }
-    });
+    }
+    btnSweep.addEventListener('click', () => startSweep(sweepRecord));
+    btnRestart.addEventListener('click', () => startSweep(null));
 
     // 拖拽（照搬现逻辑）
     let dragging = false, sx, sy, sl, st;
@@ -324,6 +348,7 @@
     document.addEventListener('mouseup', () => { dragging = false; });
 
     document.body.appendChild(panel);
+    refreshSweepButtonSafe();
   }
 
   // 审核弹窗经 WB 取：浏览器里就是本文件的 showBlockReviewModal（Object.assign 挂上去的），单测经 _setDeps 换成桩
@@ -428,6 +453,135 @@
     return { reviewList, groups, stats };
   }
 
+  // ── 一键抓取续抓（docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md §5.5）──
+  // 续抓记录归后台 sweeplog 服务所有，内容脚本不读写 wb_sweeps_* 存储，只经 sweepCall 发 {type:'wb-sweep'} 消息：
+  //  get{myUid} → { records:{ [targetUid]: Record } }；begin{myUid, record} → { ok }；
+  //  mark{myUid, targetUid, updates:[{key, result:'done'|'error'}]} → { ok, finished }。
+  // chrome.runtime.lastError、无回复、回复带 error 都 reject。调用处一律经 WB.sweepCall（单测经 _setDeps 换桩）。
+  function sweepCall(op, args) {
+    return new Promise((resolve, reject) => {
+      try {
+        const rt = (typeof chrome !== 'undefined' && chrome) ? chrome.runtime : null;
+        if (!rt || typeof rt.sendMessage !== 'function') {
+          reject(new Error('扩展后台不可用（扩展可能已重载，请刷新页面）'));
+          return;
+        }
+        rt.sendMessage({ ...(args || {}), type: 'wb-sweep', op }, (reply) => {
+          const le = rt.lastError;
+          if (le) { reject(new Error(le.message || String(le))); return; }
+          if (!reply || typeof reply !== 'object') { reject(new Error('扩展后台无回复')); return; }
+          if (reply.error) { reject(new Error(reply.error)); return; }
+          resolve(reply);
+        });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  // 续抓记录的消息失败只告警，一键抓取照常跑完、状态行不变（spec §5.5 X3）。WB.sweepCall 缺失（Node / 旧页面）同样只是没记录。
+  // 后台不回复（handler 抛错时端口一直开着）也不能卡住抓取：与 SWEEP_CALL_TIMEOUT_MS 赛跑，超时同样只告警。
+  // 计时器在调用先返回时清掉。WB.sweepCallTimeoutMs 只给单测注入（免真等 3 秒）。
+  const SWEEP_CALL_TIMEOUT_MS = 3000;
+  async function sweepCallSafe(op, args) {
+    let timer = null;
+    try {
+      const ms = WB.sweepCallTimeoutMs ?? SWEEP_CALL_TIMEOUT_MS;
+      const call = Promise.resolve().then(() => WB.sweepCall(op, args));
+      call.catch(() => {});   // 超时之后才 reject 的不算未处理
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`后台 ${ms}ms 未回复（超时）`)), ms); });
+      return await Promise.race([call, timeout]);
+    } catch (e) {
+      WB.warn && WB.warn(`续抓记录 ${op} 失败（不影响本次抓取）`, e && e.message);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 纯函数。begin 用的原始记录（不含 status / 时间戳，由后台补）；来源顺序 = [关注, …picked]，即抓取顺序。
+  function buildSweepRecord(target, picked, pathname) {
+    const fc = target && target.friendsCount;
+    return {
+      v: 1,
+      targetUid: core.normalizeUid(target && target.uid),
+      targetName: target && target.screenName ? String(target.screenName) : '',
+      friendsCount: typeof fc === 'number' && Number.isFinite(fc) ? fc : null,
+      paths: pathname ? [String(pathname)] : [],
+      sources: [{ key: 'follows', kind: 'follows' },
+        ...(picked || []).map((p) => ({ key: 'likers:' + p.mid, kind: 'likers', mid: String(p.mid),
+          mblogid: String(p.mblogid || p.mid), likes: Number(p.likes) || 0 }))],
+    };
+  }
+
+  // 纯函数。attempted：[{ key, complete, error }] 按抓取顺序；stopAt：已成功走完入队的前导组数（组 = 非 error 的来源）。
+  // error 恒出 error；非 error、抓完整且组序号 < stopAt 的出 done；其余（没抓完整、入队没走到）不出，保持 pending。
+  function sweepMarks(attempted, stopAt) {
+    const out = [];
+    let gi = 0;
+    for (const a of attempted || []) {
+      if (a.error) { out.push({ key: a.key, result: 'error' }); continue; }
+      if (a.complete && gi < stopAt) out.push({ key: a.key, result: 'done' });
+      gi++;
+    }
+    return out;
+  }
+
+  // 纯函数。续抓计划：只留 pending 且形状合法的来源——关注（kind/key 都是 follows，至多一个）、
+  // 帖子（kind likers、mid 为数字字符串、key === 'likers:' + mid）；其余丢弃并计数。
+  // 后台只在 begin 时清洗，存储里读回的记录不再校验；这里是 mid 被用来决定「拉黑谁的点赞者」之前的最后一道检查。
+  // 按钮文字、确认框、预计人数、是否续抓都只看过滤后的计划。
+  function resumePlan(rec) {
+    const plan = [];
+    const seen = new Set();
+    let dropped = 0;
+    for (const s of (rec && Array.isArray(rec.sources) ? rec.sources : [])) {
+      if (!s || s.status !== 'pending') continue;
+      const ok = (s.kind === 'follows' && s.key === 'follows')
+        || (s.kind === 'likers' && typeof s.mid === 'string' && /^\d+$/.test(s.mid) && s.key === 'likers:' + s.mid);
+      if (!ok || seen.has(s.key)) { dropped++; continue; }
+      seen.add(s.key);
+      plan.push(s);
+    }
+    return { plan, dropped };
+  }
+
+  // 纯函数。面板「一键抓取」按钮的文字与「重新开始」是否显示
+  const SWEEP_TEXT = '一键抓取 TA 的受众';
+  function sweepButtonState(record) {
+    const m = resumePlan(record).plan.length;
+    return m ? { label: `续抓 TA 的受众（还剩 ${m} 个来源）`, showRestart: true } : { label: SWEEP_TEXT, showRestart: false };
+  }
+
+  // 纯函数。parsed 是 parseProfilePath 的结果：uid 主页按 uid 匹配；昵称 / 个性域名主页按发起抓取时记下的路径匹配
+  // （路径匹配只决定按钮文字，认人仍只认 resolveTargetUser 的解析结果）。只返回还有 pending 来源的记录。
+  function findSweepRecord(records, parsed, pathname) {
+    for (const rec of Object.values(records || {})) {
+      if (!resumePlan(rec).plan.length) continue;
+      const hit = parsed && parsed.kind === 'uid'
+        ? core.normalizeUid(rec.targetUid) === core.normalizeUid(parsed.value)
+        : Array.isArray(rec.paths) && rec.paths.includes(pathname);
+      if (hit) return rec;
+    }
+    return null;
+  }
+
+  // 续抓只在记录属于解析出的目标、且还有 pending 来源时生效；否则当作没有记录（走普通流程）
+  function effectiveResume(target, opts) {
+    const rec = opts && opts.resume;
+    if (!rec || core.normalizeUid(target && target.uid) !== core.normalizeUid(rec.targetUid)) return null;
+    return resumePlan(rec).plan.length ? rec : null;
+  }
+
+  // 面板点击时决定续不续抓。shown：按钮当时显示的记录（「重新开始」或普通文字时为 null → 不续抓、不发 get）。
+  // 不复用挂载时读到的旧记录：重读一次（看板里忽略了、或别的标签页已抓完的不能再续，spec X3），只用最新的；
+  // 读失败 / 超时 / 记录没了 → 不续抓，走原流程。
+  async function resolveSweepStart(myUid, parsed, pathname, shown) {
+    if (!shown) return { resume: null };
+    const reply = await sweepCallSafe('get', { myUid: core.normalizeUid(myUid) });
+    return { resume: reply ? findSweepRecord(reply.records, parsed, pathname) : null };
+  }
+
   // 解析出目标之后的一键抓取流程。sink.set 写状态行，shouldStop 是「中断」，n 是已经过 resolveSweepN 的条数。
   // 白名单 → 扫 mymblog 挑有赞帖 → confirm 估算 → 串行：关注、按点赞数降序逐条帖子 → 合并 → 审核一次 → 分组入队。
   // 某来源 ratelimited：停后续来源，已抓部分照常审核并写明"第 k 条起未抓"；stopped：不审核、不入队。
@@ -439,8 +593,17 @@
   const SWEEP_FAIL_ABORT = 3;
   const SWEEP_COOLDOWN_ABORT = core.COOLDOWN.maxCooldowns;
   const SWEEP_FAIL_SHOW = 3;   // 状态行里逐条列出的失败数上限，其余只计数
-  async function runProfileSweep(target, myUid, sink, shouldStop, n) {
+  // opts.resume：续抓记录（见 findSweepRecord）。生效时跳过扫描与估算、不发 begin，待抓来源取记录里 pending 的，顺序不变；
+  // 之后的抓取循环、节流、冷却预算、熔断、审核、分组入队与普通流程共用同一段代码。
+  // 来源状态（spec §5.5「来源状态怎么记」）：普通流程确认后 begin；提前结束（没有需要拉黑的对象）或入队结束时 mark 一次；
+  // 审核取消、中断、估算取消都不 mark。
+  const SWEEP_INCOMPLETE = new Set(['ratelimited', 'stopped']);
+  async function runProfileSweep(target, myUid, sink, shouldStop, n, opts) {
     const targetUid = target.uid;
+    const resume = effectiveResume(target, opts);
+    // 发起抓取时的主页路径（昵称 / 个性域名主页靠它认出「有未完成抓取」）；取在最前，免得抓取中站内跳转后记成别的页
+    const startPath = typeof location !== 'undefined' && location ? String(location.pathname || '') : '';
+    const sweepIds = { myUid: core.normalizeUid(myUid), targetUid: core.normalizeUid(targetUid) };
     const name = target.screenName ? String(target.screenName) : '';
     const who = name ? '@' + name : `UID ${targetUid}`;
     const stop = shouldStop || (() => false);
@@ -460,90 +623,109 @@
     });
     if (stop()) { sink.set(stoppedMsg(0)); return; }
 
-    sink.set(`扫描 TA 最近 ${n} 条微博…`);
-    const scan = await WB.scanRecentPosts(targetUid, n, {
-      shouldStop: stop, onCooldown, throttle: webThrottle,
-      onProgress: (k, page) => sink.set(`扫描 TA 的微博… 第 ${page} 页，本人微博 ${k} 条`),
-    });
-    if (scan.endReason === 'stopped') { sink.set(stoppedMsg(0)); return; }
-    const own = scan.own || [];
-    const picked = scan.picked || [];
+    // 待抓来源（抓取顺序）：普通流程 = [关注, …有赞帖按点赞数降序]（即 buildSweepRecord 的来源）；续抓 = 记录里 pending 的，顺序不变。
+    // 续抓的帖子 mid 是上次扫描时已按 user.id === 目标 uid 过滤过的（A.6.8），且 effectiveResume 已核对过目标 uid。
+    let plan;
+    if (resume) {
+      const rp = resumePlan(resume);
+      plan = rp.plan;
+      if (rp.dropped) WB.warn && WB.warn(`续抓记录有 ${rp.dropped} 个无效来源，已忽略`);
+      const postsLeft = plan.filter((s) => s.kind === 'likers');
+      const followsLeft = plan.some((s) => s.kind === 'follows');
+      const est = likersMod.estimateSweep(resume.friendsCount, postsLeft);
+      const left = followsLeft ? (postsLeft.length ? `关注、${postsLeft.length} 条帖子` : '关注') : ` ${postsLeft.length} 条帖子`;
+      const ok = confirm(`上次没抓完：还剩${left}，预计最多约 ${(followsLeft ? est.follows : 0) + est.likers} 人。继续抓取？`);
+      if (!ok) { sink.set('已取消'); return; }
+    } else {
+      sink.set(`扫描 TA 最近 ${n} 条微博…`);
+      const scan = await WB.scanRecentPosts(targetUid, n, {
+        shouldStop: stop, onCooldown, throttle: webThrottle,
+        onProgress: (k, page) => sink.set(`扫描 TA 的微博… 第 ${page} 页，本人微博 ${k} 条`),
+      });
+      if (scan.endReason === 'stopped') { sink.set(stoppedMsg(0)); return; }
+      const own = scan.own || [];
+      const picked = scan.picked || [];
 
-    const est = likersMod.estimateSweep(target.friendsCount, picked);
-    const topN = picked.filter((p) => p.isTop).length;
-    const postLine = picked.length
-      ? `最近 ${own.length} 条微博里 ${picked.length} 条有赞（含置顶 ${topN} 条），点赞者预计最多约 ${est.likers} 人`
-      : `最近 ${own.length} 条微博都没有人点赞`;
-    // 扫描本身撞 418 用尽冷却：列表只扫了一部分，继续抓多半还会限流——写进确认框让用户决定
-    const preCd = cooldowns();
-    const scanWarn = scan.endReason === 'ratelimited'
-      ? `\n\n⚠️ 扫描微博列表时触发微博限流，只扫了 ${scan.pages || 0} 页；现在继续抓取很可能再次限流，建议稍后再试。`
-      : preCd > 0 ? `\n\n⚠️ 构建白名单 / 扫描微博时已触发 ${preCd} 次微博限流（已恢复）；继续抓取可能再次限流，建议稍后再试。`
-      : '';
-    const ok = confirm(`@${name || targetUid}：关注约 ${est.follows} 人；${postLine}。合计预计最多约 ${est.total} 人（去重前）。开始抓取？${scanWarn}`);
-    if (!ok) { sink.set('已取消'); return; }
+      const est = likersMod.estimateSweep(target.friendsCount, picked);
+      const topN = picked.filter((p) => p.isTop).length;
+      const postLine = picked.length
+        ? `最近 ${own.length} 条微博里 ${picked.length} 条有赞（含置顶 ${topN} 条），点赞者预计最多约 ${est.likers} 人`
+        : `最近 ${own.length} 条微博都没有人点赞`;
+      // 扫描本身撞 418 用尽冷却：列表只扫了一部分，继续抓多半还会限流——写进确认框让用户决定
+      const preCd = cooldowns();
+      const scanWarn = scan.endReason === 'ratelimited'
+        ? `\n\n⚠️ 扫描微博列表时触发微博限流，只扫了 ${scan.pages || 0} 页；现在继续抓取很可能再次限流，建议稍后再试。`
+        : preCd > 0 ? `\n\n⚠️ 构建白名单 / 扫描微博时已触发 ${preCd} 次微博限流（已恢复）；继续抓取可能再次限流，建议稍后再试。`
+        : '';
+      const ok = confirm(`@${name || targetUid}：关注约 ${est.follows} 人；${postLine}。合计预计最多约 ${est.total} 人（去重前）。开始抓取？${scanWarn}`);
+      if (!ok) { sink.set('已取消'); return; }
+      const record = buildSweepRecord(target, picked, startPath);
+      plan = record.sources;
+      await sweepCallSafe('begin', { myUid: sweepIds.myUid, record });
+    }
     // 冷却预算从确认后算起：确认前的冷却已在确认框里告知用户，由用户决定是否继续（降速仍沿用）
     const cdBase = cooldowns();
     const fetchCooldowns = () => cooldowns() - cdBase;
 
-    // 串行逐个来源抓取。sources 与抓取顺序一致：[关注, 第 1 条帖子, 第 2 条帖子, …]
+    // 串行逐个来源抓取（普通 / 续抓共用这一个循环）。sources 与抓取顺序一致：[关注, 第 1 条帖子, 第 2 条帖子, …]
+    const posts = plan.filter((s) => s.kind === 'likers');
+    const hasFollows = plan.some((s) => s.kind === 'follows');
     const sources = [];
+    const attempted = [];  // 续抓记录用：尝试过的来源 { key, complete, error }；被限流 / 熔断 / 冷却预算截掉、没尝试的不进
     const failures = [];   // 非限流的接口错误（如关注列表仅粉丝可见 ok:0）：不吞，写进状态，继续下一个来源
-    let cutAt = -1;        // 撞限流的来源下标（0 = 关注，i = 第 i 条帖子）；-1 = 没撞
+    let cutAt = -1;        // 撞限流时第一条未抓的帖子下标（关注撞 = 0，第 i 条帖子撞 = i）；-1 = 没撞
     let failCut = -1;      // 连续失败熔断时，第一条未抓的帖子下标（0 起）；-1 = 没熔断
     let cdCut = -1;        // 累计冷却达 SWEEP_COOLDOWN_ABORT 时，第一条未抓的帖子下标（0 起）；-1 = 没截断
     const fetchedCount = () => sources.reduce((a, s) => a + s.fetched.ids.length, 0);
 
-    sink.set('抓 TA 的关注…');
-    try {
-      const fetched = await WB.paginate(WB.API_SPEC.following, {
-        arg: targetUid, shouldStop: stop, onCooldown, throttle: webThrottle,
-        onProgress: (k, t) => sink.set(`抓 TA 的关注… ${k}/${t ?? '?'}`),
-      });
-      sources.push({ key: 'follows', kind: 'follows', title: `${who} 的关注`, fetched });
-      if (fetched.endReason === 'stopped' || stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
-      if (fetched.endReason === 'ratelimited') cutAt = 0;
-    } catch (err) {
-      if (stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
-      failures.push(`关注抓取失败：${err.message}`);
-    }
-
     let consecFails = 0;
-    for (let i = 0; cutAt < 0 && failCut < 0 && i < picked.length; i++) {
-      if (fetchCooldowns() >= SWEEP_COOLDOWN_ABORT) { cdCut = i; break; }
-      const p = picked[i];
-      const label = `第 ${i + 1}/${picked.length} 条帖子`;
-      sink.set(`抓${label}的点赞者…`);
+    let pi = -1;           // 当前帖子在 posts 里的下标（关注不计）
+    for (const s of plan) {
+      if (cutAt >= 0 || failCut >= 0) break;
+      const isFollows = s.kind === 'follows';
+      const i = isFollows ? -1 : ++pi;
+      if (!isFollows && fetchCooldowns() >= SWEEP_COOLDOWN_ABORT) { cdCut = i; break; }
+      const what = isFollows ? ' TA 的关注' : `第 ${i + 1}/${posts.length} 条帖子的点赞者`;
+      sink.set(`抓${what}…`);
+      const fetchOpts = { shouldStop: stop, onCooldown, throttle: webThrottle, onProgress: (k, t) => sink.set(`抓${what}… ${k}/${t ?? '?'}`) };
       try {
-        const fetched = await WB.fetchPostLikers(p.mid, {
-          max: core.LIMITS.LIKERS_DEFAULT_MAX, shouldStop: stop, onCooldown, throttle: webThrottle,
-          onProgress: (k, t) => sink.set(`抓${label}的点赞者… ${k}/${t ?? '?'}`),
-        });
+        const fetched = isFollows
+          ? await WB.paginate(WB.API_SPEC.following, { arg: targetUid, ...fetchOpts })
+          : await WB.fetchPostLikers(s.mid, { max: core.LIMITS.LIKERS_DEFAULT_MAX, ...fetchOpts });
         // 看板任务 id 用 mblogid（likers:${mblogid}），与操作栏「点赞拉黑」同口径，同一条微博归同一个任务
-        sources.push({ key: 'likers:' + p.mid, kind: 'likers', postId: p.mid, mblogid: p.mblogid || p.mid,
-          title: `${who} 的一条微博`, fetched });
+        sources.push(isFollows
+          ? { key: s.key, kind: 'follows', title: `${who} 的关注`, fetched }
+          : { key: s.key, kind: 'likers', postId: s.mid, mblogid: s.mblogid || s.mid, title: `${who} 的一条微博`, fetched });
+        attempted.push({ key: s.key, complete: !SWEEP_INCOMPLETE.has(fetched.endReason), error: false });
         // 中断可能落在抓取尾段而结果仍是 exhausted / max（m+web 合并满额会把 web 的 stopped 改写成 max），以 stop() 为准
         if (fetched.endReason === 'stopped' || stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
         if (fetched.endReason === 'ratelimited') cutAt = i + 1;
-        consecFails = 0;
+        if (!isFollows) consecFails = 0;
       } catch (err) {
         if (stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
-        failures.push(`第 ${i + 1} 条帖子（mid ${p.mid}）抓取失败：${err.message}`);
-        if (++consecFails >= SWEEP_FAIL_ABORT && i + 1 < picked.length) failCut = i + 1;
+        attempted.push({ key: s.key, complete: false, error: true });
+        if (isFollows) { failures.push(`关注抓取失败：${err.message}`); continue; }
+        failures.push(`第 ${i + 1} 条帖子（mid ${s.mid}）抓取失败：${err.message}`);
+        if (++consecFails >= SWEEP_FAIL_ABORT && i + 1 < posts.length) failCut = i + 1;
       }
     }
+    // 每次最多发一条 mark；stopAt = 已成功走完入队的前导组数（组 = 抓取成功的来源，与 sources / groups 一一对应）
+    const markSweep = async (stopAt) => {
+      const updates = sweepMarks(attempted, stopAt);
+      if (updates.length) await sweepCallSafe('mark', { ...sweepIds, updates });
+    };
 
     const notes = failures.length > SWEEP_FAIL_SHOW
       ? [...failures.slice(0, SWEEP_FAIL_SHOW), `另有 ${failures.length - SWEEP_FAIL_SHOW} 个来源抓取失败`]
       : [...failures];
     if (failCut >= 0) {
-      notes.push(`连续 ${SWEEP_FAIL_ABORT} 条帖子抓取失败，已停止：有赞帖子第 ${failCut + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
+      notes.push(`连续 ${SWEEP_FAIL_ABORT} 条帖子抓取失败，已停止：有赞帖子第 ${failCut + 1} 条起未抓（共 ${posts.length} 条），可稍后重试补全`);
     }
     if (cdCut >= 0) {
-      notes.push(`本次抓取已累计触发 ${fetchCooldowns()} 次微博限流，为保护账号已停止：有赞帖子第 ${cdCut + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
+      notes.push(`本次抓取已累计触发 ${fetchCooldowns()} 次微博限流，为保护账号已停止：有赞帖子第 ${cdCut + 1} 条起未抓（共 ${posts.length} 条），可稍后重试补全`);
     }
-    if (cutAt >= 0 && cutAt < picked.length) {
-      notes.push(`触发微博限流，有赞帖子第 ${cutAt + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
+    if (cutAt >= 0 && cutAt < posts.length) {
+      notes.push(`触发微博限流，有赞帖子第 ${cutAt + 1} 条起未抓（共 ${posts.length} 条），可稍后重试补全`);
     } else if (cutAt >= 0) {
       notes.push('最后一个来源抓取中途触发微博限流，只拿到一部分，可稍后重试补全');
     }
@@ -555,10 +737,15 @@
     const { reviewList, groups, stats } = mergeSweepSources(sources, whitelist, blocked);
     const excl = `已排除白名单 ${stats.inWl} 人${whitelistSourceNote(wlInfo)}` + (stats.inBlocked ? `、此前已拉黑 ${stats.inBlocked} 人` : '');
     const head = `共抓到 ${stats.fetchedTotal} 人次（去重后 ${stats.unique} 人），${excl}`;
-    if (reviewList.length === 0) { sink.set(`${head}，没有需要拉黑的对象${noteText}`); return; }
+    if (reviewList.length === 0) {
+      await markSweep(groups.length);   // 抓完整了的来源全部记 done
+      sink.set(`${head}，没有需要拉黑的对象${noteText}`);
+      return;
+    }
 
     sink.set(`${head}，等待人工审核 ${reviewList.length} 人…${noteText}`);
-    const subject = `${name ? '@' + name : '用户'}（UID ${targetUid}）的关注 + ${picked.length} 条有赞微博的点赞者`;
+    // 普通流程恒含关注；续抓时关注已抓完就只写帖子
+    const subject = `${name ? '@' + name : '用户'}（UID ${targetUid}）的${hasFollows ? '关注 + ' : ' '}${posts.length} 条有赞微博的点赞者`;
     const { confirmed, ids: finalIds } = await reviewModal(reviewList, { subject });
     if (!confirmed) { sink.set('已取消'); return; }
 
@@ -567,9 +754,10 @@
     let followsAdded = 0, postGroups = 0, postAdded = 0, dupes = 0, lastReply = null;
     const doneGroups = [];
     sink.set(`正在加入队列 ${finalIds.length} 人…`);
-    for (const g of groups) {
+    for (let k = 0; k < groups.length; k++) {
+      const g = groups[k];
       const ids = g.ids.filter((id) => keep.has(id));
-      if (!ids.length) continue;
+      if (!ids.length) continue;   // 组被移空：算已走完（不影响续抓判定）
       const s = g.source;
       const isFollows = s.kind === 'follows';
       const groupSubject = isFollows
@@ -584,6 +772,7 @@
         reply = await enqueueReviewedRaw(g.cleanList, ids, groupSubject, task);
       } catch (err) {
         const doneText = doneGroups.length ? `已入队：${doneGroups.join('、')}` : '此前各组均未入队';
+        await markSweep(k);   // 第 k 组及之后的来源保持 pending，续抓时重抓
         sink.set(`❌ 入队中途失败（${isFollows ? '关注' : '帖子 mid ' + s.postId}）：${err.message}；${doneText}`);
         return;
       }
@@ -598,17 +787,21 @@
     if (lastReply && lastReply.state && lastReply.state.status === 'paused') {
       msg += '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
     }
+    await markSweep(groups.length);
     sink.set(msg + noteText);
   }
 
   // 面板「一键抓取 TA 的受众」点击后、myUid 已取到之后的部分：解析目标 → 自己主页中止 → 问 N → runProfileSweep。
   // onTarget(target)：解析成功后回调（面板用来刷新目标身份行）。抽出来便于单测 prompt 取消 / 自己主页。
-  async function runProfileSweepEntry(myUid, sink, shouldStop, onTarget) {
+  // opts.resume：续抓记录。只有解析出的 uid 与记录的 targetUid 一致（且还有 pending 来源）才续抓、不问 N；否则走原流程。
+  async function runProfileSweepEntry(myUid, sink, shouldStop, onTarget, opts) {
     sink.set('解析目标用户…');
     const target = await WB.resolveTargetUser();
     if (!target || !target.uid) { sink.set('❌ 无法解析目标用户，请刷新页面重试'); return; }
     if (typeof onTarget === 'function') onTarget(target);
     if (core.normalizeUid(target.uid) === core.normalizeUid(myUid)) { sink.set('❌ 这是你自己的主页，已中止'); return; }
+    const resume = effectiveResume(target, opts);
+    if (resume) { await runProfileSweep(target, myUid, sink, shouldStop, undefined, { resume }); return; }
     const raw = prompt(`扫最近多少条微博？（1–${likersMod.SWEEP.N_MAX}）`, String(likersMod.SWEEP.N_DEFAULT));
     if (raw === null) { sink.set('已取消'); return; }
     await runProfileSweep(target, myUid, sink, shouldStop, likersMod.resolveSweepN(raw));
@@ -970,7 +1163,8 @@
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, runFollowBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
     describeQueue, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
-    whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry };
+    whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry,
+    sweepCall, buildSweepRecord, sweepMarks, findSweepRecord, sweepButtonState, resolveSweepStart };
   if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
