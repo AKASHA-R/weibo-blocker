@@ -106,7 +106,10 @@
         let set = null;
         let err = null;
         try {
-          set = await buildWhitelist({ forceRefresh: true, shouldStop: halted, throttle: fetchThrottle, onProgress });
+          // 不强制全量（2026-12-19 真机）：用户关注 3180 人，全量约 159 次 GET，开跑/继续/接手各来一次，
+          // 叠加刚做完的抓取就 418。走 whitelist.js 的增量校验：10 分钟内零请求，之后只查第 1 页，
+          // 总数或首页成员变了（新关注）才全量——新关注的人照样能被排除。
+          set = await buildWhitelist({ shouldStop: halted, throttle: fetchThrottle, onProgress });
         } catch (e) {
           err = e;
         }
