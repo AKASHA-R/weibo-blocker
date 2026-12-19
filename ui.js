@@ -87,19 +87,24 @@
   // 纯函数。队列服务忽略它；后台任务记录（tasklog.js）按 kind + targetUid / postId 归到同一个任务。
   // title 不给时按入口生成：关注「@昵称 的关注」，点赞「@博主昵称 的一条微博」；无昵称时用「UID xxx …」。
   // totalCount 取抓取结果的 total（关注数 / 点赞数），拿不到为 null（看板就不显示「平台只开放」提示条）。
+  // 抓取被截断（用户设的上限 max、限流、硬上限、中断）时 totalCount 与 fetchedCount 都给 null：
+  // 看板只凭这两个数写「平台只开放 X 个，其余无法获取」，截断不是平台墙（同 fetchNote 的口径），
+  // 而 tasklog 合并时 null 保留旧值，一次截断的重抓也不会把已显示的数字改小（2026-12-19 对抗审查）。
+  const TRUNCATED = new Set(['max', 'ratelimited', 'hardcap', 'stopped']);
   function buildTaskMeta({ kind, targetUid, targetName, postId, title, fetched, inWl, inBlocked } = {}) {
     const uid = core.normalizeUid(targetUid) || null;
     const name = targetName ? String(targetName) : '';
     const suffix = kind === 'likers' ? ' 的一条微博' : ' 的关注';
     const f = fetched || {};
+    const cut = TRUNCATED.has(f.endReason);
     return {
       kind,
       targetUid: uid,
       targetName: name,
       postId: postId != null && String(postId) ? String(postId) : null,
       title: title ? String(title) : (name ? '@' + name : `UID ${uid || ''}`) + suffix,
-      totalCount: f.total ?? null,
-      fetchedCount: Array.isArray(f.ids) ? f.ids.length : 0,
+      totalCount: cut ? null : (f.total ?? null),
+      fetchedCount: cut ? null : (Array.isArray(f.ids) ? f.ids.length : 0),
       excludedWhitelist: inWl || 0,
       excludedBlocked: inBlocked || 0,
     };
@@ -238,42 +243,7 @@
         targetLine.textContent = `目标：${target.screenName ? '@' + target.screenName + ' ' : ''}（UID ${targetUid}）`;
         if (WB.normalizeUid(targetUid) === WB.normalizeUid(myUid)) { status.textContent = '❌ 这是你自己的主页，已中止'; return; }
 
-        status.textContent = '构建白名单（拉取我的关注）…';
-        const whitelist = await WB.buildMyWhitelist({
-          myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
-          onProgress: (n) => { status.textContent = `白名单：已拉我的关注 ${n} 人`; },
-          onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
-          shouldStop: () => stopFlag,
-        });
-
-        status.textContent = '抓取 TA 的关注列表…';
-        const fetched = await WB.paginate(WB.API_SPEC.following, {
-          arg: targetUid, shouldStop: () => stopFlag,
-          onProgress: (n, t) => { status.textContent = `抓取 TA 的关注… ${n}/${t ?? '?'}`; },
-          onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
-        });
-        const { ids, labels } = fetched;
-        if (fetched.endReason === 'stopped') { status.textContent = `已中断（已抓到 ${ids.length} 人，未加入队列）`; return; }
-
-        const blocked = await loadBlockedSafe(myUid);
-        const reviewList = buildReviewList(ids, whitelist, labels, blocked);
-        const inWl = ids.filter((id) => whitelist.has(id)).length;
-        const inBlocked = ids.length - inWl - reviewList.length;
-        const note = fetchNote(fetched);
-        const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
-        if (reviewList.length === 0) {
-          status.textContent = `共抓到 ${ids.length} 人${note}，${excl}，没有需要拉黑的对象`;
-          return;
-        }
-
-        status.textContent = `共抓到 ${ids.length} 人${note}，${excl}，等待人工审核 ${reviewList.length} 人…`;
-        const subject = `${target.screenName ? '@' + target.screenName : '用户'}（UID ${targetUid}）的关注`;
-        const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList, { subject });
-        if (!confirmed) { status.textContent = '已取消'; return; }
-
-        status.textContent = `正在加入队列 ${finalIds.length} 人…`;
-        const task = buildTaskMeta({ kind: 'follows', targetUid, targetName: target.screenName, fetched, inWl, inBlocked });
-        status.textContent = await enqueueReviewed(reviewList, finalIds, subject, task);
+        await runFollowBlock(target, myUid, { set: (t) => { status.textContent = t; } }, () => stopFlag);
       } catch (err) {
         status.textContent = `❌ ${err.message}`;
       } finally {
@@ -295,6 +265,54 @@
     document.addEventListener('mouseup', () => { dragging = false; });
 
     document.body.appendChild(panel);
+  }
+
+  // 审核弹窗经 WB 取：浏览器里就是本文件的 showBlockReviewModal（Object.assign 挂上去的），单测经 _setDeps 换成桩
+  function reviewModal(list, opts) {
+    return (WB.showBlockReviewModal || showBlockReviewModal)(list, opts);
+  }
+
+  // 关注入口（个人主页面板「屏蔽 TA 的所有关注」）解析出目标之后的部分：白名单 → 抓 TA 的关注 → 人工审核 → 入队。
+  // 从点击处理里抽出来便于单测入队消息里的 task（2026-12-19 对抗审查）；sink.set 写状态行，shouldStop 是「中断」。
+  async function runFollowBlock(target, myUid, sink, shouldStop) {
+    const targetUid = target.uid;
+    const stop = shouldStop || (() => false);
+    sink.set('构建白名单（拉取我的关注）…');
+    const whitelist = await WB.buildMyWhitelist({
+      myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
+      onProgress: (n) => sink.set(`白名单：已拉我的关注 ${n} 人`),
+      onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
+      shouldStop: stop,
+    });
+
+    sink.set('抓取 TA 的关注列表…');
+    const fetched = await WB.paginate(WB.API_SPEC.following, {
+      arg: targetUid, shouldStop: stop,
+      onProgress: (n, t) => sink.set(`抓取 TA 的关注… ${n}/${t ?? '?'}`),
+      onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
+    });
+    const { ids, labels } = fetched;
+    if (fetched.endReason === 'stopped') { sink.set(`已中断（已抓到 ${ids.length} 人，未加入队列）`); return; }
+
+    const blocked = await loadBlockedSafe(myUid);
+    const reviewList = buildReviewList(ids, whitelist, labels, blocked);
+    const inWl = ids.filter((id) => whitelist.has(id)).length;
+    const inBlocked = ids.length - inWl - reviewList.length;
+    const note = fetchNote(fetched);
+    const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
+    if (reviewList.length === 0) {
+      sink.set(`共抓到 ${ids.length} 人${note}，${excl}，没有需要拉黑的对象`);
+      return;
+    }
+
+    sink.set(`共抓到 ${ids.length} 人${note}，${excl}，等待人工审核 ${reviewList.length} 人…`);
+    const subject = `${target.screenName ? '@' + target.screenName : '用户'}（UID ${targetUid}）的关注`;
+    const { confirmed, ids: finalIds } = await reviewModal(reviewList, { subject });
+    if (!confirmed) { sink.set('已取消'); return; }
+
+    sink.set(`正在加入队列 ${finalIds.length} 人…`);
+    const task = buildTaskMeta({ kind: 'follows', targetUid, targetName: target.screenName, fetched, inWl, inBlocked });
+    sink.set(await enqueueReviewed(reviewList, finalIds, subject, task));
   }
 
   // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 人工审核确认 → 入后台队列 ──
@@ -343,7 +361,7 @@
 
       sink.set(`共抓取到 ${ids.length} 名点赞者${note}，${excl}，等待人工审核 ${reviewList.length} 人…`);
       const subject = `UID ${ownerUid} 的微博 ${mblogid}（mid ${numericMid}）的点赞者`;
-      const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList, { subject });
+      const { confirmed, ids: finalIds } = await reviewModal(reviewList, { subject });
       if (!confirmed) { sink.set('已取消（仅抓取，未加入队列）'); return; }
 
       // 「中断」只管抓取阶段：入队前收起，入队后的拉黑由队列小条暂停
@@ -552,14 +570,18 @@
     dashBtn.title = '打开拉黑任务看板（按任务看进度）';
     dashBtn.style.cssText = 'border:none;background:none;color:#1E5EC8;padding:3px 4px;cursor:pointer;font-size:12px;'
       + 'text-decoration:underline;margin-left:auto;';
+    // 打开失败的提示保留 DASH_ERR_MS：否则 2 秒一次的 refresh → render 会马上用 line2 盖掉它
+    const DASH_ERR_MS = 10000;
+    let dashErr = '', dashErrUntil = 0;
+    function showDashErr(text) { dashErr = text; dashErrUntil = Date.now() + DASH_ERR_MS; l2.textContent = text; }
     dashBtn.addEventListener('click', () => {
       try {
         chrome.runtime.sendMessage({ type: 'wb-open-dashboard' }, (r) => {
           const le = chrome.runtime.lastError;
-          if (le || !r || r.error) l2.textContent = `❌ 打开看板失败：${(le && le.message) || (r && r.error) || '后台无回复'}`;
+          if (le || !r || r.error) showDashErr(`❌ 打开看板失败：${(le && le.message) || (r && r.error) || '后台无回复'}`);
         });
       } catch (e) {
-        l2.textContent = '❌ 打开看板失败（扩展可能已重载，请刷新页面）';
+        showDashErr('❌ 打开看板失败（扩展可能已重载，请刷新页面）');
       }
     });
 
@@ -570,7 +592,7 @@
       if (!queueBarVisible(state)) { bar.style.display = 'none'; return; }
       const d = describeQueue(state);
       l1.textContent = d.line1;
-      l2.textContent = d.line2;
+      l2.textContent = (dashErr && Date.now() < dashErrUntil) ? dashErr : d.line2;
       btnRow.innerHTML = '';
       for (const kind of d.buttons) {
         const b = document.createElement('button');
@@ -648,7 +670,7 @@
     return () => { for (const k of Object.keys(prev)) WB[k] = prev[k]; };
   }
 
-  const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
+  const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, runFollowBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
     describeQueue, queueBarVisible, describeEnqueue, mountQueueBar, refreshQueueBar,
     buildTaskMeta, enqueueReviewed };

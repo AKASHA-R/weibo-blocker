@@ -358,3 +358,123 @@ test('看板 progressWidths：蓝段 blocked/reachable、红段 failed/reachable
   const w = dash.progressWidths({ blocked: 5, failed: 5, reachable: 5 });
   assert.ok(w.ok + w.fail <= 100);
 });
+
+// ── 对抗审查补测（Task 4）──
+
+test('buildTaskMeta：抓取被截断（max / ratelimited / hardcap / stopped）时不报总数也不报抓到数，看板不能说成平台墙', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  for (const endReason of ['max', 'ratelimited', 'hardcap', 'stopped']) {
+    const meta = buildTaskMeta({
+      kind: 'likers', targetUid: '1', postId: 'P', inWl: 0, inBlocked: 0,
+      fetched: { ids: ['1', '2'], total: 391, endReason, reachedWall: true },
+    });
+    assert.strictEqual(meta.totalCount, null, endReason);
+    assert.strictEqual(meta.fetchedCount, null, endReason);
+  }
+  // 翻到底才撞墙：照常报
+  const wall = buildTaskMeta({ kind: 'follows', targetUid: '1', inWl: 0, inBlocked: 0,
+    fetched: { ids: ['1', '2'], total: 2840, endReason: 'exhausted', reachedWall: true } });
+  assert.deepStrictEqual([wall.totalCount, wall.fetchedCount], [2840, 2]);
+});
+
+test('buildTaskMeta + tasklog + dashview：被限流截断的重抓不改小已显示的平台墙数字，也不凭空造出平台墙', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const tasklog = require('../tasklog.js');
+  const dashview = require('../dashview.js');
+  const ids = (n) => Array.from({ length: n }, (_, i) => String(i + 1));
+  const ent = (n) => ids(n).map((uid) => ({ uid, label: '' }));
+  const wallOf = (index, people) => dashview.summarize({ queue: { status: 'idle', items: [], failed: [] },
+    index, peopleByTask: { [index.tasks[0].id]: people }, now: 1 }).tasks[0].wallText;
+  // 首次就被限流截断：没有提示条
+  const cut = buildTaskMeta({ kind: 'follows', targetUid: '9', targetName: 'a', inWl: 0, inBlocked: 0,
+    fetched: { ids: ids(37), total: 2840, endReason: 'ratelimited', reachedWall: true } });
+  let r = tasklog.recordEnqueue(tasklog.emptyIndex(), {}, { task: cut, source: 's', entries: ent(37), inQueueBefore: [] }, 1);
+  assert.strictEqual(wallOf(r.index, r.people), null);
+  // 再抓一次翻到底：192 / 2840
+  const full = buildTaskMeta({ kind: 'follows', targetUid: '9', targetName: 'a', inWl: 0, inBlocked: 0,
+    fetched: { ids: ids(192), total: 2840, endReason: 'exhausted', reachedWall: true } });
+  r = tasklog.recordEnqueue(r.index, r.people, { task: full, source: 's', entries: ent(192), inQueueBefore: [] }, 2);
+  assert.match(wallOf(r.index, r.people), /平台只开放 192 个/);
+  // 第三次被限流截断：数字不变小
+  r = tasklog.recordEnqueue(r.index, r.people, { task: cut, source: 's', entries: ent(37), inQueueBefore: [] }, 3);
+  assert.match(wallOf(r.index, r.people), /平台只开放 192 个/);
+});
+
+// 入口接线：两个入口必须把 task 带进 enqueue，kind / postId / 昵称接对（去掉 task 时后台退回 source 任务，标题、平台墙全丢）
+function entryDeps(calls, extra) {
+  return {
+    extractMyUid: () => '100',
+    buildMyWhitelist: async () => new Set(['w1']),
+    getBlockedCache: async () => new Set(['b1']),
+    showBlockReviewModal: async (list) => ({ confirmed: true, ids: list.map((c) => c.uid) }),
+    queueCall: async (op, args) => { calls.push({ op, args }); return { added: args.entries.length, dupes: 0, state: { status: 'running' } }; },
+    maybeRunQueue: () => {},
+    paginate: async () => { throw new Error('不该调用'); },
+    API_SPEC: { following: {} },
+    ...extra,
+  };
+}
+
+test('runLikerBlock：入队带 task（likers、postId=mblogid、targetUid=博主、标题用 onOwner 拿到的昵称、抓取与排除数）', async () => {
+  const ui = require('../ui.js');
+  const calls = [];
+  const restore = ui._setDeps(entryDeps(calls, {
+    resolveNumericMid: async (ownerUid, mblogid, opts) => {
+      if (opts && opts.onOwner) opts.onOwner({ uid: ownerUid, screenName: '示例博主戊' });
+      return '5000000000000001';
+    },
+    fetchPostLikers: async () => ({ ids: ['w1', 'b1', 'x1', 'x2'], labels: new Map(), total: 391, endReason: 'exhausted', reachedWall: true }),
+  }));
+  const msgs = [];
+  try {
+    await ui.runLikerBlock('Qrs2DefGh', '8100000006', { set: (t) => msgs.push(t) }, { max: 200 });
+  } finally { restore(); }
+  assert.strictEqual(calls.length, 1, msgs.join('\n'));
+  assert.strictEqual(calls[0].op, 'enqueue');
+  assert.deepStrictEqual(calls[0].args.entries.map((e) => e.uid), ['x1', 'x2']);
+  assert.deepStrictEqual(calls[0].args.task, {
+    kind: 'likers', targetUid: '8100000006', targetName: '示例博主戊', postId: 'Qrs2DefGh',
+    title: '@示例博主戊 的一条微博', totalCount: 391, fetchedCount: 4, excludedWhitelist: 1, excludedBlocked: 1,
+  });
+});
+
+test('runFollowBlock：关注入口入队带 task（follows、targetUid、标题「@昵称 的关注」、抓取与排除数）', async () => {
+  const ui = require('../ui.js');
+  const calls = [];
+  const restore = ui._setDeps(entryDeps(calls, {
+    paginate: async (spec, opts) => {
+      assert.strictEqual(opts.arg, '8100000005');
+      return { ids: ['w1', 'b1', 'x1'], labels: new Map([['x1', '甲']]), total: 2840, endReason: 'exhausted', reachedWall: true };
+    },
+  }));
+  const msgs = [];
+  try {
+    await ui.runFollowBlock({ uid: '8100000005', screenName: '示例博主丁' }, '100', { set: (t) => msgs.push(t) }, () => false);
+  } finally { restore(); }
+  assert.strictEqual(calls.length, 1, msgs.join('\n'));
+  assert.deepStrictEqual(calls[0].args.entries, [{ uid: 'x1', label: '甲' }]);
+  assert.deepStrictEqual(calls[0].args.task, {
+    kind: 'follows', targetUid: '8100000005', targetName: '示例博主丁', postId: null,
+    title: '@示例博主丁 的关注', totalCount: 2840, fetchedCount: 3, excludedWhitelist: 1, excludedBlocked: 1,
+  });
+  assert.match(msgs[msgs.length - 1], /已加入队列 1 人/);
+});
+
+test('看板 canRemoveTask：与后台 tasklog.removeTask 同一判据——只看仍在队列 items / failed 里、归本任务的人', () => {
+  const tasklog = require('../tasklog.js');
+  const index = { tasks: [{ id: 'T' }, { id: 'U' }], owner: { 1: 'T', 2: 'T', 3: 'U' } };
+  const cases = [
+    { items: [], failed: [] },                       // 记录里可能还写着 failed（记录落后），队列里已没有：可移除
+    { items: [{ uid: '1' }], failed: [] },           // 还在队列里：不可
+    { items: [], failed: [{ uid: '2' }] },           // 还在失败列表里：不可
+    { items: [{ uid: '3' }], failed: [{ uid: '3' }] },  // 别的任务的人：不挡
+    null,
+  ];
+  for (const q of cases) {
+    const items = (q && q.items) || [], failed = (q && q.failed) || [];
+    const backend = tasklog.removeTask(index, 'T', items.map((i) => i.uid), failed.map((f) => f.uid)).removed;
+    assert.strictEqual(dash.canRemoveTask(index, 'T', q), backend, JSON.stringify(q));
+  }
+  assert.strictEqual(dash.canRemoveTask(index, 'T', { items: [], failed: [] }), true);
+  assert.strictEqual(dash.canRemoveTask(index, 'T', { items: [], failed: [{ uid: '2' }] }), false);
+});

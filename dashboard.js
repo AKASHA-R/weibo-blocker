@@ -87,7 +87,18 @@
     return { ok, fail };
   }
 
-  const api = { PAGE_SIZE, accountsFromKeys, isWatchedKey, formatPersonTime, formatDateTime, pageOf, progressWidths };
+  // 能否移除任务记录：与后台 tasklog.removeTask 同一判据——归本任务（index.owner）的人里，没有一个仍在队列 items
+  // 或失败列表 failed 里。不看人员记录里的 failed：记录可能落后于队列（spec §9），记录还写着失败、队列里早已没有的人
+  // 不挡移除，否则这个任务在看板上永远去不掉（spec §10.1：「仍在队列失败列表里」才挡）。
+  function canRemoveTask(index, taskId, queue) {
+    const owner = (index && index.owner && typeof index.owner === 'object') ? index.owner : {};
+    const uids = (arr) => new Set((Array.isArray(arr) ? arr : []).map((x) => N(x && x.uid)).filter(Boolean));
+    const inQ = uids(queue && queue.items), inF = uids(queue && queue.failed);
+    return !Object.keys(owner).some((u) => owner[u] === taskId && (inQ.has(N(u)) || inF.has(N(u))));
+  }
+
+  const api = { PAGE_SIZE, accountsFromKeys, isWatchedKey, formatPersonTime, formatDateTime, pageOf, progressWidths,
+    canRemoveTask };
   if (isNode) { module.exports = api; return; }
   Object.assign(root, api);
 
@@ -106,9 +117,12 @@
   const RESUME_HINT_MS = 20000;
   const DEBOUNCE_MS = 200;
   const TICK_MS = 30000;
+  const DEFER_RETRY_MS = 1000;   // 名单里有选中文字时，后台触发的重绘每隔这么久再试
+  const DEFER_MAX_MS = 10000;    // 最多推迟这么久，之后照常重绘（别让看板一直停在旧数据上）
 
   const ui = {
     accounts: [], uid: null, pickedUid: null,
+    loading: true,   // 首次读存储完成前显示「读取中」，不闪空状态
     data: null, error: '',
     taskId: null, filter: 'all', page: 0,
     flash: '', flashUntil: 0, scrollToTable: false,
@@ -179,8 +193,9 @@
     ui.data = { uid, queue: rec[qk] || null, index: { ...index, tasks }, peopleByTask };
   }
 
-  async function reload(withAccounts) {
-    if (!hasChrome()) { ui.error = '看板只能在扩展里打开（读不到 chrome.storage）'; render(); return; }
+  // background：由存储变化 / 定时器触发（不是用户点的），用户正在名单里选字时可以推迟重绘
+  async function reload(withAccounts, background) {
+    if (!hasChrome()) { ui.loading = false; ui.error = '看板只能在扩展里打开（读不到 chrome.storage）'; render(); return; }
     try {
       if (withAccounts || !ui.uid) await loadAccounts();
       await loadData();
@@ -188,7 +203,8 @@
     } catch (e) {
       ui.error = `读取存储失败：${String((e && e.message) || e)}`;
     }
-    render();
+    ui.loading = false;
+    render({ background });
   }
 
   let debounceTimer = null;
@@ -199,75 +215,103 @@
     debounceTimer = setTimeout(() => {
       const wa = debounceAccounts;
       debounceAccounts = false;
-      reload(wa);
+      reload(wa, true);
     }, DEBOUNCE_MS);
   }
 
   function setFlash(text, ms) {
     ui.flash = text;
     ui.flashUntil = Date.now() + (ms || RESUME_HINT_MS);
-    setTimeout(render, (ms || RESUME_HINT_MS) + 50);
+    setTimeout(() => render({ background: true }), (ms || RESUME_HINT_MS) + 50);
   }
 
   async function dashAct(btn, op, extra) {
     btn.disabled = true;   // 到下次重绘前保持禁用
     const reply = await sendDash({ type: 'wb-dash', op, myUid: ui.uid, ...(extra || {}) });
     if (reply && reply.error) { setFlash(`操作失败：${reply.error}`, 15000); render(); return reply; }
+    // 队列服务的「停下」类操作落盘失败时照样生效（内存里已停），但看板只读存储，会一直显示旧状态
+    if (reply && reply.persistError) {
+      setFlash(`操作已生效，但状态写入存储失败，看板显示可能不准（以微博页面右下角小条为准）：${reply.persistError}`, 15000);
+      render();
+      return reply;
+    }
     if (op === 'resume') { setFlash(RESUME_HINT); render(); }
     return reply;
   }
 
   // ── 渲染 ──
 
-  function renderTopbar(app, sum) {
-    const top = el('div', 'topbar');
-    top.appendChild(el('span', 'brand', '拉黑任务看板'));
-    if (sum) {
-      const [cls, text] = STATUS_PILL[sum.status] || STATUS_PILL.idle;
-      top.appendChild(pill(cls, text));
-      let line = `剩 ${fmt(sum.remaining)} · 今天已拉 ${fmt(sum.todayBlocked)}`;
-      // etaText 形如「约 31 分钟」/「不到 1 分钟」，拼成「预计约 31 分钟」「预计不到 1 分钟」
-      if (sum.status === 'running' && sum.etaText) line += ` · 预计${sum.etaText}`;
-      top.appendChild(el('span', 'runtext num', line));
-    }
-    top.appendChild(el('span', 'spacer'));
+  // 顶栏节点与账号下拉框跨重绘保留：运行中约每秒重绘一次，若每次都换掉下拉框，
+  // 用户刚展开就被关掉、焦点也丢（2026-12-19 对抗审查）。账号列表不变时下拉框这个节点一直不动。
+  let topEl = null, acctSel = null, acctKey = '';
 
-    if (ui.accounts.length > 1) {
+  function accountSelect() {
+    const key = ui.accounts.join(',');
+    if (!acctSel || acctKey !== key) {
       const sel = el('select', 'acct-select');
       sel.title = '切换账号';
       for (const u of ui.accounts) {
         const o = el('option', null, `账号 UID ${u}`);
         o.value = u;
-        if (u === ui.uid) o.selected = true;
         sel.appendChild(o);
       }
       sel.addEventListener('change', () => {
         ui.pickedUid = sel.value; ui.uid = sel.value;
         ui.taskId = null; ui.filter = 'all'; ui.page = 0; ui.flash = '';   // 上一个账号的提示不带过来
+        // 旧账号的数据立即作废：新账号读回来之前显示「读取中」，不在新账号名下显示旧数据和按钮
+        ui.data = null;
+        render();
         reload(false);
       });
-      top.appendChild(sel);
-    } else if (ui.uid) {
-      top.appendChild(el('span', 'acct', `账号 UID ${ui.uid}`));
+      if (acctSel && acctSel.parentNode) acctSel.remove();
+      acctSel = sel; acctKey = key;
     }
+    if (ui.uid && acctSel.value !== ui.uid) acctSel.value = ui.uid;
+    return acctSel;
+  }
+
+  function renderTopbar(app, sum) {
+    if (!topEl) topEl = el('div', 'topbar');
+    const top = topEl;
+    const sel = ui.accounts.length > 1 ? accountSelect() : null;
+    for (const c of [...top.childNodes]) if (c !== sel) c.remove();
+    if (!sel && acctSel && acctSel.parentNode) acctSel.remove();
+    if (sel && sel.parentNode !== top) top.appendChild(sel);
+    if (top.parentNode !== app) app.insertBefore(top, app.firstChild);
+    const before = (n) => top.insertBefore(n, sel);   // sel 为 null 时等同 appendChild
+    const after = (n) => top.appendChild(n);
+
+    before(el('span', 'brand', '拉黑任务看板'));
+    if (sum) {
+      const [cls, text] = STATUS_PILL[sum.status] || STATUS_PILL.idle;
+      before(pill(cls, text));
+      let line = `剩 ${fmt(sum.remaining)} · 今天已拉 ${fmt(sum.todayBlocked)}`;
+      // etaText 形如「约 31 分钟」/「不到 1 分钟」，拼成「预计约 31 分钟」「预计不到 1 分钟」
+      if (sum.status === 'running' && sum.etaText) line += ` · 预计${sum.etaText}`;
+      before(el('span', 'runtext num', line));
+    }
+    before(el('span', 'spacer'));
+    if (!sel && ui.uid) before(el('span', 'acct', `账号 UID ${ui.uid}`));
 
     if (sum) {
       if (sum.status === 'running') {
         const b = el('button', 'btn', '暂停');
+        b.dataset.fk = 'op:pause';
         b.addEventListener('click', () => dashAct(b, 'pause'));
-        top.appendChild(b);
+        after(b);
       } else if (sum.status === 'paused') {
         const b = el('button', 'btn primary', '继续');
+        b.dataset.fk = 'op:resume';
         b.addEventListener('click', () => dashAct(b, 'resume'));
-        top.appendChild(b);
+        after(b);
       }
       if (sum.failedTotal > 0) {
         const b = el('button', 'btn', `失败的重新入队（全部 ${fmt(sum.failedTotal)} 人）`);
+        b.dataset.fk = 'op:requeue';
         b.addEventListener('click', () => dashAct(b, 'requeueFailed'));
-        top.appendChild(b);
+        after(b);
       }
     }
-    app.appendChild(top);
 
     // 顶栏下的提示行
     const notes = [];
@@ -289,6 +333,7 @@
       const item = el('div', 'litem' + (row.id === ui.taskId ? ' on' : ''));
       item.tabIndex = 0;
       item.setAttribute('role', 'button');
+      item.dataset.fk = 'task:' + row.id;
       const l1 = el('div', 'l1');
       l1.append(el('span', 'nm', row.title), el('span', 'spacer'), pill(TASK_PILL[row.state] || 'wait', row.stateText));
       const meta = el('div', 'meta num', `${row.kindLabel ? row.kindLabel + ' · ' : ''}已拉 ${fmt(row.blocked)} / 可拉 ${fmt(row.reachable)}`);
@@ -323,8 +368,9 @@
     if (meta.targetUid) sub.push(`UID ${meta.targetUid}`);
     left.appendChild(el('div', 'sub num', sub.join(' · ')));
     dh.append(left, el('span', 'spacer'));
-    if (row.pending === 0 && row.failed === 0) {
+    if (canRemoveTask(d.index, row.id, d.queue)) {
       const b = el('button', 'btn', '移除这个任务的记录');
+      b.dataset.fk = 'op:remove';
       b.addEventListener('click', async () => {
         if (!confirm(`移除「${row.title}」的任务记录？人员名单会一并删除，不影响队列，也不会撤销已拉黑的人。`)) return;
         const reply = await dashAct(b, 'removeTask', { taskId: row.id });
@@ -360,6 +406,7 @@
     for (const [f, label] of FILTER_LABEL) {
       if (f !== 'all' && !counts[f]) continue;
       const t = el('button', 'tab' + (ui.filter === f ? ' on' : ''), `${label} ${fmt(counts[f])}`);
+      t.dataset.fk = 'tab:' + f;
       t.addEventListener('click', () => { ui.filter = f; ui.page = 0; render(); });
       tabs.appendChild(t);
     }
@@ -392,9 +439,11 @@
         const nav = el('div', 'pager num');
         const prev = el('button', 'btn', '上一页');
         prev.disabled = pg.page === 0;
+        prev.dataset.fk = 'pg:prev';
         prev.addEventListener('click', () => { ui.page = pg.page - 1; ui.scrollToTable = true; render(); });
         const next = el('button', 'btn', '下一页');
         next.disabled = pg.page >= pg.pages - 1;
+        next.dataset.fk = 'pg:next';
         next.addEventListener('click', () => { ui.page = pg.page + 1; ui.scrollToTable = true; render(); });
         const from = pg.page * PAGE_SIZE + 1, to = pg.page * PAGE_SIZE + pg.rows.length;
         nav.append(prev, el('span', null, `第 ${pg.page + 1} / ${pg.pages} 页（${fmt(from)}–${fmt(to)}，共 ${fmt(rows.length)} 人）`), next);
@@ -404,19 +453,59 @@
     split.appendChild(box);
   }
 
-  function render() {
+  // 用户正在看板里选中文字（例如复制名单里的 UID / 昵称）：重建会清掉选区
+  function selectingIn(app) {
+    const s = window.getSelection && window.getSelection();
+    return !!(s && !s.isCollapsed && s.anchorNode && app.contains(s.anchorNode));
+  }
+
+  let deferTimer = null, deferSince = 0;
+  // opts.background：存储变化 / 定时器触发的重绘，用户正在选字时推迟（最多 DEFER_MAX_MS）；用户点击触发的照常重绘
+  function render(opts) {
     const app = document.getElementById('app');
     if (!app) return;
-    // 重绘会重建整个页面，保住左列表与页面的滚动位置
+    if (opts && opts.background && selectingIn(app)) {
+      if (!deferSince) deferSince = Date.now();
+      if (Date.now() - deferSince < DEFER_MAX_MS) {
+        clearTimeout(deferTimer);
+        deferTimer = setTimeout(() => render({ background: true }), DEFER_RETRY_MS);
+        return;
+      }
+    }
+    clearTimeout(deferTimer); deferTimer = null; deferSince = 0;
+    // 重绘会重建页面（顶栏节点与账号下拉框除外），保住左列表与页面的滚动位置、键盘焦点
     const oldList = app.querySelector('.list');
     const listScroll = oldList ? oldList.scrollTop : 0;
     const winScroll = window.scrollY;
-    app.textContent = '';
+    const act = document.activeElement;
+    const focusKey = (act && act !== document.body && app.contains(act) && act.dataset) ? act.dataset.fk : null;
+    for (const c of [...app.childNodes]) if (c !== topEl) c.remove();
     const now = Date.now();
+    renderBody(app, now);
+    if (focusKey) {
+      const n = [...app.querySelectorAll('[data-fk]')].find((x) => x.dataset.fk === focusKey);
+      if (n && !n.disabled && n.focus) n.focus({ preventScroll: true });
+    }
+    const newList = app.querySelector('.list');
+    if (newList) newList.scrollTop = listScroll;
+    window.scrollTo(window.scrollX, winScroll);
+    if (ui.scrollToTable) {   // 翻页后回到名单顶部，否则停在页尾看不到新一页的开头
+      ui.scrollToTable = false;
+      const t = app.querySelector('.detail .section-t');
+      if (t && t.scrollIntoView) t.scrollIntoView({ block: 'start' });
+    }
+  }
 
+  function renderBody(app, now) {
     if (ui.error) {
       renderTopbar(app, null);
       app.appendChild(el('div', 'empty', ui.error));
+      return;
+    }
+    // 首次读取未完成，或刚切了账号、新账号的数据还没读回来（ui.data 属于别的账号）
+    if (ui.loading || (ui.uid && (!ui.data || ui.data.uid !== ui.uid))) {
+      renderTopbar(app, null);
+      app.appendChild(el('div', 'empty', '读取中…'));
       return;
     }
     if (!ui.uid || !ui.data) {
@@ -442,14 +531,6 @@
     renderTaskList(split, sum);
     renderDetail(split, sum, now);
     app.appendChild(split);
-    const newList = app.querySelector('.list');
-    if (newList) newList.scrollTop = listScroll;
-    window.scrollTo(window.scrollX, winScroll);
-    if (ui.scrollToTable) {   // 翻页后回到名单顶部，否则停在页尾看不到新一页的开头
-      ui.scrollToTable = false;
-      const t = app.querySelector('.detail .section-t');
-      if (t && t.scrollIntoView) t.scrollIntoView({ block: 'start' });
-    }
   }
 
   function start() {
@@ -470,7 +551,7 @@
         if (hit) scheduleReload(accounts);
       });
     }
-    setInterval(() => reload(false), TICK_MS);   // 「今天」与预计时间随时间变化；也兜住漏掉的变化事件
+    setInterval(() => reload(false, true), TICK_MS);   // 「今天」与预计时间随时间变化；也兜住漏掉的变化事件
     reload(true);
   }
 
