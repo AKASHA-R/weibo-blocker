@@ -326,6 +326,13 @@
       next: () => null,
       label: (u) => (u && u.user && u.user.screen_name) || '',
     },
+    // 博主微博列表 mymblog（docs/observations.md A.6.8，2026-12-19 真机）：page 参数直接翻页，每页约 20–27 条，
+    // 列表在 resp.data.list。⚠️ 列表混有 TA 赞过的别人的帖子（user.id 不是博主），使用方必须按 user.id 过滤
+    // （likers.js 的 pickPosts）。不走 paginate：按"本人帖条数"停，不按人头去重。
+    userPosts: {
+      url: (page, uid) => `/ajax/statuses/mymblog?uid=${uid}&page=${page}&feature=0`,
+      list: (r) => (r && r.data && Array.isArray(r.data.list)) ? r.data.list : [],
+    },
     // commentLikers 已砍：/ajax/comments/attitudes、/ajax/comments/likeShow、/ajax/comments/like
     // 实测均 404，前端 bundle 亦无任何调用点，见 docs/observations.md A.4。
   };
