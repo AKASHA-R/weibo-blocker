@@ -14,6 +14,10 @@
   // 整体性暂停的自动重试（2026-12-19 用户同意）：限流 / 连续 3 人失败 / 白名单核对失败 这三种暂停，
   // 隔 10 分钟 → 30 分钟 → 1 小时自动恢复一次；连续 3 次自动恢复之间没有任何人拉黑成功，就不再自动恢复，等用户点继续。
   // 用户自己点的暂停（user）和首次试跑闸门（trial）永不自动恢复。
+  // 失败率闸门（2026-12-19 对抗审查）：按人计之后，微博"部分拒绝"（成功与失败交替）时连续失败永远凑不够
+  // FAIL_ABORT 人，队列会无限打下去。最近 RATE_WINDOW 个有结论的人（成功 / 失败；白名单跳过不算）里失败 ≥ RATE_FAILS 就暂停。
+  const RATE_WINDOW = 10;
+  const RATE_FAILS = 5;
   const AUTO_RETRY_DELAYS_MS = [10 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
   const AUTO_RETRY_CODES = new Set(['ratelimited', 'fails', 'whitelist']);
   const WHITELIST_MAX_AGE_MS = 3600000;  // 运行中白名单超过 1 小时在下一个人之前再刷新
@@ -32,6 +36,7 @@
       failed: [],
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
+      recent: [],                                          // 最近 RATE_WINDOW 个有结论的人：1 失败 / 0 成功（继续后清空）
       autoRetries: 0,                                      // 连续自动重试次数；有人拉黑成功或用户点继续即清零
       lastError: null,                                     // 最近一次失败 { uid, message, at }；成功后清空
     };
@@ -90,9 +95,16 @@
     const s = clone(state);
     s.pause = null;
     s.consecutiveFail = 0;
+    s.recent = [];
     s.autoRetries = (s.autoRetries || 0) + 1;
     s.status = s.items.length ? 'running' : 'idle';
     return s;
+  }
+
+  function pushRecent(s, v) {
+    const r = Array.isArray(s.recent) ? s.recent.slice(-(RATE_WINDOW - 1)) : [];   // 旧存储没有 recent
+    r.push(v);
+    s.recent = r;
   }
 
   function toFailed(item, now, detail) {
@@ -117,6 +129,7 @@
       s.consecutiveFail = 0;
       s.autoRetries = 0;                                   // 有人拉黑成功：自动重试重新计数
       s.lastError = null;
+      pushRecent(s, 0);
     } else if (result === 'skipped') {
       s.items.shift();
       s.counts.skipped++;
@@ -125,6 +138,7 @@
       s.failed.push(toFailed(h, now, detail));
       s.counts.failed++;
       s.consecutiveFail++;
+      pushRecent(s, 1);
     } else if (result === 'transient') {
       // 先留在队头重试；同一个人累计 FAIL_ABORT 次仍出错 → 移入失败列表。否则一个稳定出错的人
       // （账号异常、接口对他报错）会让整条队列永远卡在队头：每次点「继续」都对他再打 3 次再停（2026-12-19 真机）。
@@ -134,6 +148,7 @@
         s.failed.push(toFailed(h, now, detail));
         s.counts.failed++;
         s.consecutiveFail++;                               // 这个人最终失败，才算进"连续失败人数"
+        pushRecent(s, 1);
       } else {
         s.items[0] = { ...s.items[0], tries };
       }
@@ -144,7 +159,7 @@
 
     // 自动暂停只在运行中触发：用户已暂停时不改写原因
     if (s.status === 'running') {
-      if (s.consecutiveFail >= FAIL_ABORT) {
+      if (s.consecutiveFail >= FAIL_ABORT || s.recent.reduce((a, b) => a + b, 0) >= RATE_FAILS) {
         s.status = 'paused'; s.pause = makePause(s, 'fails', now);
       } else if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT && SENT_RESULTS.has(result)) {
         s.status = 'paused'; s.pause = { code: 'trial', at: now };
@@ -169,6 +184,7 @@
     if (s.pause && s.pause.code === 'trial') s.trial.passed = true;   // 试跑暂停后点继续 = 试跑通过
     s.pause = null;
     s.autoRetries = 0;                                     // 用户亲自点了继续：自动重试重新计数
+    s.recent = [];
     s.consecutiveFail = 0;                                 // 用户确认后重新计数，避免继续后第一次失败就再停
     s.status = s.items.length ? 'running' : 'idle';
     return s;

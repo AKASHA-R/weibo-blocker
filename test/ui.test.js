@@ -151,7 +151,7 @@ const PAUSE_TEXT = {
   user: '已暂停',
   trial: '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续',
   ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
-  fails: '连续 3 个人拉黑失败，可能触发了风控或登录失效，已暂停',
+  fails: '失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停',
   whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
 };
 for (const [code, text] of Object.entries(PAUSE_TEXT)) {
@@ -508,9 +508,9 @@ test('describeQueue：连续失败暂停时带上最近一次的错误原因（�
   const s = { ...Q2.emptyState(), status: 'paused', pause: { code: 'fails', at: 0 },
     items: [{ uid: '2', label: '', source: 's', addedAt: 0 }], lastError: { uid: '1', message: '接口返回 HTTP 400', at: 0 } };
   assert.strictEqual(describeQueue(s).line2,
-    '⏸ 连续 3 个人拉黑失败，可能触发了风控或登录失效，已暂停；最近错误：接口返回 HTTP 400（剩余 1 人已保留）');
+    '⏸ 失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停；最近错误：接口返回 HTTP 400（剩余 1 人已保留）');
   assert.strictEqual(describeQueue({ ...s, lastError: null }).line2,
-    '⏸ 连续 3 个人拉黑失败，可能触发了风控或登录失效，已暂停（剩余 1 人已保留）');
+    '⏸ 失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停（剩余 1 人已保留）');
 });
 
 test('describeQueue：只有连续失败暂停才显示最近错误；用户暂停/限流暂停不显示', () => {
@@ -533,4 +533,15 @@ test('describeQueue：会自动重试的暂停写明几点重试、第几次；�
     '⏸ 触发微博限流，冷却后仍未恢复，已暂停；已自动重试 3 次仍未恢复，请检查后手动点继续（剩余 1 人已保留）');
   assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'user', at: 0 } }).line2, /自动重试/);
   assert.doesNotMatch(describeQueue({ ...base, autoRetries: 3, pause: { code: 'trial', at: 0 } }).line2, /自动重试/);
+});
+
+test('describeQueue：运行中有人失败时，显示最近一个失败的人的原因（单个人失败不再暂停，原因不能只在暂停时才看得到）', () => {
+  const { describeQueue } = require('../ui.js');
+  const Q2 = require('../queue.js');
+  const it = (uid) => ({ uid, label: '', source: 's', addedAt: 0 });
+  const s = { ...Q2.emptyState(), status: 'running', items: [it('3')],
+    failed: [{ ...it('1'), failedAt: 1, reason: '旧原因' }, { ...it('2'), failedAt: 2, reason: '接口返回 HTTP 400' }] };
+  assert.strictEqual(describeQueue(s).line2, '▶ 运行中（每秒 1 个，约 1 分钟）；最近失败原因：接口返回 HTTP 400');
+  assert.strictEqual(describeQueue({ ...s, failed: [] }).line2, '▶ 运行中（每秒 1 个，约 1 分钟）');
+  assert.strictEqual(describeQueue({ ...s, failed: [{ ...it('1'), failedAt: 1 }] }).line2, '▶ 运行中（每秒 1 个，约 1 分钟）');
 });

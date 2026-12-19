@@ -21,7 +21,7 @@
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
     } catch (e) {
       // 只有真 418（weiboPost 抛 RateLimitedError，code=RATE_LIMITED）才交给 throttle 冷却重试。
-      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按临时性失败 transient 计——连续 3 次即停，
+      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按临时性失败 transient 计——同一人试 3 次进失败列表，连续 3 人或最近 10 人里 5 人失败才停（queue.js），
       // 并把真实原因打到控制台，而不是冷却 7 分钟后以"限流"名义中止（2026-12-18 对抗审查）。
       lastError = clip((e && e.message) || e);
       if (e && e.code === 'RATE_LIMITED') return 'ratelimited';
