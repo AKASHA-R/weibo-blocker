@@ -494,6 +494,53 @@ test('看板 canRemoveTask：与后台 tasklog.removeTask 同一判据——只�
   assert.strictEqual(dash.canRemoveTask(index, 'T', { items: [], failed: [{ uid: '2' }] }), false);
 });
 
+// ── 看板改版（docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md §5.2 / §5.4 / §5.5）──
+
+test('看板 resumeFlash：四种文案逐字一致', () => {
+  assert.strictEqual(dash.resumeFlash({ added: 120, dupes: 0, status: 'paused' }), '已把 120 人放回队列；队列处于暂停，点「继续」后开跑');
+  assert.strictEqual(dash.resumeFlash({ added: 4, dupes: 1, status: 'running' }), '已把 4 人放回队列；需要至少开着一个微博页面，约 10 秒内开始');
+  assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 3, status: 'running' }), '没有可放回的人（3 人已在队列里）');
+  assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 0, status: 'idle' }), '没有可放回的人');
+  assert.strictEqual(dash.resumeFlash(null), '没有可放回的人');
+});
+
+test('看板 ringGeometry：0 / 50 / 100、越界夹住、NaN 按 0', () => {
+  const g = dash.ringGeometry(50, 20);
+  assert.ok(Math.abs(g.circumference - 2 * Math.PI * 20) < 1e-9);
+  assert.ok(Math.abs(g.offset - g.circumference / 2) < 1e-9);
+  assert.strictEqual(dash.ringGeometry(150, 20).offset, 0);
+  assert.strictEqual(dash.ringGeometry(100, 20).offset, 0);
+  assert.strictEqual(dash.ringGeometry(-5, 20).offset, dash.ringGeometry(0, 20).circumference);
+  assert.strictEqual(dash.ringGeometry(NaN, 20).offset, dash.ringGeometry(0, 20).circumference);
+  assert.strictEqual(dash.ringGeometry(undefined, 20).offset, dash.ringGeometry(0, 20).circumference);
+});
+
+test('看板 sparkPoints：点数等于序列长度；全 0 序列画在底边；空序列返回空串', () => {
+  const pts = (s) => s.split(' ').map((p) => p.split(',').map(Number));
+  const thirty = pts(dash.sparkPoints(new Array(30).fill(0), 300, 40));
+  assert.strictEqual(thirty.length, 30);
+  for (const [x, y] of thirty) { assert.ok(Number.isFinite(x)); assert.strictEqual(y, 40); }   // 全 0 → 底边
+  assert.strictEqual(thirty[0][0], 0);
+  assert.strictEqual(thirty[29][0], 300);
+  // 纵轴上限 max(10, 最大值 × 1.15)：最大值 5 时上限 10，最大值 23 时上限 26.45
+  assert.deepStrictEqual(pts(dash.sparkPoints([0, 5], 100, 40)).map((p) => p[1]), [40, 20]);
+  const big = pts(dash.sparkPoints([0, 23], 100, 40));
+  assert.ok(Math.abs(big[1][1] - (40 - 23 / 26.45 * 40)) < 0.06, String(big[1][1]));
+  assert.ok(big[1][1] > 0);   // 最大值不顶到上边
+  assert.strictEqual(dash.sparkPoints([], 100, 40), '');
+  assert.strictEqual(dash.sparkPoints(null, 100, 40), '');
+  assert.strictEqual(pts(dash.sparkPoints([3], 100, 40)).length, 1);
+});
+
+test('看板 isWatchedKey：当前账号的 wb_sweeps_ 键触发重读，别的账号的不触发', () => {
+  assert.strictEqual(dash.isWatchedKey('wb_sweeps_100', '100'), true);
+  assert.strictEqual(dash.isWatchedKey('wb_sweeps_200', '100'), false);
+});
+
+test('看板 accountsFromKeys：wb_sweeps_ 键不被当成账号来源（回归）', () => {
+  assert.deepStrictEqual(dash.accountsFromKeys(['wb_sweeps_100'], null), { uids: [], current: null });
+});
+
 test('whitelistSourceNote：告诉用户白名单这次花了几次请求', () => {
   const { whitelistSourceNote } = require('../ui.js');
   assert.match(whitelistSourceNote({ source: 'cache', size: 300 }), /缓存.*0 次请求/);
