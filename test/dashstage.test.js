@@ -21,6 +21,7 @@ test('orbitCount：每 4 人一个点，封顶 46，字段缺失按 0', () => {
   assert.strictEqual(ST.orbitCount(row('a', { pending: 0, resumable: 120 })), 30);
   assert.strictEqual(ST.orbitCount(row('a', { pending: 5000 })), 46);
   assert.strictEqual(ST.orbitCount({}), 0);
+  assert.strictEqual(ST.orbitCount(row('a', { pending: -100, resumable: 3 })), 0);
 });
 
 test('newEvents：第一次不回放历史；之后只给更新的 done / already / failed，旧的在前', () => {
@@ -93,6 +94,7 @@ function makeEnv(extra) {
 }
 
 const ev = (uid, status, at, taskId) => ({ uid, status, at, taskId });
+const counts = (d) => ({ particles: d.particles, real: d.real });
 
 test('createStage：空模型、没有任务、行里缺字段时 update 与逐帧绘制都不抛', () => {
   const env = makeEnv({ dpr: 3 });
@@ -132,10 +134,16 @@ test('createStage：新来的 done 事件生成实粒子，粒子总数不超过
   const rows = [row('a'), row('b')];
   // 第一次：历史不回放
   env.stage.update({ status: 'idle', rows, events: [ev('h1', 'done', 100, 'a'), ev('h2', 'failed', 90, 'b')] });
-  assert.deepStrictEqual(env.stage._debug(), { particles: 0, real: 0 });
+  assert.deepStrictEqual(counts(env.stage._debug()), { particles: 0, real: 0 });
   // 新的 done / already / failed 各发一个；skipped 不发
   env.stage.update({ status: 'idle', rows, events: [ev('4', 'skipped', 140, 'a'), ev('3', 'failed', 130, 'b'), ev('2', 'already', 120, 'a'), ev('1', 'done', 110, 'a')] });
-  assert.deepStrictEqual(env.stage._debug(), { particles: 3, real: 3 });
+  assert.deepStrictEqual(counts(env.stage._debug()), { particles: 3, real: 3 });
+  // 每个实粒子从它所属任务的节点出发；失败的是 bad（按 at 升序发出）
+  assert.deepStrictEqual(env.stage._debug().list, [
+    { from: 'a', real: true, bad: false },
+    { from: 'a', real: true, bad: false },
+    { from: 'b', real: true, bad: true },
+  ]);
   // 同一批数据再 update 一次不重复发
   env.stage.update({ status: 'idle', rows, events: [ev('3', 'failed', 130, 'b'), ev('2', 'already', 120, 'a'), ev('1', 'done', 110, 'a')] });
   assert.strictEqual(env.stage._debug().real, 3);
@@ -175,6 +183,66 @@ test('createStage：状态不是 running 时不产生装饰粒子（跑 120 帧�
   const d = on.stage._debug();
   assert.ok(d.particles > 0, '运行中会发装饰粒子');
   assert.strictEqual(d.real, 0);
+  // 装饰粒子全部来自 state==='running' 的节点 b，不是第一个节点 a
+  assert.ok(d.list.every((p) => p.from === 'b' && p.real === false && p.bad === false), JSON.stringify(d.list.slice(0, 3)));
+});
+
+test('createStage：装饰粒子进洞不炸光环；实粒子进洞恰好炸一圈', () => {
+  const env = makeEnv();
+  const rows = [row('a', { state: 'running' })];
+  env.stage.update({ status: 'running', rows, events: [] });
+  env.tick(360); // 6 秒：最早发出的装饰粒子早已进洞
+  const d1 = env.stage._debug();
+  assert.ok(d1.absorbed > 0, '确有装饰粒子飞完进洞');
+  assert.strictEqual(d1.arrivals, 0, '装饰粒子不触发进洞光环');
+  // 停发装饰粒子，再来一个真实结果
+  env.stage.update({ status: 'idle', rows, events: [ev('1', 'done', 10, 'a')] });
+  env.tick(600);
+  const d2 = env.stage._debug();
+  assert.strictEqual(d2.particles, 0);
+  assert.strictEqual(d2.arrivals, 1, '一个实粒子进洞 = 一圈光环');
+});
+
+test('createStage：reset() 清空粒子并让下一次 update 视为第一次（换账号不回放历史）', () => {
+  // (a) A → reset → B 带历史：不回放；之后 B 真正的新结果发 1 个，从 B 的节点出发
+  const env = makeEnv();
+  env.stage.update({ status: 'idle', rows: [row('a')], events: [ev('x', 'done', 100, 'a')] });
+  env.stage.reset();
+  const hist = Array.from({ length: 8 }, (_, i) => ev('h' + i, 'done', 200 + i, 'b'));
+  env.stage.update({ status: 'idle', rows: [row('b')], events: hist });
+  assert.deepStrictEqual(counts(env.stage._debug()), { particles: 0, real: 0 });
+  env.stage.update({ status: 'idle', rows: [row('b')], events: [ev('n', 'done', 300, 'b'), ...hist] });
+  assert.deepStrictEqual(env.stage._debug().list, [{ from: 'b', real: true, bad: false }]);
+  // reset 不永久停掉帧循环：之后照常逐帧飞完
+  env.tick(600);
+  assert.strictEqual(env.stage._debug().particles, 0);
+  assert.strictEqual(env.stage._debug().arrivals, 1);
+
+  // (b) reset 丢掉还在排队（错开发射）的实粒子，以及装饰粒子与光环
+  const q = makeEnv();
+  q.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], events: [] });
+  q.tick(200);
+  q.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], events: Array.from({ length: 20 }, (_, i) => ev('q' + i, 'done', 10 + i, 'a')) });
+  q.tick(1);
+  assert.ok(q.stage._debug().real === 20);
+  const before = q.stage._debug().arrivals;
+  q.stage.reset();
+  assert.deepStrictEqual(counts(q.stage._debug()), { particles: 0, real: 0 });
+  assert.strictEqual(q.stage._debug().pulses, 0);
+  q.stage.update({ status: 'idle', rows: [row('a')], events: [] });
+  q.tick(600);
+  assert.strictEqual(q.stage._debug().arrivals, before, '排队的实粒子没有在 reset 之后冒出来');
+
+  // (c) reducedMotion：reset 后 update 仍不调度帧
+  const r = makeEnv({ reducedMotion: true });
+  r.stage.update({ status: 'running', rows: [row('a')], events: [] });
+  r.stage.reset();
+  r.stage.update({ status: 'running', rows: [row('a')], events: [ev('1', 'done', 5, 'a')] });
+  assert.strictEqual(r.rafCalls, 0);
+
+  // destroy 之后 reset 安全
+  env.stage.destroy();
+  assert.doesNotThrow(() => { env.stage.reset(); env.stage.update({ status: 'idle', rows: [row('b')], events: [] }); });
 });
 
 test('createStage：点击落在节点半径 26px 内 → onPick(该任务 id)；落在空白处不调用', () => {

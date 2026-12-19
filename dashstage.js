@@ -44,7 +44,7 @@
 
   function orbitCount(row) {
     const r = isObj(row) ? row : {};
-    return Math.min(46, Math.ceil((num(r.pending) + num(r.resumable)) / 4));
+    return Math.max(0, Math.min(46, Math.ceil((num(r.pending) + num(r.resumable)) / 4)));
   }
 
   function newEvents(events, seenAt) {
@@ -99,6 +99,7 @@
     let seenAt = null;
     const parts = [], pulses = [];
     let clock = 0, decorAcc = 0, last = null, rafId = null, destroyed = false;
+    let arrivals = 0, absorbed = 0; // 仅供 _debug：进洞光环次数、进洞粒子总数
 
     function measure() {
       const r = canvas.getBoundingClientRect();
@@ -124,7 +125,7 @@
         const i = parts.findIndex((p) => !p.real);
         parts.splice(i >= 0 ? i : 0, 1);
       }
-      parts.push({ n: { x: node.x, y: node.y }, u: 0, sp: rand(0.55, 0.95), bad, real, wait: wait || 0, off: rand(-34, 34), a: 0, r: 0, trail: [], back: false, spiral: false });
+      parts.push({ from: node.id, n: { x: node.x, y: node.y }, u: 0, sp: rand(0.55, 0.95), bad, real, wait: wait || 0, off: rand(-34, 34), a: 0, r: 0, trail: [], back: false, spiral: false });
     }
 
     function pulse(p) {
@@ -178,7 +179,7 @@
         if (p.spiral) {
           p.a += dt * (5 + 60 / (p.r + 8)); p.r -= dt * 95;
           x = vx + Math.cos(p.a) * p.r; y = vy + Math.sin(p.a) * p.r * 0.92;
-          if (p.r <= 6) { parts.splice(i, 1); if (p.real) pulse({ r: 80, a: 1 }); continue; }
+          if (p.r <= 6) { parts.splice(i, 1); absorbed++; if (p.real) { arrivals++; pulse({ r: 80, a: 1 }); } continue; }
         } else {
           p.u += dt * p.sp * (p.back ? -1.3 : 1);
           [x, y] = curvePoint(p.n, v, Math.max(0, p.u));
@@ -317,6 +318,14 @@
     function onClick(e) { const n = hit(e); if (n && typeof o.onPick === 'function') o.onPick(n.id); }
     function onMove(e) { if (canvas.style) canvas.style.cursor = hit(e) ? 'pointer' : ''; }
 
+    // 换账号等场合：丢掉所有粒子（含还在排队的实粒子）与光环，下一次 update 按第一次处理（不回放历史）。
+    // 不停帧循环；destroy 之后调用也安全。
+    function reset() {
+      parts.length = 0; pulses.length = 0;
+      decorAcc = 0;
+      seenAt = null;
+    }
+
     function destroy() {
       if (destroyed) return;
       destroyed = true;
@@ -333,10 +342,19 @@
 
     return {
       update,
+      reset,
       resize,
       destroy,
       vortex: () => ({ x: vx, y: vy }),
-      _debug: () => ({ particles: parts.length, real: parts.filter((p) => p.real).length }), // 仅供测试
+      // 仅供测试
+      _debug: () => ({
+        particles: parts.length,
+        real: parts.filter((p) => p.real).length,
+        list: parts.map((p) => ({ from: p.from, real: p.real, bad: p.bad })),
+        pulses: pulses.length,
+        arrivals,
+        absorbed,
+      }),
     };
   }
 
