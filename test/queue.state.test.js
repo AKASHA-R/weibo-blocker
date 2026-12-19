@@ -65,8 +65,8 @@ test('入队去重并从失败列表收回', () => {
 
 test('applyResult：ok/already 出队计数并清零连续失败；skipped 出队不计请求', () => {
   let s = Q.enqueue(Q.emptyState(), uids(5), 's', 1).state;
-  s = Q.applyResult(s, '1', 'transient', 2);                  // 先攒 1 次连续失败（留在队头）
-  assert.strictEqual(s.consecutiveFail, 1);
+  s = Q.applyResult(s, '1', 'transient', 2);                  // 留在队头重试：一次出错不算"连续失败人数"
+  assert.strictEqual(s.consecutiveFail, 0);
   s = Q.applyResult(s, '1', 'ok', 3);
   assert.strictEqual(s.consecutiveFail, 0);
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3', '4', '5']);
@@ -93,7 +93,7 @@ test('applyResult：ok/already 出队计数并清零连续失败；skipped 出�
   assert.deepStrictEqual(s.items, []);
 });
 
-test('applyResult：fail 出队进失败列表；transient 留在队头；两者都累加连续失败与试跑计数', () => {
+test('applyResult：fail 出队进失败列表并计 1 个连续失败的人；transient 留在队头只计试跑请求数', () => {
   let s = Q.enqueue(Q.emptyState(), [e('1', 'a'), e('2', 'b')], 'src', 1).state;
   s = Q.applyResult(s, '1', 'fail', 5);
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['2']);
@@ -106,20 +106,21 @@ test('applyResult：fail 出队进失败列表；transient 留在队头；两者
   assert.deepStrictEqual(t.items, [{ ...s.items[0], tries: 1 }]);   // 留在队头，记 1 次尝试（满 3 次才移入失败列表）
   assert.deepStrictEqual(t.failed, s.failed);                   // 不进失败列表
   assert.deepStrictEqual(t.counts, s.counts);                   // 不计 failed
-  assert.strictEqual(t.consecutiveFail, 2);
+  assert.strictEqual(t.consecutiveFail, 1);                    // 还在重试的人不算进连续失败人数
   assert.strictEqual(t.trial.sent, 2);
   assert.strictEqual(t.status, 'running');
 });
 
-test('applyResult：连续失败第 3 次自动暂停 fails', () => {
+test('applyResult：连续第 3 个人失败时自动暂停 fails', () => {
   let s = Q.enqueue(Q.emptyState(), uids(5), 's', 1).state;
   s = Q.applyResult(s, '1', 'fail', 2);
   s = Q.applyResult(s, '2', 'transient', 3);
-  assert.strictEqual(s.status, 'running');
   s = Q.applyResult(s, '2', 'fail', 4);
+  assert.strictEqual(s.status, 'running');                     // 才 2 个人失败
+  s = Q.applyResult(s, '3', 'fail', 5);
   assert.strictEqual(s.status, 'paused');
-  assert.deepStrictEqual(s.pause, { code: 'fails', at: 4 });
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['3', '4', '5']);   // 剩下的人保留
+  assert.deepStrictEqual(s.pause, { code: 'fails', at: 5 });
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['4', '5']);   // 剩下的人保留
 });
 
 test('applyResult：用户已暂停时，连续失败不改写暂停原因', () => {
@@ -355,16 +356,15 @@ test('同一队头累计 3 次 transient → 移入失败列表（带原因）�
   assert.strictEqual(s.failed[0].reason, '接口返回 HTTP 400');
   assert.strictEqual(s.failed[0].tries, undefined);                       // 计数不带进失败列表
   assert.strictEqual(s.counts.failed, 1);
-  assert.strictEqual(s.pause.code, 'fails');                              // 连续 3 次失败照样暂停
-  s = Q.resumeQueue(s);
-  assert.strictEqual(Q.head(s).uid, '2');                                 // 继续后轮到下一个人
+  assert.strictEqual(s.status, 'running');                                // 一个人失败不暂停
+  assert.strictEqual(Q.head(s).uid, '2');                                 // 直接轮到下一个人
 });
-test('transient 计数跨「继续」保留：暂停前 2 次 + 继续后 1 次 = 移入失败列表', () => {
+test('transient 计数跨「暂停→继续」保留：暂停前 2 次 + 继续后 1 次 = 移入失败列表', () => {
   let s = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3')], 's', 1).state;
-  s = Q.applyResult(s, '1', 'fail', 2);                                   // 1 进失败列表，连续失败 1
+  s = Q.applyResult(s, '1', 'fail', 2);
   s = Q.applyResult(s, '2', 'transient', 3);
-  s = Q.applyResult(s, '2', 'transient', 4);                              // 连续失败 3 → 暂停，2 只试了 2 次
-  assert.strictEqual(s.pause.code, 'fails');
+  s = Q.applyResult(s, '2', 'transient', 4);
+  s = Q.pauseQueue(s, 'user', 4);                                         // 用户暂停时 2 已试了 2 次
   assert.strictEqual(Q.head(s).uid, '2');
   s = Q.applyResult(Q.resumeQueue(s), '2', 'transient', 5);
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['3']);
@@ -399,4 +399,37 @@ test('clearQueue 清掉 lastError', () => {
   let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
   s = Q.applyResult(s, '1', 'transient', 2, 'Failed to fetch');
   assert.strictEqual(Q.clearQueue(s).lastError, null);
+});
+
+// ── 2026-12-19 用户反馈「每次失败都要手动点继续」：连续失败按"人"计，不按"次"计。
+// 一个人试 3 次不行 → 自动进失败列表、队列接着跑；连续 3 个不同的人都失败才暂停。
+test('单个人连错 3 次：移入失败列表但不暂停，队列继续跑下一个人', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3')], 's', 1).state;
+  s = reportN(s, 3, 'transient');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
+  assert.strictEqual(s.failed.length, 1);
+  assert.strictEqual(s.status, 'running');
+  assert.strictEqual(s.consecutiveFail, 1);              // 连续失败 1 人
+  s = Q.applyResult(s, '2', 'ok', 20);
+  assert.strictEqual(s.consecutiveFail, 0);              // 有人成功即清零
+});
+test('连续 3 个不同的人都失败（各试 3 次）才暂停 fails', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3'), e('4')], 's', 1).state;
+  s = reportN(s, 8, 'transient');
+  assert.strictEqual(s.status, 'running');               // 2 人失败 + 第 3 人试了 2 次：还不停
+  s = reportN(s, 1, 'transient');
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['4']);
+  assert.strictEqual(s.failed.length, 3);
+});
+test('微博明确拒绝（fail）连续 3 人同样暂停；中间有人成功则不暂停', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3'), e('4'), e('5')], 's', 1).state;
+  s = reportN(s, 2, 'fail');
+  s = reportN(s, 1, 'ok');
+  s = reportN(s, 2, 'fail');
+  assert.strictEqual(s.status, 'idle');                  // 跑完了，从未暂停
+  let t = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3'), e('4')], 's', 1).state;
+  t = reportN(t, 3, 'fail');
+  assert.strictEqual(t.pause.code, 'fails');
 });

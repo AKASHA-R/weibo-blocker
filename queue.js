@@ -8,7 +8,9 @@
   const N = core.normalizeUid;
 
   const TRIAL_LIMIT = 300;               // 首次试跑闸门：累计发出 300 个拉黑请求自动暂停
-  const FAIL_ABORT = 3;                  // 连续失败（fail/transient）3 次自动暂停，同 blocker.js
+  // 同一个人最多试 FAIL_ABORT 次（临时性失败留队头重试），仍不行就移入失败列表、队列继续；
+  // 连续 FAIL_ABORT 个不同的人都失败才自动暂停（按人计，不按次计——2026-12-19 用户反馈「每次失败都要手动点继续」）。
+  const FAIL_ABORT = 3;
   const WHITELIST_MAX_AGE_MS = 3600000;  // 运行中白名单超过 1 小时在下一个人之前再刷新
   const LEASE_MS = 30000;                // 执行权租约 30 秒无续约即失效
 
@@ -97,7 +99,6 @@
       s.counts.failed++;
       s.consecutiveFail++;
     } else if (result === 'transient') {
-      s.consecutiveFail++;
       // 先留在队头重试；同一个人累计 FAIL_ABORT 次仍出错 → 移入失败列表。否则一个稳定出错的人
       // （账号异常、接口对他报错）会让整条队列永远卡在队头：每次点「继续」都对他再打 3 次再停（2026-12-19 真机）。
       const tries = (h.tries || 0) + 1;
@@ -105,6 +106,7 @@
         s.items.shift();
         s.failed.push(toFailed(h, now, detail));
         s.counts.failed++;
+        s.consecutiveFail++;                               // 这个人最终失败，才算进"连续失败人数"
       } else {
         s.items[0] = { ...s.items[0], tries };
       }

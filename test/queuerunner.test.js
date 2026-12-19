@@ -224,20 +224,31 @@ test('blockOne 持续 ratelimited → 冷却用尽后暂停 ratelimited', async 
   assert.strictEqual(s.trial.sent, 0);                             // 限流不上报，不计数
 });
 
-test('transient 留在队头重试，同一人第 3 次后移入失败列表并暂停 fails（带错误原因），不再永远卡在队头', async () => {
-  const h = setup({ blockResult: () => 'transient' });
-  await h.enqueue([1, 2]);
+test('一个人反复出错：试 3 次后自动移入失败列表（带错误原因），不暂停，接着拉下一个人', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'transient' : 'ok') });
+  await h.enqueue([1, 2, 3]);
   const r = await R.runQueue(h.deps(1, { lastError: () => '接口返回 HTTP 400' }));
-  assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
-  assert.strictEqual(r.stopReason, 'not-running');
+  assert.deepStrictEqual(h.blocked, ['1', '1', '1', '2', '3']);
+  assert.strictEqual(r.stopReason, 'empty');                    // 正常跑空结束，不是被暂停
   const s = await h.getState();
-  assert.strictEqual(s.status, 'paused');
-  assert.strictEqual(s.pause.code, 'fails');
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2']);
+  assert.strictEqual(s.status, 'idle');                         // 跑完了，中途没有暂停
+  assert.strictEqual(s.pause, null);
+  assert.deepStrictEqual(s.items, []);
   assert.strictEqual(s.failed[0].uid, '1');
   assert.strictEqual(s.failed[0].reason, '接口返回 HTTP 400');
-  assert.deepStrictEqual(s.lastError, { uid: '1', message: '接口返回 HTTP 400', at: s.lastError.at });
-  assert.deepStrictEqual(h.saved, []);
+  assert.strictEqual(s.lastError, null);                        // 后面的人成功后清掉
+  assert.deepStrictEqual(h.saved, ['2', '3']);
+});
+
+test('所有人都出错（全局性故障）：连续 3 个人失败后暂停 fails，共发 9 次请求，不再往下打', async () => {
+  const h = setup({ blockResult: () => 'transient' });
+  await h.enqueue([1, 2, 3, 4, 5]);
+  await R.runQueue(h.deps(1, { lastError: () => 'Failed to fetch' }));
+  assert.deepStrictEqual(h.blocked, ['1', '1', '1', '2', '2', '2', '3', '3', '3']);
+  const s = await h.getState();
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['4', '5']);
+  assert.strictEqual(s.lastError.message, 'Failed to fetch');
 });
 
 test('fail 出队进失败列表，不写已拉黑缓存，继续下一个', async () => {
@@ -268,7 +279,7 @@ test('blockOne 抛出意外错误按 transient 上报（同一人第 3 次后移
   await R.runQueue(h.deps(1, { blockOne }));
   assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
   const s = await h.getState();
-  assert.strictEqual(s.pause.code, 'fails');
+  assert.strictEqual(s.status, 'idle');                         // 只有 1 人失败：不暂停，队列跑空
   assert.deepStrictEqual(s.items, []);
   assert.deepStrictEqual(s.failed.map((f) => f.uid), ['1']);
 });
