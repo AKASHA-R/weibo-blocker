@@ -400,3 +400,52 @@ test('clearQueue 清掉 lastError', () => {
   s = Q.applyResult(s, '1', 'transient', 2, 'Failed to fetch');
   assert.strictEqual(Q.clearQueue(s).lastError, null);
 });
+
+// ── 2026-12-19 本批总数（小条进度环的分母，spec §5.3）──
+const total = (s) => (s.batch ? s.batch.total : 0);
+
+test('batch：emptyState 不带 batch；空队列入队时 total = 本次加入数', () => {
+  assert.strictEqual('batch' in Q.emptyState(), false);
+  const { state } = Q.enqueue(Q.emptyState(), uids(3), 's', 1);
+  assert.deepStrictEqual(state.batch, { total: 3 });
+});
+
+test('batch：非空时再入队累加，只算真正加入的人（重复的不算）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  s = Q.enqueue(s, [e('3'), e('4'), e('5')], 's', 2).state;       // 3 已在队列
+  assert.strictEqual(total(s), 5);
+});
+
+test('batch：跑空后再入队重新计数（累计 counts 不影响）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(2), 's', 1).state;
+  s = reportN(s, 2, 'ok');
+  assert.strictEqual(s.items.length, 0);
+  assert.strictEqual(s.counts.done, 2);
+  s = Q.enqueue(s, uids(4, 10), 's', 9).state;
+  assert.strictEqual(total(s), 4);
+});
+
+test('batch：失败的重新入队——队列空时重置为收回人数，非空时累加', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(2), 's', 1).state;
+  s = reportN(s, 2, 'fail');                                       // 两人进失败列表，队列空
+  const a = Q.requeueFailed({ ...s, status: 'idle', pause: null }, 5);
+  assert.strictEqual(total(a), 2);
+  let b = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  b = Q.applyResult(b, '1', 'fail', 2);                            // 剩 2 人 + 1 失败
+  assert.strictEqual(total(Q.requeueFailed(b, 3)), 4);
+});
+
+test('batch：清空后不再带 batch；不修改入参', () => {
+  const s = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  const before = JSON.stringify(s);
+  assert.strictEqual('batch' in Q.clearQueue(s), false);
+  assert.strictEqual(JSON.stringify(s), before);
+});
+
+test('batch：applyResult / pause / resume 原样带着 batch，且不与入参共用对象', () => {
+  const s = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  const n = Q.applyResult(s, '1', 'ok', 2);
+  assert.deepStrictEqual(n.batch, { total: 3 });
+  assert.notStrictEqual(n.batch, s.batch);
+  assert.deepStrictEqual(Q.resumeQueue(Q.pauseQueue(s, 'user', 3)).batch, { total: 3 });
+});

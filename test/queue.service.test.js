@@ -722,3 +722,22 @@ test('report：队头第 3 次 transient 被移入失败列表时，onCommit 收
   const reports = evts.filter((e) => e.op === 'report');
   assert.deepStrictEqual(reports.map((e) => e.msg.result), ['transient', 'transient', 'fail']);
 });
+
+test('旧数据没有 batch：读出后补成当前剩余人数；空队列不补', async () => {
+  const { store, svc } = setup();
+  store.data.wb_queue_8 = {
+    items: [
+      { uid: '1', label: 'a', source: 's', addedAt: 1 },
+      { uid: '2', label: 'b', source: 's', addedAt: 1 },
+      { uid: '3', label: 'c', source: 's', addedAt: 1 },
+    ],
+    status: 'paused', pause: { code: 'user', at: 1 },
+  };
+  store.data.wb_queue_9 = { items: [] };
+  const r8 = await svc.handle({ op: 'get', myUid: '8' }, 1);
+  assert.deepStrictEqual(r8.state.batch, { total: 3 });
+  assert.strictEqual(r8.state.items.length, 3);
+  assert.strictEqual(r8.state.status, 'paused');
+  const r9 = await svc.handle({ op: 'get', myUid: '9' }, 1);
+  assert.strictEqual('batch' in r9.state, false);
+});
