@@ -9,16 +9,20 @@
     人工目检用：浏览器 file:// 直接打开。不进 manifest，不是扩展的一部分。
     在加载 dashboard.js 之前注入假的 chrome.storage.local / chrome.storage.onChanged / chrome.runtime，
     内置示意数据（全部是虚构的 UID 与昵称），形状与后台真实写入的一致：
-      wb_queue_*  队列状态（含 batch.total、失败列表条目、lastError）；
+      wb_queue_*  队列状态（含 batch.total、失败列表条目、lastError，以及 main 合入的自动重试字段 recent / recentReq /
+                  goneOk / autoRetries / autoLog / counts.gone，照 queue.js emptyState 补齐）；
       wb_tasks_*  任务索引 { tasks, owner, today }；wb_task_*_<id> 人员 { people: { uid: { label, status, at } } }；
       wb_sweeps_* 续抓记录 { [targetUid]: 记录 }，与 sweeplog.js 清洗后存下的一样（Node 里对照核过，见 Task 11 报告）。
     账号 1 有 7 个任务（主视觉画 6 个节点 +「另有 1 个任务」）：进行中、排队中、有 4 人失败、待核对、
     「拉 61、清空 120」（可补拉 120）、两个已拉完；还有一条「抓取未完成」（9 个来源完成 4 个）。
+    「进行中」与一个已拉完的任务里各有账号不存在（gone）的人（看板归到「跳过」）。
+    账号 2 的队列是限流暂停、10 分钟后自动重试（切到账号 2 看「停止自动重试」按钮）。
 
     URL 锚点（也可用右下角面板切换）：
       #live     运行中，每秒走一格（默认）
       #still    同 #live 的数据，不走格（静态截图用）
       #paused   队列暂停（试跑闸门）；不走格，点「继续」后开始走
+      #retry    队列暂停（失败太多）且 30 分钟后自动重试（第 2/3 次）；点「停止自动重试」后变成已停止；不走格
       #idle     队列空闲（还有人但没在跑）；不走格
       #empty    有账号、无任务；#none 无账号；#error 存储读取失败——这三个永不走格
       #resume   同 #live，打开后自动选中「拉 61、清空 120」的任务（看「继续这个任务 · 补拉 120 人」）
@@ -28,7 +32,8 @@
     走格：每秒把队头从 queued 改成 done（每 13 格一次改成 failed 并进队列失败列表），at 写当前时间，
     同步改 wb_queue_* / wb_tasks_*（含 today.uids 与任务 updatedAt）/ wb_task_*，再以 chrome 的形状
     { key: { oldValue, newValue } }、area 'local' 触发 onChanged。只在队列 running 时走；队列走空后补 60 个新人重来。
-    sendMessage（wb-dash）：resumeTask / dismissSweep / pause / resume / requeueFailed 按后台的规则改桩数据并
+    sendMessage（wb-dash）：resumeTask / dismissSweep / pause / resume / requeueFailed 按后台的规则改桩数据
+    （pause 在待自动重试时照 queue.js 去掉 retryAt、记 held）并
     触发 onChanged，约 150ms 后回复；removeTask 不执行（回 removed:false）；其余只 console.log、回 {}。
   -->
   <link rel="stylesheet" href="../../dashboard.css" />
@@ -88,7 +93,10 @@
       return { day: t0, uids };
     }
 
-    function buildAccount1(status) {
+    // main（auto-retry）给队列状态新增的字段，缺省值照 queue.js emptyState
+    const mainFields = () => ({ recent: [], recentReq: [], goneOk: false, autoRetries: 0, autoLog: [] });
+
+    function buildAccount1(status, scene) {
       const tasks = [];
       const owner = {};   // tasklog：owner 只登记 queued / failed 的人
       const peopleByTask = {};
@@ -111,6 +119,7 @@
         addPeople(p, 50, 'done', (i) => daysAgo(1, 22, 30) - i * 60000);
         addPeople(p, 3, 'already', (i) => today(10, 0) - i * 60000);
         addPeople(p, 5, 'skipped', (i) => today(10, 30) - i * 60000);
+        addPeople(p, 2, 'gone', (i) => today(10, 45) - i * 60000);   // 账号不存在 / 已注销（main 合入）
         const f = addPeople(p, 1, 'failed', () => today(11, 0));
         own(id, f); fail(p, f, title);
         // 特殊昵称：放在最近，第一页就能看到（内联脚本里不能直接写闭合 script 标签，拆开拼）
@@ -140,6 +149,7 @@
         addPeople(p, 188, 'done', (i) => daysAgo(2, 20, 0) - i * 60000);
         addPeople(p, 3, 'already', () => daysAgo(2, 19, 0));
         addPeople(p, 1, 'skipped', () => daysAgo(2, 19, 0));
+        addPeople(p, 1, 'gone', () => daysAgo(2, 19, 30));
         tasks.push({ id, kind: 'follows', title: '@示例博主乙 的关注', targetUid: '2000000003', targetName: '示例博主乙', postId: null,
           totalCount: 192, fetchedCount: 192, excludedWhitelist: 0, excludedBlocked: 0,
           createdAt: daysAgo(3, 9, 0), updatedAt: daysAgo(2, 20, 0) });
@@ -194,13 +204,19 @@
       // 队列里有 5 个不属于任何任务的人（看板上线前入队）
       for (let i = 0; i < 5; i++) queueItems.push({ uid: nextUid(), label: '旧队列' + i, source: '旧', addedAt: daysAgo(6, 9, 0) });
 
+      // retry：失败太多暂停、30 分钟后第 2 次自动重试（queue.js makePause：autoRetries 1 → 第 2 档 30 分钟）
+      const pause = scene === 'retry' ? { code: 'fails', at: now, retryAt: now + 30 * 60000 }
+        : status === 'paused' ? { code: 'trial', at: now } : null;
       const queue = {
         items: queueItems, status,
-        pause: status === 'paused' ? { code: 'trial', at: now } : null,
-        counts: { done: 1290, already: 41, failed: queueFailed.length + 3, skipped: 57 },
+        pause,
+        counts: { done: 1290, already: 41, failed: queueFailed.length + 3, skipped: 57, gone: 3 },
         failed: queueFailed, consecutiveFail: 0,
-        trial: status === 'paused' ? { sent: 300, passed: false } : { sent: 812, passed: true },
-        lastError: null,
+        trial: status === 'paused' && scene !== 'retry' ? { sent: 300, passed: false } : { sent: 812, passed: true },
+        ...mainFields(),
+        autoRetries: scene === 'retry' ? 1 : 0,
+        autoLog: scene === 'retry' ? [now - 40 * 60000] : [],
+        lastError: scene === 'retry' ? { uid: queueFailed[0].uid, message: '模拟：拉黑接口返回失败', at: now } : null,
         batch: { total: queueItems.length + 80 },   // 本批已处理 80 人（队列小条进度环的分母，看板不读）
       };
       const out = { [`wb_queue_${ME}`]: queue, [`wb_tasks_${ME}`]: { tasks, owner, today: todayOf(peopleByTask) } };
@@ -241,8 +257,9 @@
       queued.forEach((u) => { owner[u] = id; });
       return {
         [`wb_queue_${ME2}`]: { items: queued.map((u) => ({ uid: u, label: p[u].label, source: title, addedAt: p[u].at })), status: 'paused',
-          pause: { code: 'ratelimited', at: now }, counts: { done: 0, already: 0, failed: 0, skipped: 0 }, failed: [], consecutiveFail: 0,
-          trial: { sent: 0, passed: false }, lastError: null, batch: { total: 8 } },
+          pause: { code: 'ratelimited', at: now, retryAt: now + 10 * 60000 },   // 待自动重试（第 1/3 次）
+          counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 }, failed: [], consecutiveFail: 0,
+          trial: { sent: 0, passed: false }, ...mainFields(), lastError: null, batch: { total: 8 } },
         [`wb_tasks_${ME2}`]: { tasks: [{ id, kind: 'follows', title, targetUid: '3000000001', targetName: '第二个账号的目标', postId: null,
           createdAt: today(5, 0), updatedAt: today(6, 0), totalCount: 8, fetchedCount: 8, excludedWhitelist: 0, excludedBlocked: 0 }],
           owner, today: { day: t0, uids: [] } },
@@ -266,12 +283,12 @@
       if (name === 'none') return { wb_whitelist_x: { ids: [] } };
       if (name === 'empty') {
         return { wb_last_uid: ME, [`wb_queue_${ME}`]: { items: [], status: 'idle', pause: null,
-          counts: { done: 0, already: 0, failed: 0, skipped: 0 }, failed: [], consecutiveFail: 0,
-          trial: { sent: 0, passed: false }, lastError: null },
+          counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 }, failed: [], consecutiveFail: 0,
+          trial: { sent: 0, passed: false }, ...mainFields(), lastError: null },
           [`wb_tasks_${ME}`]: { tasks: [], owner: {} } };
       }
-      const status = name === 'paused' ? 'paused' : name === 'idle' ? 'idle' : 'running';
-      return { wb_last_uid: ME, wb_whitelist_x: { ids: [] }, ...buildAccount1(status), ...buildAccount2() };
+      const status = (name === 'paused' || name === 'retry') ? 'paused' : name === 'idle' ? 'idle' : 'running';
+      return { wb_last_uid: ME, wb_whitelist_x: { ids: [] }, ...buildAccount1(status, name), ...buildAccount2() };
     }
 
     // ── 桩存储 ──
@@ -376,13 +393,20 @@
         case 'pause': {
           if (!q) return { error: '没有队列' };
           if (q.status !== 'paused') { q.status = 'paused'; q.pause = { code: 'user', at: t }; commit({ [K.qk]: q }); }
+          else if (q.pause && Number.isFinite(q.pause.retryAt)) {   // queue.js pauseQueue：用户点暂停 = 停止自动重试
+            const { retryAt, ...rest } = q.pause;
+            q.pause = { ...rest, held: true };
+            commit({ [K.qk]: q });
+          }
           return { state: q };
         }
         case 'resume': {
           if (!q) return { error: '没有队列' };
           if (q.status === 'paused') {
             if (q.pause && q.pause.code === 'trial') q.trial.passed = true;
+            if (q.pause && q.pause.code === 'gone') q.goneOk = true;
             q.pause = null; q.consecutiveFail = 0;
+            q.autoRetries = 0; q.autoLog = []; q.recent = []; q.recentReq = [];
             q.status = q.items.length ? 'running' : 'idle';
             commit({ [K.qk]: q });
           }
@@ -546,6 +570,7 @@
     <button onclick="__preview.load('live')">运行中 · 走格</button>
     <button onclick="__preview.load('still')">运行中 · 静止</button>
     <button onclick="__preview.load('paused')">已暂停</button>
+    <button onclick="__preview.load('retry')">待自动重试</button>
     <button onclick="__preview.load('idle')">空闲</button>
     <button onclick="__preview.load('empty')">无任务</button>
     <button onclick="__preview.load('none')">无账号</button>

@@ -285,3 +285,9 @@
 21. **只有主视觉的翻牌数字有滚动动画，其余数字直接更新**：计划任务书只要求了 `.stage-odo`，本文动画清单也只列了翻牌数字；§5.2「数字用 rAF 在 ≤400ms 内滚到新值」只指翻牌数字（实现是 CSS 过渡）。若错：其余数字少一点动效。
 22. **Task 11（预览页、文档、版本号）不等 Task 10 复审结束就开工**：两者文件不相交，Task 10 若再有修复，合并时一并带入。若错：Task 10 再改类名时预览页要跟着改。
 23. **允许 Task 11 改 `test/ui.test.js` 里钉版本号的断言**（标题与 `m.version` 由 2.5.0 改为 2.6.0，该文件其余不动），随后把 `manifest.json` 版本改为 2.6.0：计划要求升版本，这条断言钉的正是这个值，与第 18 条同类（旧值被计划取代，不是行为回归）。若错：只是一处期望值。
+24. **2026-12-19 合入 main（auto-retry，14abd82：单人失败不暂停、整体性暂停自动重试、失败率闸门、账号不存在直接跳过）**（Task 13）。队列语义以 main 为准，看板 / 补拉 / 续抓 / 小条进度环以本分支为准，两边的测试都保留。逐项结论：
+    - **`batch.total`**：main 新增 / 改动的状态路径都不动 `batch`——`gone` 出队算「已处理」、`total` 不变；`autoResumeDue` 到点恢复、待自动重试时用户点暂停（`held`）、`gone` 保险暂停与继续（`goneOk`）都原样拷贝 `batch`；`clearQueue` 仍删掉它；`emptyState()` 带 main 的新字段、仍不带 `batch`；`reviveState` 两边的补值都在。任何操作序列下 `batch.total ≥ items.length`（随机序列测试钉住）。若错：小条进度环分母偏大，只会显示得更慢，不会提前读成「拉完」。
+    - **`gone`（账号不存在）**：照 main 在 `_taskRow` / `_matches` / `PERSON_PILL` 里的口径——`gone` 是「跳过」的一种。任务行可拉分母、`percent`、`resumable` 都不算它；分段条并入「跳过」段（不另开一段）；`recentEvents` 收它（`statusText` 用 main 的「跳过 · 账号不存在或已注销」，流水样式同跳过）；`todaySkipped` 计入它；`tasklog.resumeCandidates` 不选它（不补拉）；`dashstage.newEvents` 不为它发粒子。若错：「今天跳过」与流水里多算了不存在的账号，不影响谁被拉黑。
+    - **看板「停止自动重试」**：main 加在顶栏（每次重建，不在原地更新区），走现有 `dashAct('pause')`，后台把待自动重试的暂停改成 `held`、去掉 `retryAt`；暂停提示行用 `core.queueRetryNote` 与小条同源（测试逐个暂停原因核对看板文案是小条 line2 的一段）。若错：无——未改 main 的代码。
+    - **小条**：main 的 `hold` 按钮、`line1`「账号不存在 N」、运行中的上次失败原因、暂停时的自动重试说明原样保留；`queueButtonKind('hold')` 为 `'outline'`（次要操作）；`queueBarView` 对 `gone` 暂停 / 待自动重试 / 已停止 / 已用完都给 amber +「已暂停 · 剩 N 人」。`QUEUE_BTN_TEXT` / `QUEUE_BTN_OP` 含 `hold`（Node 下导出供单测核对）。若错：按钮颜色不对，改一行。
+    - **后台 `resumeTask`**：队列「暂停且待自动重试」时补拉——人进队列、不解除暂停、`retryAt` / `autoRetries` / `autoLog` 不变，回复 `status` 为入队后的 `paused`；`gone` 的人不放回；到点自动重试照常恢复，补回的人在队列里（真实队列服务 + 任务记录的集成测试）。若错：无——补拉只调 `enqueue`，`enqueue` 不碰暂停是 main 的语义。
