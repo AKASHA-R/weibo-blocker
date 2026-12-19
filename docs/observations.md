@@ -149,3 +149,17 @@
 - **吞吐**：4 并发、零间隔，对同一已拉黑账号连发 60 次，5.4 s 全部 `200/ok:1`，无 418（≈11 次/秒）。现行代码串行 + `BLOCK_MS=1500` ≈ 0.5 次/秒。
   ⚠️ 局限：同一 uid 的幂等重复可能走服务端轻路径；对大量**不同**新 uid 拉黑是否另有频控（如"操作频繁"文案、日上限）未测，不能外推为安全上限。
 - 测试结束时该账号**保持拉黑状态**（未解除）。
+
+### A.6.6 m.weibo.cn 点赞列表：限流时的第二通道（2026-12-18 真机，Claude-in-Chrome 只读探测）
+
+- **背景**：当天连续探测 + 用户自测后，`weibo.com` 进入 418：`/ajax/statuses/likeShow`、`/ajax/profile/info`、`/ajax/friendships/friends` 全部 418，随后连 `https://weibo.com/` 页面本身都打不开（导航失败页）。
+- **同一时刻 `m.weibo.cn` 完全正常**（`/api/config` → `ok:1, login:true`）——两个站点分开限流。
+- 端点：`GET https://m.weibo.cn/api/attitudes/show?id={数字mid}&page={n}` → `{ok:1, msg:"数据获取成功", data:{data:[{id,created_at,source,user:{id(number),screen_name,...}}], total_number, max}}`。
+  - **每页 50 条**（weibo.com 每页 20）。
+  - 65 赞帖子（mid 4900000000000003）：p1=50、p2=3 → 53 人，与 weibo.com（20/20/13=53）一致，首个 uid 相同（3100000013）。
+  - 291 赞帖子（mid 4900000000000004）：p1–p3=50、p4=47、p5–p8=0 → 197 人；weibo.com 同帖 p1–p9=20、p10=17、p11–p16=0 → 197 人。**墙在服务端，两个通道一样，都是约 200。**
+  - 超出墙的页返回 `ok:1` + 空数组（不是 ok:0）。
+  - **匿名（`credentials:'omit'`）同样返回 50 条**——不依赖登录 cookie。
+- `GET https://m.weibo.cn/statuses/show?id={mblogid}` → `{ok:1, data:{id, mid, bid, attitudes_count, user:{id(number)}}}`，可替代 `/ajax/statuses/show` 解析数字 mid。
+- 跨域：内容脚本在 weibo.com 页面上，不能直接请求 m.weibo.cn（CORS），改由 `background.js`（MV3 service worker，`host_permissions` 含 `https://m.weibo.cn/*`）代理，只放行上面两个只读路径。**扩展 service worker 发出的请求能否被 m.weibo.cn 正常接受（Origin/Referer 校验），重载扩展后需真机确认**；不行时插件自动回落 weibo.com 通道。
+- **"点赞拉黑只抓到 20 人"的归因**：weibo.com 通道和 paginate 逻辑在正常状态下都能翻到 ~200（用真机页形状跑真实 paginate：291 赞 → 197，65 赞 → 53）。只抓到 20 人的唯一路径是：第 1 页成功，后续页都撞 418。新版本 paginate 会把已抓到的部分返回（endReason=ratelimited），所以 UI 显示 20/291。用 m 通道之后，同样 200 人只需约 7 次请求（原来约 14 次），而且换了一个限流桶。

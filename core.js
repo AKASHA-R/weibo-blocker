@@ -229,6 +229,31 @@
     return json;
   }
 
+  // m.weibo.cn 通道（docs/observations.md A.6.6）：内容脚本经 chrome.runtime.sendMessage 让 background.js 代理请求。
+  // 错误契约与 weiboGet 一致：418 → RateLimitedError；非 200 / 非 JSON / ok:0 / 通道不可用 → 普通 Error。
+  function mGet(path) {
+    return new Promise((resolve, reject) => {
+      const rt = (typeof chrome !== 'undefined' && chrome && chrome.runtime && chrome.runtime.sendMessage) ? chrome.runtime : null;
+      if (!rt) { reject(new Error('m.weibo.cn 通道不可用（无 chrome.runtime）')); return; }
+      try {
+        rt.sendMessage({ type: 'wb-mget', path }, (resp) => {
+          const lastErr = rt.lastError;
+          if (lastErr || !resp) { reject(new Error(`m.weibo.cn 通道无响应${lastErr ? '：' + lastErr.message : ''}`)); return; }
+          if (resp.error) { reject(new Error(`m.weibo.cn 通道错误：${resp.error}`)); return; }
+          if (resp.status === 418) { warn('mGet 触发限流 HTTP 418', path); reject(new RateLimitedError('m.weibo.cn 限流 HTTP 418', 418)); return; }
+          if (resp.status !== 200) { reject(new Error(`m.weibo.cn 返回 HTTP ${resp.status}`)); return; }
+          let json;
+          try { json = JSON.parse(resp.text); } catch (e) { reject(new Error('m.weibo.cn 返回非JSON')); return; }
+          if (json && json.ok === 0) { reject(new Error(json.msg || 'm.weibo.cn 接口返回错误（ok:0）')); return; }
+          resolve(json);
+        });
+      } catch (e) {
+        // 扩展重载后旧页面里的内容脚本会抛 "Extension context invalidated"
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+  }
+
   async function weiboPost(path, bodyObj) {
     const res = await fetch(ORIGIN + path, {
       method: 'POST', credentials: 'include',
@@ -284,6 +309,21 @@
       // 显示名：docs/observations.md A.6.3（2026-12-18 真机）已实测 resp.data[].user.screen_name 存在。
       label: (u) => (u && u.user && u.user.screen_name) || '',
     },
+    // m.weibo.cn 点赞列表（docs/observations.md A.6.6，2026-12-18 真机）：每页 50 条、page 5 起空（墙 ~200，与 weibo.com 同一批人同序），
+    // 匿名可用；weibo.com 整站 418 时它不受影响。经 background.js 代理（mGet）。
+    postLikersM: {
+      host: 'm',
+      url: (page, mid) => `/api/attitudes/show?id=${mid}&page=${page}`,
+      pageMode: 'page',
+      initial: 1,
+      pageSize: 50,
+      wallPages: 4,
+      list: (r) => (r && r.data && Array.isArray(r.data.data) ? r.data.data : []),
+      uid: (u) => u.user.id,
+      total: (r) => r && r.data && r.data.total_number,
+      next: () => null,
+      label: (u) => (u && u.user && u.user.screen_name) || '',
+    },
     // commentLikers 已砍：/ajax/comments/attitudes、/ajax/comments/likeShow、/ajax/comments/like
     // 实测均 404，前端 bundle 亦无任何调用点，见 docs/observations.md A.4。
   };
@@ -319,11 +359,13 @@
   //     （第二轮审查 F：否则状态栏会静默数分钟）。注入了 throttle 时冷却回调由注入方负责。
   async function paginatePages(spec, opts) {
     const { onProgress, shouldStop, max = Infinity } = opts;
-    const doFetch = opts.fetchJson || weiboGet;
+    const doFetch = opts.fetchJson || (spec.host === 'm' ? transport.mGet : transport.weiboGet);
     const throttle = opts.throttle || createThrottle({ ...FETCH_PACING, shouldStop, onCooldown: opts.onCooldown });
     const isStopped = () => !!(shouldStop && shouldStop());
     const CAP = LIMITS.PAGINATE_HARD_PAGE_CAP;
-    const W = LIMITS.WALL_PAGES;
+    // 每页条数与墙页数随通道不同：weibo.com 20 条/10 页，m.weibo.cn 点赞列表 50 条/4 页（A.6.6）。
+    const W = spec.wallPages || LIMITS.WALL_PAGES;
+    const PS = spec.pageSize || LIMITS.PAGE_SIZE;
     const SKIP = {};
 
     const pagesData = new Map();   // 页号 → 该页 users[]
@@ -452,7 +494,7 @@
       if (total == null) {
         await sequentialRest();
       } else {
-        const lastPage = Math.min(Math.ceil(total / LIMITS.PAGE_SIZE), CAP);
+        const lastPage = Math.min(Math.ceil(total / PS), CAP);
         if (opts.noWall) {
           await fetchBatched(2, lastPage);
         } else {
@@ -464,7 +506,7 @@
               await fetchBatched(W + 2, lastPage);                              // 无墙：抓全（尾页交给 extendTail）
             } else {
               // 有墙：只探测漏出页。用未截断的 ceil(total/20)——超出硬顶的页由 fetchAll 过滤并记 hardcap。
-              const realLast = Math.ceil(total / LIMITS.PAGE_SIZE);
+              const realLast = Math.ceil(total / PS);
               await fetchAll([realLast - 1, realLast, realLast + 1].filter((p) => p > W + 1));
             }
           }
@@ -566,8 +608,12 @@
     return { ids, total, pages, endReason, reachedWall, labels };
   }
 
+  // 默认传输层；_setTransport 仅供单测替换（paginate 未注入 fetchJson 时按 spec.host 选通道）。
+  const transport = { weiboGet, mGet };
+  function _setTransport(t) { Object.assign(transport, t); }
+
   const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, RateLimitedError, StoppedError, createThrottle, sleep, getXsrfToken, normalizeUid, log, warn,
-    weiboGet, weiboPost, API_SPEC, paginate };
+    weiboGet, weiboPost, mGet, _setTransport, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

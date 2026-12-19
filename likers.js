@@ -40,9 +40,22 @@
   // 直接返回整条微博 {ok:1, idstr:数字mid, user:{idstr}}，与帖子在博主时间线的位置无关、只需一次请求。
   // （旧实现只查博主 mymblog 第 1 页，帖子不在最新一页就解析失败。）
   // 返回数字 mid 字符串；拿不到或不是纯数字返回 null。weiboGet 的异常（418、ok:0 等）向上抛。
+  // 返回数字 mid 字符串；拿不到或不是纯数字返回 null。
+  // weibo.com 先查；它抛错（418 限流等）时回落 m.weibo.cn /statuses/show（A.6.6：weibo.com 整站 418 时 m 站照常可用），
+  // 两边都失败则抛 weibo.com 的原错误。作者校验对两条通道一视同仁。
   async function resolveNumericMid(ownerUid, mblogid, opts = {}) {
     const get = opts.weiboGet || core.weiboGet;
-    const resp = await get(`/ajax/statuses/show?id=${encodeURIComponent(mblogid)}`);
+    let resp;
+    try {
+      resp = await get(`/ajax/statuses/show?id=${encodeURIComponent(mblogid)}`);
+    } catch (webErr) {
+      const mget = opts.mGet || core.mGet;
+      let m;
+      try { m = await mget(`/statuses/show?id=${encodeURIComponent(mblogid)}`); } catch (_) { throw webErr; }
+      const d = m && m.data;
+      // m 站 data.mid / data.id 都是数字 mid；优先 mid（字符串，避免大整数精度问题）
+      resp = d ? { idstr: d.mid != null ? String(d.mid) : d.id, user: d.user ? { id: d.user.id } : undefined } : null;
+    }
     if (!resp) return null;
     const mid = String(resp.idstr || resp.id || '');
     if (!/^\d+$/.test(mid)) return null;
@@ -58,15 +71,57 @@
     return mid;
   }
 
+  // 双通道抓点赞者（docs/observations.md A.6.6）：
+  //  1. 先走 m.weibo.cn（每页 50 条，同样 ~200 墙只需约 5 次请求；与 weibo.com 分开限流）。
+  //     m 通道的 throttle 不做 418 冷却（maxCooldowns:0）——撞了就立刻换通道，不在这里干等 3 分钟。
+  //  2. m 通道抛错（后台不可用/HTTP 错/ok:0）或被限流（endReason=ratelimited）→ 回落 weibo.com 通道，
+  //     结果与 m 已抓部分按"m 在前"取并集去重，再按 max 截断。weibo.com 通道保留正常的 418 冷却重试。
+  //  3. 用户中断（stopped）不回落；m 正常抓完（exhausted/max/hardcap）不再花 weibo.com 的请求额度。
+  //  opts.spec 存在时走旧的单通道路径（兼容旧调用与单测）。
   async function fetchPostLikers(numericMid, opts = {}) {
     const paginate = opts.paginate || core.paginate;
-    const spec = opts.spec || core.API_SPEC.postLikers;
-    return paginate(spec, {
-      arg: numericMid, max: opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX,
-      shouldStop: opts.shouldStop, onProgress: opts.onProgress,
-      // 透传给 paginate：抓取阶段 418 冷却时 UI 能提示；可注入 throttle（第二轮审查 F）。
-      onCooldown: opts.onCooldown, throttle: opts.throttle,
-    });
+    const max = opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX;
+    const base = { arg: numericMid, max, shouldStop: opts.shouldStop, onProgress: opts.onProgress, onCooldown: opts.onCooldown };
+    if (opts.spec) return paginate(opts.spec, { ...base, throttle: opts.throttle });
+
+    const mkThrottle = opts.throttleFactory || ((o) => core.createThrottle({ ...core.FETCH_PACING, ...o }));
+    let mRes = null;
+    try {
+      mRes = await paginate(core.API_SPEC.postLikersM, {
+        ...base, fetchJson: opts.mGet || core.mGet,
+        throttle: mkThrottle({ maxCooldowns: 0, shouldStop: opts.shouldStop }),
+      });
+    } catch (e) {
+      core.warn('fetchPostLikers: m.weibo.cn 通道失败，改走 weibo.com', e && e.message);
+    }
+    if (mRes && mRes.endReason !== 'ratelimited') return { ...mRes, channel: 'm' };
+    if (mRes) core.warn(`fetchPostLikers: m.weibo.cn 通道限流（已抓 ${mRes.ids.length}），改走 weibo.com 补齐`);
+
+    let webRes;
+    try {
+      webRes = await paginate(core.API_SPEC.postLikers, {
+        ...base, fetchJson: opts.weiboGet,
+        throttle: opts.throttle || mkThrottle({ shouldStop: opts.shouldStop, onCooldown: opts.onCooldown }),
+      });
+    } catch (e) {
+      if (mRes && mRes.ids.length) return { ...mRes, channel: 'm', error: e };
+      throw e;
+    }
+    if (!mRes || !mRes.ids.length) return { ...webRes, channel: 'web' };
+
+    const ids = [];
+    const seen = new Set();
+    for (const id of [...mRes.ids, ...webRes.ids]) {
+      if (ids.length >= max) break;
+      if (!seen.has(id)) { seen.add(id); ids.push(id); }
+    }
+    const labels = new Map([...(mRes.labels || []), ...(webRes.labels || [])]);
+    const total = webRes.total != null ? webRes.total : mRes.total;
+    const endReason = ids.length >= max ? 'max' : webRes.endReason;
+    const out = { ids, labels, total, pages: (mRes.pages || 0) + (webRes.pages || 0), endReason,
+      reachedWall: total != null && ids.length < total, channel: 'm+web' };
+    if (endReason === 'ratelimited') out.error = webRes.error;
+    return out;
   }
 
   const api = { fetchPostLikers, extractMblogidFromPost, extractPostPermalink, resolveNumericMid };
