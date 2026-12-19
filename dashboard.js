@@ -7,8 +7,8 @@
 // 看板只**读** chrome.storage.local（队列 wb_queue_*、任务索引 wb_tasks_*、任务人员 wb_task_*、续抓记录 wb_sweeps_*），
 // 所有数字由 dashview.js 的纯函数算出，这里只渲染；画布由 dashstage.js 画（只画不算）。任何写操作
 // （暂停/继续/失败重新入队/移除任务记录/继续这个任务/忽略未完成抓取）一律发 { type: 'wb-dash' } 消息交给后台，
-// **绝不直接写任何 wb_* 键**。不做乐观更新：状态以存储变化回来的为准。整块重建区的按钮点击后禁用到下次重绘；
-// 原地更新区的按钮收到后台回复后显式恢复（见下半「渲染」的说明）。
+// **绝不直接写任何 wb_* 键**。不做乐观更新：状态以存储变化回来的为准。整块重建区（右详情）的按钮点击后禁用到下次重绘；
+// 原地更新区（含顶栏的常驻按钮）的按钮收到后台回复后显式恢复（见下半「渲染」的说明）。
 //
 // 上半是纯函数（Node 可测，test/ui.test.js 末尾）；下半是 DOM，只在浏览器里、且有 document 时启动。
 // 人工目检：test/preview/dashboard-preview.html（桩 chrome.* + 示意数据，file:// 直接打开）。
@@ -186,7 +186,7 @@
     loading: true,   // 首次读存储完成前显示「读取中」，不闪空状态
     data: null, error: '',
     taskId: null, filter: 'all', page: 0,
-    flash: '', flashUntil: 0, scrollToTable: false,
+    flash: '', flashUntil: 0, flashKind: '', scrollToTable: false,
     // 「继续这个任务」在途：{ uid, taskId, replyAt, logChangedAt }。在途期间这个任务的按钮重建出来也是禁用的
     resuming: null,
   };
@@ -303,15 +303,16 @@
     }, DEBOUNCE_MS);
   }
 
-  function setFlash(text, ms) {
+  // kind：提示的类别（只有补拉后「到点自动重试时会一起开跑」那句标 'autoRetry'，暂停成功时据此清掉它）
+  function setFlash(text, ms, kind) {
     ui.flash = text;
+    ui.flashKind = kind || '';
     ui.flashUntil = Date.now() + (ms || RESUME_HINT_MS);
     setTimeout(() => render({ background: true }), (ms || RESUME_HINT_MS) + 50);
   }
 
-  // 只用于整块重建区（顶栏、详情）的按钮：禁用到下次重绘（下次重绘换新节点）
-  async function dashAct(btn, op, extra) {
-    btn.disabled = true;
+  // 发一条 wb-dash 并处理回复的提示（出错 / 落盘失败 / 继续后的提示）；不管按钮的禁用与恢复
+  async function sendOp(op, extra) {
     const reply = await sendDash({ type: 'wb-dash', op, myUid: ui.uid, ...(extra || {}) });
     if (reply && reply.error) { setFlash(`操作失败：${reply.error}`, 15000); render(); return reply; }
     // 队列服务的「停下」类操作落盘失败时照样生效（内存里已停），但看板只读存储，会一直显示旧状态
@@ -321,7 +322,34 @@
       return reply;
     }
     if (op === 'resume') { setFlash(RESUME_HINT); render(); }
+    // 暂停（含「停止自动重试」）成功：补拉时说的「到点自动重试时会一起开跑」不再成立，清掉；别的提示（如出错）不动
+    if (op === 'pause' && ui.flashKind === 'autoRetry' && ui.flash) { ui.flash = ''; ui.flashKind = ''; render(); }
     return reply;
+  }
+
+  // 只用于整块重建区（右详情）的按钮：禁用到下次重绘（下次重绘换新节点）
+  async function dashAct(btn, op, extra) {
+    btn.disabled = true;
+    return sendOp(op, extra);
+  }
+
+  // 顶栏的常驻按钮（暂停 / 继续 / 停止自动重试 / 失败的重新入队）：节点跨重绘不换，所以不能靠「换节点」解禁。
+  // 点击后禁用、在途时再点不发；收到回复（成功、{error}、persistError）后在 finally 里显式恢复——
+  // 处理回复时抛错也不能让「暂停」永远灰着。已从顶栏摘下的按钮（状态变了）点了什么都不发
+  const topBusy = new Set();
+  async function topAct(btn, op) {
+    if (btn.disabled || topBusy.has(btn) || !topEl || btn.parentNode !== topEl) return;
+    topBusy.add(btn);
+    btn.disabled = true;
+    try {
+      await sendOp(op);
+    } catch (e) {
+      setFlash(`操作失败：${String((e && e.message) || e)}`, 15000);
+      render();
+    } finally {
+      topBusy.delete(btn);
+      btn.disabled = false;
+    }
   }
 
   // 「继续这个任务」：在途期间（回复之前，以及回复之后存储还没追上时）这个任务重建出来的按钮保持禁用，
@@ -345,7 +373,11 @@
       if (ok && Number(reply.added) > 0) token.replyAt = Date.now();
       else ui.resuming = null;
     }
-    if (ok && ui.uid === uid) setFlash(resumeFlash(reply, { autoRetryPending: shownRetryPending(uid) }), 15000);
+    if (ok && ui.uid === uid) {
+      const pending = shownRetryPending(uid);
+      setFlash(resumeFlash(reply, { autoRetryPending: pending }), 15000,
+        pending === true && Number(reply.added) > 0 && reply.status === 'paused' ? 'autoRetry' : '');
+    }
     render();
   }
 
@@ -357,13 +389,36 @@
 
   // ── 渲染 ──
   // 页面分两种区（spec §5.2「渲染方式」，反目标 X4）：
-  // - 原地更新区：主视觉（画布 + 叠加面板）、抓取未完成条、左任务列表。节点按 id 复用，只改文本与属性，
-  //   环 / 翻牌数字的 CSS 过渡因此能播；这里的按钮（「忽略」）收到后台回复后由代码显式恢复可点。
-  // - 整块重建区：顶栏按钮与提示行、右详情。每次重绘换新节点；「按钮点击后禁用到下次重绘」靠的就是换节点。
+  // - 原地更新区：主视觉（画布 + 叠加面板）、抓取未完成条、左任务列表、顶栏的四个按钮。节点复用，只改文本与属性，
+  //   环 / 翻牌数字的 CSS 过渡因此能播；这里的按钮（「忽略」、顶栏按钮）收到后台回复后由代码显式恢复可点。
+  // - 整块重建区：顶栏的文字部分（品牌、状态、运行文字、账号）与提示行、右详情。每次重绘换新节点；
+  //   右详情「按钮点击后禁用到下次重绘」靠的就是换节点。
 
-  // 顶栏节点与账号下拉框跨重绘保留：运行中约每秒重绘一次，若每次都换掉下拉框，
-  // 用户刚展开就被关掉、焦点也丢（2026-12-19 对抗审查）。账号列表不变时下拉框这个节点一直不动。
+  // 顶栏节点、账号下拉框与顶栏按钮跨重绘保留：运行中约每秒重绘一次，若每次都换掉下拉框，
+  // 用户刚展开就被关掉、焦点也丢（2026-12-19 对抗审查）；若每次都换掉按钮，按下落在旧节点、松开落在新节点的
+  // 那次点击就丢了——偏偏「暂停」是这页唯一的安全按钮（2026-12-19 整分支终审）。账号列表不变时下拉框这个节点一直不动。
   let topEl = null, acctSel = null, acctKey = '';
+  let topBtn = null;   // { pause, resume, hold, requeue }：只建一次，每个只挂一个点击监听
+
+  // 有焦点的按钮因状态变化被摘下时，焦点移到同一位置上替换它的那个（暂停 ↔ 继续）
+  const FOCUS_SLOT = { 'op:pause': 'op:resume', 'op:resume': 'op:pause' };
+
+  function topButtons() {
+    if (topBtn) return topBtn;
+    const make = (cls, text, key, op) => {
+      const b = el('button', cls, text);
+      b.dataset.fk = key;
+      b.addEventListener('click', () => topAct(b, op));
+      return b;
+    };
+    topBtn = {
+      pause: make('btn', '暂停', 'op:pause', 'pause'),
+      resume: make('btn primary', '继续', 'op:resume', 'resume'),
+      hold: make('btn', '停止自动重试', 'op:hold', 'pause'),   // 到点会自己开跑：给用户一个停住它的入口（发 pause）
+      requeue: make('btn', '', 'op:requeue', 'requeueFailed'),
+    };
+    return topBtn;
+  }
 
   function accountSelect() {
     const key = ui.accounts.join(',');
@@ -395,51 +450,38 @@
   function renderTopbar(app, sum) {
     if (!topEl) topEl = el('div', 'topbar');
     const top = topEl;
+    const tb = topButtons();
     const sel = ui.accounts.length > 1 ? accountSelect() : null;
-    for (const c of [...top.childNodes]) if (c !== sel) c.remove();
     if (!sel && acctSel && acctSel.parentNode) acctSel.remove();
-    if (sel && sel.parentNode !== top) top.appendChild(sel);
     if (top.parentNode !== app) app.insertBefore(top, app.firstChild);
-    const before = (n) => top.insertBefore(n, sel);   // sel 为 null 时等同 appendChild
-    const after = (n) => top.appendChild(n);
 
-    before(el('span', 'brand', '拉黑任务看板'));
+    // 文字部分每次新建（不是控件）；下拉框与按钮是常驻节点，按固定顺序摆，已在位的不动（syncChildren）
+    const nodes = [el('span', 'brand', '拉黑任务看板')];
     if (sum) {
       const [cls, text] = STATUS_PILL[sum.status] || STATUS_PILL.idle;
-      before(pill(cls, text));
+      nodes.push(pill(cls, text));
       let line = `剩 ${fmt(sum.remaining)} · 今天已拉 ${fmt(sum.todayBlocked)}`;
       // etaText 形如「约 31 分钟」/「不到 1 分钟」，拼成「预计约 31 分钟」「预计不到 1 分钟」
       if (sum.status === 'running' && sum.etaText) line += ` · 预计${sum.etaText}`;
-      before(el('span', 'runtext num', line));
+      nodes.push(el('span', 'runtext num', line));
     }
-    before(el('span', 'spacer'));
-    if (!sel && ui.uid) before(el('span', 'acct', `账号 UID ${ui.uid}`));
+    nodes.push(el('span', 'spacer'));
+    if (sel) nodes.push(sel);
+    else if (ui.uid) nodes.push(el('span', 'acct', `账号 UID ${ui.uid}`));
 
     if (sum) {
-      if (sum.status === 'running') {
-        const b = el('button', 'btn', '暂停');
-        b.dataset.fk = 'op:pause';
-        b.addEventListener('click', () => dashAct(b, 'pause'));
-        after(b);
-      } else if (sum.status === 'paused') {
-        const b = el('button', 'btn primary', '继续');
-        b.dataset.fk = 'op:resume';
-        b.addEventListener('click', () => dashAct(b, 'resume'));
-        after(b);
-        if (sum.autoRetryPending) {                        // 到点会自己开跑：给用户一个停住它的入口（发 pause）
-          const h = el('button', 'btn', '停止自动重试');
-          h.dataset.fk = 'op:hold';
-          h.addEventListener('click', () => dashAct(h, 'pause'));
-          after(h);
-        }
+      if (sum.status === 'running') nodes.push(tb.pause);
+      else if (sum.status === 'paused') {
+        nodes.push(tb.resume);
+        if (sum.autoRetryPending) nodes.push(tb.hold);
       }
       if (sum.failedTotal > 0) {
-        const b = el('button', 'btn', `失败的重新入队（全部 ${fmt(sum.failedTotal)} 人）`);
-        b.dataset.fk = 'op:requeue';
-        b.addEventListener('click', () => dashAct(b, 'requeueFailed'));
-        after(b);
+        const t = `失败的重新入队（全部 ${fmt(sum.failedTotal)} 人）`;
+        if (tb.requeue.textContent !== t) tb.requeue.textContent = t;
+        nodes.push(tb.requeue);
       }
     }
+    syncChildren(top, nodes);   // 不在列表里的按钮从顶栏摘下（不可聚焦、不可点）
 
     // 顶栏下的提示行（每次重建，放在主视觉之前）
     const notes = [];
@@ -898,8 +940,10 @@
     const now = Date.now();
     renderBody(app, now, keepDetail);
     // 焦点丢了就按 data-fk 在当前节点里找回：整块重建区换了节点；原地更新区的节点被 syncChildren 挪位时浏览器也会让它失焦
+    // 顶栏的暂停 / 继续互相替换时，焦点落到替换它的那个（FOCUS_SLOT）
     if (focusKey && document.activeElement !== act) {
-      const n = [...app.querySelectorAll('[data-fk]')].find((x) => x.dataset.fk === focusKey);
+      const find = (k) => [...app.querySelectorAll('[data-fk]')].find((x) => x.dataset.fk === k);
+      const n = find(focusKey) || (FOCUS_SLOT[focusKey] ? find(FOCUS_SLOT[focusKey]) : null);
       if (n && !n.disabled && n.focus) n.focus({ preventScroll: true });
     }
     F.list.scrollTop = listScroll;

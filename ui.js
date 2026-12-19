@@ -124,17 +124,20 @@
     return `清空队列中剩余的 ${left} 人？`;
   }
 
-  // 入队回复 → 面板/点赞状态条上的一句话。入队不会让暂停的队列开跑，要说清楚；但待自动重试的暂停到点会自己开跑（main 的自动重试）。
+  // 入队回复里的队列状态 → 拼在入队结果后面的那句暂停说明（纯函数）。入队不会让暂停的队列开跑，要说清楚；
+  // 但待自动重试（与小条显示「停止自动重试」按钮同一判据 core.queueRetryPending）的暂停到点会自己开跑，不能说要点继续。
+  // describeEnqueue 与一键抓取（runProfileSweep）的入队汇总共用这一处文案。
+  function pausedEnqueueNote(state) {
+    if (!state || state.status !== 'paused') return '';
+    return core.queueRetryPending(state.pause)
+      ? '；队列当前处于暂停，到点自动重试时会一起开跑（不想自动开跑请点小条的「停止自动重试」）'
+      : '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
+  }
+
+  // 入队回复 → 面板/点赞状态条上的一句话
   function describeEnqueue(reply) {
     const r = reply || {};
-    let msg = `已加入队列 ${r.added || 0} 人（重复 ${r.dupes || 0} 人），后台每秒拉黑 1 个`;
-    if (r.state && r.state.status === 'paused') {
-      // 待自动重试（与小条显示「停止自动重试」按钮同一判据 core.queueRetryPending）：到点会自己开跑，不能说要点继续
-      msg += core.queueRetryPending(r.state.pause)
-        ? '；队列当前处于暂停，到点自动重试时会一起开跑（不想自动开跑请点小条的「停止自动重试」）'
-        : '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
-    }
-    return msg;
+    return `已加入队列 ${r.added || 0} 人（重复 ${r.dupes || 0} 人），后台每秒拉黑 1 个` + pausedEnqueueNote(r.state);
   }
 
   // 白名单来源说明（whitelist.js 的 onSource 回调），拼进结果文案，让用户看得到这次有没有重抓
@@ -830,9 +833,7 @@
     }
     let msg = `已加入队列 ${followsAdded + postAdded} 人（关注 ${followsAdded}、帖子 ${postGroups} 条共 ${postAdded}）`
       + (dupes ? `，重复 ${dupes} 人` : '') + '，后台每秒拉黑 1 个';
-    if (lastReply && lastReply.state && lastReply.state.status === 'paused') {
-      msg += '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
-    }
+    msg += pausedEnqueueNote(lastReply && lastReply.state);
     await markSweep(groups.length);
     sink.set(msg + noteText);
   }
@@ -1281,7 +1282,7 @@
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, runFollowBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
-    describeQueue, queueBarView, queueBarStyle, queueButtonKind, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
+    describeQueue, queueBarView, queueBarStyle, queueButtonKind, queueBarVisible, clearConfirmText, describeEnqueue, pausedEnqueueNote, mountQueueBar, refreshQueueBar,
     whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry,
     sweepCall, buildSweepRecord, sweepMarks, findSweepRecord, sweepButtonState, resolveSweepStart };
   // _setDeps 与按钮文案 / 操作表只给单测（核对 describeQueue 给出的每种按钮都有文案和操作，含 main 的 hold）
