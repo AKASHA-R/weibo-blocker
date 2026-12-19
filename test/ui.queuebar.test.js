@@ -95,3 +95,43 @@ test('queueBarView：source 只在运行中给，超长截断；state 为 null �
     assert.deepStrictEqual(v, { percent: null, tone: 'gray', title: '拉黑队列', source: '' });
   }
 });
+
+// —— 打磨第 1 轮：颜色 / 字号 / 按钮分量的决定放在纯函数里，不需 DOM 也能测 ——
+const view = (tone, percent) => ({ percent, tone, title: '', source: '' });
+
+test('queueButtonKind：只有暂停 / 继续是实心主按钮，失败的重新入队是蓝描边，清空最弱', () => {
+  assert.strictEqual(ui.queueButtonKind('pause'), 'primary');
+  assert.strictEqual(ui.queueButtonKind('resume'), 'primary');
+  assert.strictEqual(ui.queueButtonKind('requeue'), 'outline');
+  assert.strictEqual(ui.queueButtonKind('clear'), 'muted');
+});
+
+test('queueBarStyle：环被隐藏（0% / null）时颜色仍在——中心文字与底环都带 tone 色', () => {
+  const amber0 = ui.queueBarStyle(view('amber', 0));
+  assert.strictEqual(amber0.showArc, false);
+  assert.strictEqual(amber0.text, '#E8A93A');
+  assert.strictEqual(amber0.arc, '#E8A93A');
+  assert.strictEqual(amber0.track, 'rgba(232,169,58,0.2)');
+
+  const redNull = ui.queueBarStyle(view('red', null));
+  assert.strictEqual(redNull.showArc, false);
+  assert.strictEqual(redNull.text, '#D64545');
+  assert.strictEqual(redNull.track, 'rgba(214,69,69,0.2)');
+
+  const blue = ui.queueBarStyle(view('blue', 40));
+  assert.deepStrictEqual(blue, { arc: '#2F5BEA', track: 'rgba(47,91,234,0.2)', text: '#2F5BEA', fontSize: 11, showArc: true });
+  const gray = ui.queueBarStyle(view('gray', null));
+  assert.strictEqual(gray.text, '#9AA3B2');
+  assert.strictEqual(gray.track, 'rgba(154,163,178,0.2)');
+  // 未知 tone 回落灰色，不抛
+  assert.strictEqual(ui.queueBarStyle(view('purple', 5)).arc, '#9AA3B2');
+});
+
+test('queueBarStyle：showArc 只在 percent ≥ 1 时为真；字号只有 100% 用 10', () => {
+  assert.strictEqual(ui.queueBarStyle(view('blue', 0)).showArc, false);
+  assert.strictEqual(ui.queueBarStyle(view('blue', null)).showArc, false);
+  assert.strictEqual(ui.queueBarStyle(view('blue', 1)).showArc, true);
+  assert.strictEqual(ui.queueBarStyle(view('blue', 100)).showArc, true);
+  assert.strictEqual(ui.queueBarStyle(view('blue', 100)).fontSize, 10);
+  for (const p of [null, 0, 1, 99]) assert.strictEqual(ui.queueBarStyle(view('blue', p)).fontSize, 11, String(p));
+});

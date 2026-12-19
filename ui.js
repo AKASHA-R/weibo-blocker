@@ -1076,6 +1076,26 @@
   const RING_R = 18;
   const RING_C = 2 * Math.PI * RING_R;
   const QUEUE_TONE_COLOR = { blue: '#2F5BEA', amber: '#E8A93A', red: '#D64545', gray: '#9AA3B2' };
+  // 环的颜色与字号（纯函数，便于单测）：弧被隐藏（0% / null）时，中心文字与底环仍带 tone 色，颜色提示不丢
+  function queueBarStyle(view) {
+    const v = view || {};
+    const c = hasOwn(QUEUE_TONE_COLOR, v.tone) ? QUEUE_TONE_COLOR[v.tone] : QUEUE_TONE_COLOR.gray;
+    const n = parseInt(c.slice(1), 16);
+    const track = `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},0.2)`;
+    const showArc = typeof v.percent === 'number' && v.percent >= 1;
+    return { arc: c, track, text: c, fontSize: v.percent === 100 ? 10 : 11, showArc };   // 「100%」四个字符用小一号，不碰环
+  }
+  // 按钮分量：暂停 / 继续实心蓝；失败的重新入队蓝描边；清空灰描边、最不显眼
+  function queueButtonKind(kind) {
+    if (kind === 'pause' || kind === 'resume') return 'primary';
+    if (kind === 'clear') return 'muted';
+    return 'outline';
+  }
+  const QUEUE_BTN_STYLE = {
+    primary: 'border:1px solid #2F5BEA;background:#2F5BEA;color:#fff;',
+    outline: 'border:1px solid #2F5BEA;background:#fff;color:#2F5BEA;',
+    muted: 'border:1px solid #C9CED8;background:#fff;color:#7A8394;',
+  };
   let queueBarRefresh = null;
   function refreshQueueBar() { if (queueBarRefresh) queueBarRefresh(); }
 
@@ -1127,7 +1147,7 @@
     textCol.append(l1, l2);
     top.append(ring, textCol);
     const btnRow = document.createElement('div');
-    btnRow.style.cssText = 'margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;';
+    btnRow.style.cssText = 'margin-top:8px;display:flex;gap:5px;flex-wrap:wrap;align-items:center;';   // 换行仅作兜底
     bar.append(top, btnRow);
     getDock().prepend(bar);
 
@@ -1159,10 +1179,14 @@
       if (!queueBarVisible(state)) { bar.style.display = 'none'; return; }
       const d = describeQueue(state);
       const v = queueBarView(state);
+      const st = queueBarStyle(v);
       const pct = v.percent === null ? 0 : v.percent;
-      ringArc.setAttribute('stroke', QUEUE_TONE_COLOR[v.tone]);
+      ringTrack.setAttribute('stroke', st.track);
+      ringArc.setAttribute('stroke', st.arc);
       ringArc.setAttribute('stroke-dashoffset', String(RING_C * (1 - pct / 100)));
-      ringArc.style.opacity = pct > 0 ? '1' : '0';   // 0% 时圆头线帽会留一个点，直接隐藏
+      ringArc.style.opacity = st.showArc ? '1' : '0';   // 0% 时圆头线帽会留一个点，直接隐藏
+      ringText.setAttribute('fill', st.text);
+      ringText.setAttribute('font-size', String(st.fontSize));
       ringText.textContent = v.percent === null ? '' : `${v.percent}%`;
       l1.textContent = v.title;
       l2.textContent = (dashErr && Date.now() < dashErrUntil) ? dashErr
@@ -1171,11 +1195,9 @@
       for (const kind of d.buttons) {
         const b = document.createElement('button');
         b.textContent = QUEUE_BTN_TEXT[kind];
-        // 圆角 8px 描边按钮：主操作蓝底白字，「清空」灰描边、最不显眼
-        b.style.cssText = (kind === 'clear'
-          ? 'border:1px solid #C9CED8;background:#fff;color:#7A8394;'
-          : 'border:1px solid #2F5BEA;background:#2F5BEA;color:#fff;')
-          + 'border-radius:8px;padding:3px 12px;cursor:pointer;font-size:12px;line-height:1.5;';
+        // 圆角 8px 描边按钮，分量见 queueButtonKind；padding 收到 3px 10px，最宽一行（继续+清空+失败的重新入队+看板）放得进 256px
+        b.style.cssText = QUEUE_BTN_STYLE[queueButtonKind(kind)]
+          + 'border-radius:8px;padding:3px 10px;cursor:pointer;font-size:12px;line-height:1.5;font-family:inherit;';
         b.addEventListener('click', () => act(kind));
         btnRow.appendChild(b);
       }
@@ -1246,7 +1268,7 @@
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, runFollowBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
-    describeQueue, queueBarView, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
+    describeQueue, queueBarView, queueBarStyle, queueButtonKind, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
     whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry,
     sweepCall, buildSweepRecord, sweepMarks, findSweepRecord, sweepButtonState, resolveSweepStart };
   if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
