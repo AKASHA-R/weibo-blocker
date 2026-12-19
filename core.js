@@ -403,6 +403,26 @@
       }
     }
 
+    // 尾页延伸（2026-12-18 对抗审查 I1）：total_number 会报少（实测 friends_count≠total_number 很常见），
+    // 只按 ceil(total/20) 抓会静默漏掉尾巴——本人关注列表漏人 = 白名单漏人 = 误伤。
+    // 规则：已抓到的最大页号那一页只要非空，就继续抓下一页，直到空页 / 失败 / 够 max / 硬顶。
+    // total 准确时只多 1 次请求（lastPage+1 为空即停）；有墙列表的漏出页探测后同样适用。
+    // 防跑飞：某页"非空但没有任何新人"（服务端对越界页回放旧数据）也当到底——只判非空会一路翻到硬顶。
+    async function extendTail() {
+      const seenIds = new Set();
+      for (const users of pagesData.values()) for (const u of users) { const id = normalizeUid(spec.uid(u)); if (id) seenIds.add(id); }
+      let p = Math.max(...pagesData.keys());
+      while (!failure && !prefixSatisfied() && (pagesData.get(p) || []).length > 0) {
+        if (p + 1 > CAP) { hardcapped = true; break; }
+        await fetchAll([p + 1]);
+        if (!pagesData.has(p + 1)) break;
+        p += 1;
+        let added = 0;
+        for (const u of pagesData.get(p)) { const id = normalizeUid(spec.uid(u)); if (id && !seenIds.has(id)) { seenIds.add(id); added++; } }
+        if (added === 0) break;
+      }
+    }
+
     await fetchAll([1]);
     if (!failure && pagesData.has(1)) {
       if (total == null) {
@@ -419,6 +439,7 @@
             await fetchAll([lastPage - 1, lastPage, lastPage + 1].filter((p) => p > W + 1)); // 有墙：只探测漏出页
           }
         }
+        await extendTail();
       }
     }
 

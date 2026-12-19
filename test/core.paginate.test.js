@@ -499,3 +499,42 @@ test('paginate 用 throttle 发请求：并发不超过 throttle 的 concurrency
   assert.strictEqual(res.ids.length, 300);
   assert.strictEqual(peak, 3);
 });
+
+// ── 2026-12-18 对抗审查：total_number 报少时尾页被漏（实测 friends_count≠total_number 很常见）──
+// 白名单（本人关注）漏尾巴 = 已关注的人被当陌生人拉黑，所以计划页抓完后，只要最后一页非空就继续往后探。
+function makeUnderReported(realCount, reportedTotal, { wallFrom = Infinity } = {}) {
+  const calls = [];
+  const fetchJson = async (url) => {
+    const page = Number(new URL('https://x.com' + url).searchParams.get('page'));
+    calls.push(page);
+    const users = [];
+    if (page < wallFrom) {
+      for (let i = (page - 1) * 20; i < Math.min(page * 20, realCount); i++) users.push({ id: 5000 + i });
+    }
+    return { data: { users, total_number: reportedTotal } };
+  };
+  return { fetchJson, calls };
+}
+const tailSpec = { url: (p) => `/x?page=${p}`, pageMode: 'page', initial: 1,
+  list: (r) => r.data.users, uid: (u) => u.id, total: (r) => r.data.total_number, next: () => null };
+const instantThrottle = () => require('../core.js').createThrottle({ concurrency: 3, minIntervalMs: 0, sleep: async () => {}, now: () => 0 });
+
+test('total 报少（报 120 实际 125，lastPage≤10）：仍抓到第 7 页的尾巴', async () => {
+  const f = makeUnderReported(125, 120);
+  const res = await paginate(tailSpec, { fetchJson: f.fetchJson, throttle: instantThrottle() });
+  assert.strictEqual(res.ids.length, 125);
+  assert.strictEqual(res.endReason, 'exhausted');
+});
+
+test('total 报少（报 300 实际 345，无墙本人列表）：抓到 lastPage+1 之后仍继续直到空页', async () => {
+  const f = makeUnderReported(345, 300);
+  const res = await paginate(tailSpec, { fetchJson: f.fetchJson, throttle: instantThrottle() });
+  assert.strictEqual(res.ids.length, 345);
+});
+
+test('total 准确时尾页探测只多 1 次请求（lastPage+1 为空即停）', async () => {
+  const f = makeUnderReported(120, 120);
+  const res = await paginate(tailSpec, { fetchJson: f.fetchJson, throttle: instantThrottle() });
+  assert.strictEqual(res.ids.length, 120);
+  assert.deepStrictEqual([...new Set(f.calls)].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7]);
+});
