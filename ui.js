@@ -174,6 +174,7 @@
         const whitelist = await WB.buildMyWhitelist({
           myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, forceRefresh: true,
           onProgress: (n) => { status.textContent = `白名单：已拉我的关注 ${n} 人`; },
+          onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
         });
         status.textContent = `✅ 白名单已刷新（${whitelist.size} 人）`;
       } catch (err) {
@@ -209,6 +210,7 @@
         const whitelist = await WB.buildMyWhitelist({
           myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
           onProgress: (n) => { status.textContent = `白名单：已拉我的关注 ${n} 人`; },
+          onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
           shouldStop: () => stopFlag,
         });
 
@@ -216,6 +218,7 @@
         const fetched = await WB.paginate(WB.API_SPEC.following, {
           arg: targetUid, shouldStop: () => stopFlag,
           onProgress: (n, t) => { status.textContent = `抓取 TA 的关注… ${n}/${t ?? '?'}`; },
+          onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
         });
         const { ids, labels } = fetched;
         if (fetched.endReason === 'stopped') { status.textContent = `已中断（已抓到 ${ids.length} 人，未拉黑任何人）`; return; }
@@ -289,6 +292,7 @@
       const whitelist = await WB.buildMyWhitelist({
         myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
         onProgress: (n) => sink.set(`白名单：已拉我的关注 ${n} 人`),
+        onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
         shouldStop: () => stopFlag,
       });
 
@@ -297,6 +301,7 @@
         max: runOpts.max,
         shouldStop: () => stopFlag,
         onProgress: (n, t) => sink.set(`抓取点赞者… ${n}/${t ?? '?'}`),
+        onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
       });
       const { ids, labels } = fetched;
       if (fetched.endReason === 'stopped') { sink.set(`已中断（已抓到 ${ids.length} 人，未拉黑任何人）`); return; }
