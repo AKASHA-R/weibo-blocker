@@ -136,13 +136,27 @@ test('resolveNumericMid：idstr 缺失时用 id', async () => {
   assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet }), '4900000000000002');
 });
 
-test('resolveNumericMid：owner 不一致（转发卡片）warn 一次但仍返回 mid', async () => {
+// 第二轮审查 E：原测试断言"作者不一致仍返回 mid"，已改为返回 null。旧 mymblog?uid=ownerUid 实现在作者不符时
+// 天然返回 null 中止；改用 statuses/show 后若照常返回 mid，可能去拉黑**另一条帖子**的点赞者（拉黑不可逆）。
+test('resolveNumericMid：帖子作者与卡片解析的 ownerUid 不一致 → warn 一次并返回 null（中止，防拉黑错帖子的点赞者）', async () => {
   await withWarnSpy(async (warnCalls) => {
     const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { idstr: '1234567890' } });
     const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet });
-    assert.strictEqual(mid, '4900000000000002');
+    assert.strictEqual(mid, null);
     assert.strictEqual(warnCalls.length, 1);
   });
+});
+
+test('resolveNumericMid：作者不一致判定只看 user.id（idstr 缺失）也生效，且经 normalizeUid', async () => {
+  await withWarnSpy(async () => {
+    const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { id: 1234567890 } });
+    assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet }), null);
+  });
+});
+
+test('resolveNumericMid：resp.user 缺失时维持原行为，返回 mid', async () => {
+  const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002' });
+  assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet }), '4900000000000002');
 });
 
 test('resolveNumericMid：owner 比较经 normalizeUid（number 与 string 一致时不 warn）', async () => {
