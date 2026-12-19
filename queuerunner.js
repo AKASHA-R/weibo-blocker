@@ -3,7 +3,7 @@
 // 队列状态与执行权只归扩展后台（queue.js 的 createQueueService）所有，本文件只经 chrome.runtime 消息访问，
 // 不直接读写 wb_queue_* 存储。拉黑请求仍由本页面内容脚本用 blocker.blockUid 发出（A.6.5 实测路径）。
 // 每两次请求之间的 1 秒等待、418 冷却的每 1 秒切片都经后台 sleep 计时（绕开隐藏标签页的定时器节流），
-// 同一条消息顺带续约执行权、回传"是否还该继续"。
+// 同一条消息顺带续约执行权、回传"是否还该继续"。白名单刷新的翻页节拍同样经后台计时，并逐页心跳续约。
 // 设计见 docs/superpowers/specs/2026-12-18-background-block-queue-design.md §5.3/§5.4。
 (function (root) {
   const isNode = typeof module !== 'undefined' && module.exports;
@@ -18,6 +18,7 @@
   // 与 queue.js 的 WHITELIST_MAX_AGE_MS 同值（queue.js 只在后台加载，内容脚本拿不到，单测保证两者一致）
   const WHITELIST_MAX_AGE_MS = 3600000;
   const REPORTABLE = new Set(['ok', 'already', 'fail', 'transient']);
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   // 发一条队列消息给后台。无 chrome.runtime（扩展已重载/卸载）、lastError、{error}、空回复、抛错一律 reject。
   // opts.myUid 仅供单测注入，缺省取 extractMyUid()。
@@ -78,22 +79,49 @@
       const claim = await call('claim');
       if (!claim || claim.ok !== true) return { stopReason: 'not-claimed' };
 
+      // 后台计时睡眠：回复同时续约执行权、回传 keepGoing，keepGoing:false 即置本地停止标志。
+      // ms=0 就是一次纯"续约 + 问还该不该继续"（后台 sleep 0 后走 sleepCheck）。
+      const bgSleep = async (ms) => {
+        const r = await call('sleep', { ms });
+        if (!r || r.keepGoing !== true) stopped = true;
+      };
+      const halted = () => stopped || bgDown;
+
       let wl = null;
       let wlAt = 0;
-      // 白名单刷新：每次开跑强制刷新，运行中超过 1 小时再刷；失败 → 暂停 whitelist（宁停不误伤）
+      // 白名单刷新：每次开跑强制刷新，运行中超过 1 小时再刷。返回 'ok' | 'stopped' | 'whitelist'。
+      // 刷新可能远超 30 秒租约（关注多、隐藏标签页、途中 418 冷却 180s），期间必须持续续约，
+      // 否则别的微博标签页 10 秒轮询会领走执行权、也去强制刷新，两边轮流抢锁、谁都拉不了人，
+      // 反复全量重拉白名单直到 418（2026-12-19 对抗审查）。所以：
+      //  - 翻页节奏与 418 冷却切片注入后台计时 sleep（设计 §3：节奏不能靠页面 setTimeout）；
+      //  - 请求慢于节拍时 throttle 不会 sleep，故每抓完一页再经 onProgress 发一次 ms=0 心跳（同一时刻最多一条在途）。
+      // keepGoing:false（用户暂停/清空、执行权被收走）→ 按 stopped 结束，不能误报成"白名单拉取失败"自动暂停。
       const refreshWhitelist = async () => {
+        let beat = null;
+        const onProgress = () => {
+          if (beat || halted()) return;
+          beat = bgSleep(0).catch(() => {}).finally(() => { beat = null; });   // 失联由 call 置 bgDown
+        };
+        const fetchThrottle = createThrottle({ ...core.FETCH_PACING, now, sleep: bgSleep, shouldStop: halted });
+        let set = null;
+        let err = null;
         try {
-          wl = toUidSet(await buildWhitelist({ forceRefresh: true, shouldStop: () => stopped }));
-          wlAt = now();
-          return true;
+          set = await buildWhitelist({ forceRefresh: true, shouldStop: halted, throttle: fetchThrottle, onProgress });
         } catch (e) {
-          if (bgDown) throw e;
-          warn('队列执行：白名单拉取失败，自动暂停', e && e.message);
-          await call('autoPause', { code: 'whitelist' });
-          return false;
+          err = e;
         }
+        if (beat) await beat;
+        if (bgDown) throw (err || new Error('扩展后台不可用'));
+        if (stopped) return 'stopped';
+        if (!err) {
+          try { wl = toUidSet(set); wlAt = now(); return 'ok'; } catch (e) { err = e; }
+        }
+        warn('队列执行：白名单拉取失败，自动暂停', err && err.message);
+        await call('autoPause', { code: 'whitelist' });
+        return 'whitelist';
       };
-      if (!(await refreshWhitelist())) return { stopReason: 'whitelist' };
+      const wlRes = await refreshWhitelist();
+      if (wlRes !== 'ok') return { stopReason: wlRes };
 
       const safe = core.SPEED_PRESETS.safe;
       const throttle = createThrottle({
@@ -101,18 +129,19 @@
         minIntervalMs: safe.minIntervalMs,
         now,
         // 节拍与冷却切片都经后台计时；回复同时续约执行权，keepGoing:false 即停
-        sleep: async (ms) => {
-          const r = await call('sleep', { ms });
-          if (!r || r.keepGoing !== true) stopped = true;
-        },
+        sleep: bgSleep,
         shouldStop: () => stopped,
       });
 
       while (true) {
         if (stopped) return { stopReason: 'stopped' };
-        // 白名单过期先刷新、后取人：刷新不经后台、不续约、看不到暂停/清空，可能远超 30 秒租约。
-        // 必须在刷新之后再 next——由 next 重新确认运行状态与执行权、拿最新队头，绝不拉刷新前领到的旧队头。
-        if (now() - wlAt > WHITELIST_MAX_AGE_MS && !(await refreshWhitelist())) return { stopReason: 'whitelist' };
+        // 白名单过期先刷新、后取人：刷新可能远超 30 秒租约，期间虽经心跳续约，但心跳之间的暂停/清空/入队
+        // 只有下一次回执才看得到。必须在刷新之后再 next——由 next 重新确认运行状态与执行权、拿最新队头，
+        // 绝不拉刷新前领到的旧队头。
+        if (now() - wlAt > WHITELIST_MAX_AGE_MS) {
+          const res = await refreshWhitelist();
+          if (res !== 'ok') return { stopReason: res };
+        }
         const n = await call('next');
         if (!n || n.stop || !n.item) return { stopReason: (n && n.stop) || 'empty' };
 
@@ -160,11 +189,21 @@
     }
   }
 
+  // 只有 weibo.com 主站标签页能当执行器（设计 §3：拉黑请求从 weibo.com 页面发出）。
+  // core.js 的请求固定发往 https://weibo.com，子域（s.weibo.com 等）标签页发出去是跨域请求，内容脚本受 CORS 约束，
+  // 白名单拉取失败会把整个队列自动暂停（2026-12-19 对抗审查）。判据与 ui.js 的 isSupportedHost 一致（单测保证）。
+  function isQueueHost(hostname) {
+    return hostname === 'weibo.com' || hostname === 'www.weibo.com';
+  }
+
   // 本标签页最多一个执行器。content.js 载入时与每 10 秒调用一次（接手机制）。
-  // deps 仅供单测注入（含 myUid），缺省走真实实现。
+  // deps 仅供单测注入（含 myUid、hostname），缺省走真实实现。
   let activeRun = null;
   function maybeRunQueue(deps) {
     if (activeRun) return;
+    const hostname = (deps && hasOwn(deps, 'hostname')) ? deps.hostname
+      : (typeof location !== 'undefined' ? location.hostname : '');
+    if (!isQueueHost(hostname)) return;
     const myUid = N((deps && deps.myUid !== undefined) ? deps.myUid : uidMod.extractMyUid());
     if (!myUid) return;
     activeRun = Promise.resolve()
@@ -173,7 +212,7 @@
       .finally(() => { activeRun = null; });
   }
 
-  const api = { WHITELIST_MAX_AGE_MS, queueCall, runQueue, maybeRunQueue };
+  const api = { WHITELIST_MAX_AGE_MS, queueCall, runQueue, maybeRunQueue, isQueueHost };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

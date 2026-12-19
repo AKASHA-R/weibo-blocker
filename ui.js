@@ -53,6 +53,9 @@
       buttons.push('resume', 'clear');
     } else if (failedN) {
       line2 = `✅ 已跑完，失败 ${failedN} 人`;
+      // 跑完只剩失败列表时也给「清空」：失败列表非空小条就常驻，确定性失败的人重新入队多半再失败，
+      // 没有清空入口小条永远消不掉（2026-12-19 对抗审查，对计划 Task 5 按钮表的修订）。idle 时清空只清名单与计数。
+      buttons.push('clear');
     }
     if (failedN) buttons.push('requeue');
     return { line1, line2, buttons };
@@ -66,12 +69,30 @@
       || (Array.isArray(state.failed) && state.failed.length > 0);
   }
 
+  // 「清空」前的确认文案：暂停中沿用计划文案（剩余人数）；跑完只剩失败列表时说清空的是失败列表
+  function clearConfirmText(state) {
+    const s = state || {};
+    const left = Array.isArray(s.items) ? s.items.length : 0;
+    const failedN = Array.isArray(s.failed) ? s.failed.length : 0;
+    if (s.status !== 'paused' && !left && failedN) return `清空失败列表中的 ${failedN} 人？`;
+    return `清空队列中剩余的 ${left} 人？`;
+  }
+
   // 入队回复 → 面板/点赞状态条上的一句话。暂停只有用户点「继续」能解除，入队不会让它开跑，要说清楚。
   function describeEnqueue(reply) {
     const r = reply || {};
     let msg = `已加入队列 ${r.added || 0} 人（重复 ${r.dupes || 0} 人），后台每秒拉黑 1 个`;
     if (r.state && r.state.status === 'paused') msg += '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
     return msg;
+  }
+
+  // 白名单来源说明（whitelist.js 的 onSource 回调），拼进结果文案，让用户看得到这次有没有重抓
+  function whitelistSourceNote(info) {
+    if (!info) return '';
+    if (info.source === 'cache') return '（白名单用缓存，0 次请求）';
+    if (info.source === 'verified') return '（白名单缓存校验通过，1 次请求）';
+    if (info.source === 'full') return '（白名单已全量更新，之后会复用）';
+    return '';
   }
 
   function cooldownText(ms, nth) {
@@ -278,8 +299,9 @@
     const targetUid = target.uid;
     const stop = shouldStop || (() => false);
     sink.set('构建白名单（拉取我的关注）…');
+    let wlInfo = null;
     const whitelist = await WB.buildMyWhitelist({
-      myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
+      myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, onSource: (i) => { wlInfo = i; },
       onProgress: (n) => sink.set(`白名单：已拉我的关注 ${n} 人`),
       onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
       shouldStop: stop,
@@ -299,7 +321,7 @@
     const inWl = ids.filter((id) => whitelist.has(id)).length;
     const inBlocked = ids.length - inWl - reviewList.length;
     const note = fetchNote(fetched);
-    const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
+    const excl = `已排除白名单 ${inWl} 人${whitelistSourceNote(wlInfo)}` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
     if (reviewList.length === 0) {
       sink.set(`共抓到 ${ids.length} 人${note}，${excl}，没有需要拉黑的对象`);
       return;
@@ -331,8 +353,9 @@
       if (!numericMid) { sink.set('❌ 无法解析这条微博的 mid，已中止'); return; }
 
       sink.set('构建白名单（拉我的关注）…');
+      let wlInfo = null;
       const whitelist = await WB.buildMyWhitelist({
-        myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
+        myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, onSource: (i) => { wlInfo = i; },
         onProgress: (n) => sink.set(`白名单：已拉我的关注 ${n} 人`),
         onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
         shouldStop: () => stopFlag,
@@ -353,7 +376,7 @@
       const inWl = ids.filter((id) => whitelist.has(id)).length;
       const inBlocked = ids.length - inWl - reviewList.length;
       const note = fetchNote(fetched);
-      const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
+      const excl = `已排除白名单 ${inWl} 人${whitelistSourceNote(wlInfo)}` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
       if (reviewList.length === 0) {
         sink.set(`共抓取到 ${ids.length} 名点赞者${note}，${excl}，没有需要拉黑的对象`);
         return;
@@ -612,10 +635,7 @@
     }
     async function act(kind) {
       if (busy) return;
-      if (kind === 'clear') {
-        const left = (lastState && Array.isArray(lastState.items)) ? lastState.items.length : 0;
-        if (!confirm(`清空队列中剩余的 ${left} 人？`)) return;
-      }
+      if (kind === 'clear' && !confirm(clearConfirmText(lastState))) return;
       busy = true;
       try {
         const r = await WB.queueCall(QUEUE_BTN_OP[kind]);
@@ -672,8 +692,8 @@
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, runFollowBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
-    describeQueue, queueBarVisible, describeEnqueue, mountQueueBar, refreshQueueBar,
-    buildTaskMeta, enqueueReviewed };
+    describeQueue, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
+    whitelistSourceNote, buildTaskMeta, enqueueReviewed };
   if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

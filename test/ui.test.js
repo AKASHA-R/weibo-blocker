@@ -167,11 +167,26 @@ test('describeQueue 暂停原因未知时回落为「已暂停」，不显示 un
   assert.strictEqual(d.line2, '⏸ 已暂停（剩余 2 人已保留）');
 });
 
-test('describeQueue 跑完且有失败：提示失败人数，只有重新入队按钮', () => {
+test('describeQueue 跑完且有失败：提示失败人数，可重新入队或清空（否则小条永远消不掉）', () => {
   const d = describeQueue(qstate({ status: 'idle', items: [], failed: failedItems(4), counts: { done: 196, failed: 4 } }));
   assert.strictEqual(d.line1, '拉黑队列  剩 0 · 已完成 196 · 失败 4');
   assert.strictEqual(d.line2, '✅ 已跑完，失败 4 人');
-  assert.deepStrictEqual(d.buttons, ['requeue']);
+  assert.deepStrictEqual(d.buttons, ['clear', 'requeue']);
+});
+
+test('跑完只剩失败列表时点「清空」→ 小条隐藏（确定性失败的人不会让小条常驻）', () => {
+  const s = qstate({ status: 'idle', items: [], failed: failedItems(4), counts: { done: 196, failed: 4 } });
+  assert.ok(describeQueue(s).buttons.includes('clear'));
+  const after = Q.clearQueue(s);
+  assert.strictEqual(after.status, 'idle');
+  assert.strictEqual(queueBarVisible(after), false);
+});
+
+test('clearConfirmText：暂停中沿用计划文案（剩余人数）；跑完只剩失败列表时说清空失败列表人数', () => {
+  assert.strictEqual(ui.clearConfirmText(qstate({ status: 'paused', pause: { code: 'user', at: 0 }, items: items(5), failed: failedItems(2) })),
+    '清空队列中剩余的 5 人？');
+  assert.strictEqual(ui.clearConfirmText(qstate({ status: 'idle', items: [], failed: failedItems(4) })),
+    '清空失败列表中的 4 人？');
 });
 
 test('describeQueue 失败列表非空时运行中 / 暂停中也追加重新入队按钮', () => {
@@ -477,4 +492,12 @@ test('看板 canRemoveTask：与后台 tasklog.removeTask 同一判据——只�
   }
   assert.strictEqual(dash.canRemoveTask(index, 'T', { items: [], failed: [] }), true);
   assert.strictEqual(dash.canRemoveTask(index, 'T', { items: [], failed: [{ uid: '2' }] }), false);
+});
+
+test('whitelistSourceNote：告诉用户白名单这次花了几次请求', () => {
+  const { whitelistSourceNote } = require('../ui.js');
+  assert.match(whitelistSourceNote({ source: 'cache', size: 300 }), /缓存.*0 次请求/);
+  assert.match(whitelistSourceNote({ source: 'verified', size: 300 }), /校验.*1 次请求/);
+  assert.match(whitelistSourceNote({ source: 'full', size: 300 }), /全量/);
+  assert.strictEqual(whitelistSourceNote(null), '');
 });
