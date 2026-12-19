@@ -1,0 +1,213 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const ST = require('../dashstage.js');
+
+const row = (id, over) => ({ id, title: '任务' + id, percent: 50, tone: 'blue', state: 'waiting', pending: 0, resumable: 0, ...(over || {}) });
+
+test('stageNodes：最多 6 个，纵向等距；1 个时居中；more 是多出来的数量', () => {
+  const r = ST.stageNodes(Array.from({ length: 9 }, (_, i) => row('t' + i)), 1000, 440);
+  assert.strictEqual(r.nodes.length, 6);
+  assert.strictEqual(r.more, 3);
+  assert.deepStrictEqual([r.nodes[0].x, r.nodes[0].y, r.nodes[5].y], [120, 56, 384]);
+  assert.strictEqual(ST.stageNodes([row('a')], 1000, 440).nodes[0].y, 220);
+  assert.deepStrictEqual(ST.stageNodes([], 1000, 440), { nodes: [], more: 0 });
+  assert.deepStrictEqual(ST.stageNodes(null, 1000, 440), { nodes: [], more: 0 });
+});
+
+test('orbitCount：每 4 人一个点，封顶 46，字段缺失按 0', () => {
+  assert.strictEqual(ST.orbitCount(row('a', { pending: 96, resumable: 0 })), 24);
+  assert.strictEqual(ST.orbitCount(row('a', { pending: 1, resumable: 0 })), 1);
+  assert.strictEqual(ST.orbitCount(row('a', { pending: 0, resumable: 120 })), 30);
+  assert.strictEqual(ST.orbitCount(row('a', { pending: 5000 })), 46);
+  assert.strictEqual(ST.orbitCount({}), 0);
+});
+
+test('newEvents：第一次不回放历史；之后只给更新的 done / already / failed，旧的在前', () => {
+  const ev = (uid, status, at) => ({ uid, status, at, taskId: 't' });
+  const first = ST.newEvents([ev('1', 'done', 100), ev('2', 'done', 90)], null);
+  assert.deepStrictEqual(first, { fresh: [], seenAt: 100 });
+  const next = ST.newEvents([ev('5', 'skipped', 130), ev('4', 'failed', 120), ev('3', 'already', 110), ev('1', 'done', 100)], 100);
+  assert.deepStrictEqual(next.fresh.map((e) => e.uid), ['3', '4']);
+  assert.strictEqual(next.seenAt, 130);
+  assert.deepStrictEqual(ST.newEvents([], null), { fresh: [], seenAt: 0 });
+  assert.deepStrictEqual(ST.newEvents(null, 50), { fresh: [], seenAt: 50 });
+});
+
+test('newEvents：一次积压超过 20 个只留最新的 20 个', () => {
+  const many = Array.from({ length: 50 }, (_, i) => ({ uid: String(i), status: 'done', at: 1000 + i, taskId: 't' }));
+  const r = ST.newEvents(many, 999);
+  assert.strictEqual(r.fresh.length, ST.MAX_BURST);
+  assert.strictEqual(r.fresh[0].uid, '30');
+  assert.strictEqual(r.seenAt, 1049);
+});
+
+test('curvePoint：u=0 在节点、u=1 在黑洞；truncate 超长加省略号', () => {
+  const n = { x: 120, y: 56 }, v = { x: 520, y: 220 };
+  assert.deepStrictEqual(ST.curvePoint(n, v, 0), [120, 56]);
+  assert.deepStrictEqual(ST.curvePoint(n, v, 1), [520, 220]);
+  assert.strictEqual(ST.truncate('@一二三四五六七八九十 的关注'), '@一二三四五六七八九十 …');
+  assert.strictEqual(ST.truncate('短'), '短');
+  assert.strictEqual(ST.truncate(null), '');
+});
+
+// ───────── 引擎（桩画布） ─────────
+
+function makeEnv(extra) {
+  const grad = { addColorStop() {} };
+  const calls = {};
+  const ctx = new Proxy({}, {
+    get: (t, k) => (k in t ? t[k] : (t[k] = (...a) => { calls[k] = (calls[k] || 0) + 1; return grad; })),
+    set: (t, k, v) => ((t[k] = v), true),
+  });
+  const listeners = {};
+  const removed = [];
+  const canvas = {
+    getContext: () => ctx,
+    getBoundingClientRect: () => ({ width: 1000, height: 440 }),
+    addEventListener(type, fn) { listeners[type] = fn; },
+    removeEventListener(type, fn) { removed.push(type); if (listeners[type] === fn) delete listeners[type]; },
+    style: {},
+  };
+  const frames = [];
+  let rafCalls = 0, cafCalls = 0, now = 0;
+  const opts = {
+    reducedMotion: false,
+    onPick() {},
+    raf: (cb) => { rafCalls++; frames.push(cb); return frames.length; },
+    caf: () => { cafCalls++; },
+    dpr: 1,
+    ...(extra || {}),
+  };
+  const stage = ST.createStage(canvas, opts);
+  // 逐个调用已排队的帧回调；每帧 1/60 秒
+  const tick = (n) => {
+    for (let i = 0; i < n; i++) {
+      const cb = frames.shift();
+      if (!cb) return;
+      now += 1000 / 60;
+      cb(now);
+    }
+  };
+  return { stage, canvas, ctx, calls, listeners, removed, frames, tick, get rafCalls() { return rafCalls; }, get cafCalls() { return cafCalls; } };
+}
+
+const ev = (uid, status, at, taskId) => ({ uid, status, at, taskId });
+
+test('createStage：空模型、没有任务、行里缺字段时 update 与逐帧绘制都不抛', () => {
+  const env = makeEnv({ dpr: 3 });
+  assert.doesNotThrow(() => {
+    env.stage.update(undefined);
+    env.stage.update(null);
+    env.stage.update({});
+    env.stage.update({ status: 'running', rows: [], events: [] });
+    env.stage.update({ status: 'running', rows: [{}, { id: 'x' }, null, { id: 'y', state: 'running', percent: 'abc', tone: 'pink' }], events: [null, {}, ev('1', 'done', 5, 'y')] });
+    env.stage.update({ status: 'running', rows: Array.from({ length: 9 }, (_, i) => row('t' + i, { state: i === 0 ? 'running' : 'waiting', pending: 80, resumable: 3 })), selectedId: 't2', events: [ev('2', 'failed', 9, 't0'), ev('3', 'done', 10, 't1')] });
+    env.tick(200);
+    env.stage.resize();
+    env.tick(5);
+  });
+  assert.ok(env.calls.clearRect > 0, '逐帧绘制确实画了');
+  // 设备像素比封顶 2：1000×440 的画布按 2000×880 渲染
+  assert.strictEqual(env.canvas.width, 2000);
+  assert.strictEqual(env.canvas.height, 880);
+  const v = env.stage.vortex();
+  assert.deepStrictEqual([v.x, v.y], [520, 220]);
+});
+
+test('createStage：reducedMotion 时 update 只同步画一帧，从不调用 raf', () => {
+  const env = makeEnv({ reducedMotion: true });
+  env.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], events: [ev('1', 'done', 10, 'a')] });
+  assert.strictEqual(env.calls.clearRect, 1, '第一次 update 同步画了一帧');
+  env.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], events: [ev('2', 'done', 20, 'a'), ev('1', 'done', 10, 'a')] });
+  assert.strictEqual(env.calls.clearRect, 2, '每次 update 再画一帧');
+  env.stage.resize();
+  assert.strictEqual(env.calls.clearRect, 3, 'resize 也只重画一帧');
+  assert.strictEqual(env.rafCalls, 0);
+  assert.strictEqual(env.stage._debug().particles, 0, '静止画面不发粒子（新事件也不发）');
+});
+
+test('createStage：新来的 done 事件生成实粒子，粒子总数不超过 MAX_PARTICLES；事件的 taskId 不在节点里时不发粒子', () => {
+  const env = makeEnv();
+  const rows = [row('a'), row('b')];
+  // 第一次：历史不回放
+  env.stage.update({ status: 'idle', rows, events: [ev('h1', 'done', 100, 'a'), ev('h2', 'failed', 90, 'b')] });
+  assert.deepStrictEqual(env.stage._debug(), { particles: 0, real: 0 });
+  // 新的 done / already / failed 各发一个；skipped 不发
+  env.stage.update({ status: 'idle', rows, events: [ev('4', 'skipped', 140, 'a'), ev('3', 'failed', 130, 'b'), ev('2', 'already', 120, 'a'), ev('1', 'done', 110, 'a')] });
+  assert.deepStrictEqual(env.stage._debug(), { particles: 3, real: 3 });
+  // 同一批数据再 update 一次不重复发
+  env.stage.update({ status: 'idle', rows, events: [ev('3', 'failed', 130, 'b'), ev('2', 'already', 120, 'a'), ev('1', 'done', 110, 'a')] });
+  assert.strictEqual(env.stage._debug().real, 3);
+  // taskId 不在节点里：不发
+  env.stage.update({ status: 'idle', rows, events: [ev('5', 'done', 150, 'zzz')] });
+  assert.strictEqual(env.stage._debug().real, 3);
+  // 不跑帧、持续灌入新事件：总数封顶
+  let at = 1000;
+  for (let k = 0; k < 30; k++) {
+    const batch = Array.from({ length: 20 }, () => ev(String(at), 'done', ++at, 'a'));
+    env.stage.update({ status: 'idle', rows, events: batch });
+  }
+  const d = env.stage._debug();
+  assert.strictEqual(d.particles, ST.MAX_PARTICLES);
+  assert.ok(d.real <= ST.MAX_PARTICLES);
+  // 粒子会飞完、被回收
+  env.tick(600);
+  assert.strictEqual(env.stage._debug().particles, 0);
+});
+
+test('createStage：状态不是 running 时不产生装饰粒子（跑 120 帧后 _debug().particles 仍为 0）', () => {
+  for (const status of ['paused', 'idle', undefined]) {
+    const env = makeEnv();
+    env.stage.update({ status, rows: [row('a', { state: 'running' }), row('b')], events: [] });
+    env.tick(120);
+    assert.strictEqual(env.stage._debug().particles, 0, String(status));
+  }
+  // running 但没有 state==='running' 的节点：也不发
+  const none = makeEnv();
+  none.stage.update({ status: 'running', rows: [row('a'), row('b', { state: 'paused' })], events: [] });
+  none.tick(120);
+  assert.strictEqual(none.stage._debug().particles, 0);
+  // 对照：running 且有在跑的节点 → 有装饰粒子，且都不是实粒子
+  const on = makeEnv();
+  on.stage.update({ status: 'running', rows: [row('a'), row('b', { state: 'running' })], events: [] });
+  on.tick(120);
+  const d = on.stage._debug();
+  assert.ok(d.particles > 0, '运行中会发装饰粒子');
+  assert.strictEqual(d.real, 0);
+});
+
+test('createStage：点击落在节点半径 26px 内 → onPick(该任务 id)；落在空白处不调用', () => {
+  const picked = [];
+  const env = makeEnv({ onPick: (id) => picked.push(id) });
+  // 两个节点：(120, 56) 与 (120, 384)
+  env.stage.update({ status: 'idle', rows: [row('a'), row('b')], events: [] });
+  const click = env.listeners.click;
+  assert.strictEqual(typeof click, 'function');
+  click({ clientX: 120 + 25, clientY: 56 });
+  click({ clientX: 120, clientY: 384 - 18 });
+  assert.deepStrictEqual(picked, ['a', 'b']);
+  click({ clientX: 600, clientY: 20 });
+  click({ clientX: 120 + 30, clientY: 56 });
+  click({ clientX: 120, clientY: 220 });
+  assert.deepStrictEqual(picked, ['a', 'b']);
+});
+
+test('createStage：destroy 之后不再调用 raf，再 update 不抛', () => {
+  const env = makeEnv();
+  env.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], events: [] });
+  env.tick(3);
+  assert.ok(env.rafCalls > 0);
+  const stale = env.frames.slice();
+  env.stage.destroy();
+  assert.ok(env.cafCalls >= 1, '取消了挂着的帧');
+  assert.ok(env.removed.includes('click'), '解绑了点击');
+  const before = env.rafCalls;
+  for (const cb of stale) cb(99999); // 已排队的旧回调被调用也不再续帧
+  assert.doesNotThrow(() => {
+    env.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], events: [ev('1', 'done', 5, 'a')] });
+    env.stage.resize();
+    env.stage.destroy();
+  });
+  assert.strictEqual(env.rafCalls, before);
+});
