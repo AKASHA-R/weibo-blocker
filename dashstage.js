@@ -99,7 +99,7 @@
     let seenAt = null;
     const parts = [], pulses = [];
     let clock = 0, decorAcc = 0, last = null, rafId = null, destroyed = false;
-    let arrivals = 0, absorbed = 0; // 仅供 _debug：进洞光环次数、进洞粒子总数
+    let rings = 0, bounces = 0, absorbed = 0; // 仅供 _debug：进洞光环数、失败折返红圈数（都在 pulse() 里计）、进洞粒子总数
 
     function measure() {
       const r = canvas.getBoundingClientRect();
@@ -129,6 +129,7 @@
     }
 
     function pulse(p) {
+      if (p.red) bounces++; else rings++;
       if (pulses.length >= MAX_PULSES) pulses.shift();
       pulses.push(p);
     }
@@ -179,7 +180,7 @@
         if (p.spiral) {
           p.a += dt * (5 + 60 / (p.r + 8)); p.r -= dt * 95;
           x = vx + Math.cos(p.a) * p.r; y = vy + Math.sin(p.a) * p.r * 0.92;
-          if (p.r <= 6) { parts.splice(i, 1); absorbed++; if (p.real) { arrivals++; pulse({ r: 80, a: 1 }); } continue; }
+          if (p.r <= 6) { parts.splice(i, 1); absorbed++; if (p.real) pulse({ r: 80, a: 1 }); continue; }
         } else {
           p.u += dt * p.sp * (p.back ? -1.3 : 1);
           [x, y] = curvePoint(p.n, v, Math.max(0, p.u));
@@ -318,12 +319,16 @@
     function onClick(e) { const n = hit(e); if (n && typeof o.onPick === 'function') o.onPick(n.id); }
     function onMove(e) { if (canvas.style) canvas.style.cursor = hit(e) ? 'pointer' : ''; }
 
-    // 换账号等场合：丢掉所有粒子（含还在排队的实粒子）与光环，下一次 update 按第一次处理（不回放历史）。
-    // 不停帧循环；destroy 之后调用也安全。
+    // 换账号等场合：丢掉所有粒子（含还在排队的实粒子）与光环，以及当前模型与节点（下一次 update 之前画空场、
+    // 不发装饰粒子、点不中旧节点）；下一次 update 按第一次处理（不回放历史）。不停帧循环；destroy 之后调用也安全。
     function reset() {
       parts.length = 0; pulses.length = 0;
       decorAcc = 0;
       seenAt = null;
+      model = { status: 'idle', rows: [], selectedId: null, events: [] };
+      hasModel = false;
+      nodes = []; more = 0;
+      if (canvas.style) canvas.style.cursor = '';
     }
 
     function destroy() {
@@ -352,7 +357,8 @@
         real: parts.filter((p) => p.real).length,
         list: parts.map((p) => ({ from: p.from, real: p.real, bad: p.bad })),
         pulses: pulses.length,
-        arrivals,
+        rings,
+        bounces,
         absorbed,
       }),
     };

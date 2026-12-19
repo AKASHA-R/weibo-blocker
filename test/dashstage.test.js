@@ -187,20 +187,33 @@ test('createStage：状态不是 running 时不产生装饰粒子（跑 120 帧�
   assert.ok(d.list.every((p) => p.from === 'b' && p.real === false && p.bad === false), JSON.stringify(d.list.slice(0, 3)));
 });
 
-test('createStage：装饰粒子进洞不炸光环；实粒子进洞恰好炸一圈', () => {
+test('createStage：装饰粒子进洞不炸光环；实粒子进洞恰好炸一圈；失败折返不算进洞光环', () => {
   const env = makeEnv();
   const rows = [row('a', { state: 'running' })];
   env.stage.update({ status: 'running', rows, events: [] });
   env.tick(360); // 6 秒：最早发出的装饰粒子早已进洞
   const d1 = env.stage._debug();
   assert.ok(d1.absorbed > 0, '确有装饰粒子飞完进洞');
-  assert.strictEqual(d1.arrivals, 0, '装饰粒子不触发进洞光环');
-  // 停发装饰粒子，再来一个真实结果
+  // rings 在 pulse() 里按「进洞光环」计数：装饰粒子一个都不能炸，场上也不能有任何光环
+  assert.strictEqual(d1.rings, 0, '装饰粒子不触发进洞光环');
+  assert.strictEqual(d1.pulses, 0, '场上没有任何光环');
+  // 停发装饰粒子，再来一个真实的 done：恰好一圈
   env.stage.update({ status: 'idle', rows, events: [ev('1', 'done', 10, 'a')] });
   env.tick(600);
   const d2 = env.stage._debug();
   assert.strictEqual(d2.particles, 0);
-  assert.strictEqual(d2.arrivals, 1, '一个实粒子进洞 = 一圈光环');
+  assert.strictEqual(d2.rings, 1, '一个实粒子进洞 = 一圈光环');
+  // already 同样恰好一圈
+  env.stage.update({ status: 'idle', rows, events: [ev('2', 'already', 20, 'a')] });
+  env.tick(600);
+  assert.strictEqual(env.stage._debug().rings, 2);
+  // failed：中途折返炸红圈（bounces），不进洞、不算进洞光环
+  env.stage.update({ status: 'idle', rows, events: [ev('3', 'failed', 30, 'a')] });
+  env.tick(600);
+  const d3 = env.stage._debug();
+  assert.strictEqual(d3.particles, 0);
+  assert.strictEqual(d3.bounces, 1, '失败粒子确实折返了');
+  assert.strictEqual(d3.rings, 2, '折返不增加进洞光环');
 });
 
 test('createStage：reset() 清空粒子并让下一次 update 视为第一次（换账号不回放历史）', () => {
@@ -216,7 +229,7 @@ test('createStage：reset() 清空粒子并让下一次 update 视为第一次�
   // reset 不永久停掉帧循环：之后照常逐帧飞完
   env.tick(600);
   assert.strictEqual(env.stage._debug().particles, 0);
-  assert.strictEqual(env.stage._debug().arrivals, 1);
+  assert.strictEqual(env.stage._debug().rings, 1);
 
   // (b) reset 丢掉还在排队（错开发射）的实粒子，以及装饰粒子与光环
   const q = makeEnv();
@@ -225,13 +238,13 @@ test('createStage：reset() 清空粒子并让下一次 update 视为第一次�
   q.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], events: Array.from({ length: 20 }, (_, i) => ev('q' + i, 'done', 10 + i, 'a')) });
   q.tick(1);
   assert.ok(q.stage._debug().real === 20);
-  const before = q.stage._debug().arrivals;
+  const before = q.stage._debug().rings;
   q.stage.reset();
   assert.deepStrictEqual(counts(q.stage._debug()), { particles: 0, real: 0 });
   assert.strictEqual(q.stage._debug().pulses, 0);
   q.stage.update({ status: 'idle', rows: [row('a')], events: [] });
   q.tick(600);
-  assert.strictEqual(q.stage._debug().arrivals, before, '排队的实粒子没有在 reset 之后冒出来');
+  assert.strictEqual(q.stage._debug().rings, before, '排队的实粒子没有在 reset 之后冒出来');
 
   // (c) reducedMotion：reset 后 update 仍不调度帧
   const r = makeEnv({ reducedMotion: true });
@@ -239,6 +252,25 @@ test('createStage：reset() 清空粒子并让下一次 update 视为第一次�
   r.stage.reset();
   r.stage.update({ status: 'running', rows: [row('a')], events: [ev('1', 'done', 5, 'a')] });
   assert.strictEqual(r.rafCalls, 0);
+
+  // (d) reset 同时丢掉当前模型与节点：下一次 update 之前画的是空场——不发装饰粒子、点不中旧账号的节点
+  const picked = [];
+  const e2 = makeEnv({ onPick: (id) => picked.push(id) });
+  e2.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], selectedId: 'a', events: [] });
+  e2.tick(30);
+  e2.listeners.click({ clientX: 120, clientY: 220 });
+  assert.deepStrictEqual(picked, ['a'], '对照：reset 前点得中');
+  e2.stage.reset();
+  e2.tick(120);
+  assert.deepStrictEqual(counts(e2.stage._debug()), { particles: 0, real: 0 });
+  e2.listeners.click({ clientX: 120, clientY: 220 });
+  assert.deepStrictEqual(picked, ['a'], 'reset 后旧节点点不中');
+  // reset 与下一次 update 之间来一次 resize：也不能按旧模型把旧节点重新排出来
+  e2.stage.resize();
+  e2.tick(120);
+  assert.deepStrictEqual(counts(e2.stage._debug()), { particles: 0, real: 0 });
+  e2.listeners.click({ clientX: 120, clientY: 220 });
+  assert.deepStrictEqual(picked, ['a'], 'reset + resize 后旧节点仍点不中');
 
   // destroy 之后 reset 安全
   env.stage.destroy();
