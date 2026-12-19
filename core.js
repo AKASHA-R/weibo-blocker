@@ -25,8 +25,10 @@
   };
   // 抓列表 GET 的节奏（A.6.4：单线程约 300 次 GET / 5 分钟就会 418）。
   const FETCH_PACING = { concurrency: 3, minIntervalMs: 250 };
-  // 418 冷却（A.6.4：限流后 60s、120s 仍 418，182s 恢复）。
-  const COOLDOWN = { baseMs: 60000, maxCooldowns: 3 };
+  // 418 冷却，按 docs/observations.md A.6.4 实测校准：限流开始后第 60s、120s 仍 418，第 182s 恢复 200。
+  // 故首次冷却直接 180s（旧值 60s 必然再撞一次 418、白白多算一轮冷却），指数退避 180s→360s，
+  // 最多连续 2 次，最坏约 9 分钟后放弃（返回已抓部分 / 计失败）。
+  const COOLDOWN = { baseMs: 180000, maxCooldowns: 2 };
 
   // 平台限流（HTTP 418，A.6.4）。throttle 据 code 识别并冷却重试。
   class RateLimitedError extends Error {
