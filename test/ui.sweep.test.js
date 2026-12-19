@@ -419,3 +419,329 @@ test('帖子来源偶发错误（未连续达阈值）：继续抓后续帖子',
   assert.match(log.last, /第 1 条帖子（mid 7000）抓取失败：网络断开/);
   assert.match(log.last, /第 4 条帖子（mid 7003）抓取失败/);
 });
+
+// ── 一键抓取续抓（docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md §5.5「来源状态怎么记」）──
+// 续抓记录归后台所有，内容脚本只经 WB.sweepCall 发 {type:'wb-sweep'} 消息；这里用 _setDeps 换桩记下每条消息。
+
+test('buildSweepRecord：来源顺序为关注 + 有赞帖子，带 likes / mblogid / friendsCount / path', () => {
+  const r = ui.buildSweepRecord(TARGET, [post('5001', 1570, true), post('5002', 340)], '/u/8100000004');
+  assert.deepStrictEqual(r.sources, [
+    { key: 'follows', kind: 'follows' },
+    { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'B5001', likes: 1570 },
+    { key: 'likers:5002', kind: 'likers', mid: '5002', mblogid: 'B5002', likes: 340 }]);
+  assert.deepStrictEqual([r.targetUid, r.targetName, r.friendsCount, r.paths], ['8100000004', '示例博主丙', 560, ['/u/8100000004']]);
+});
+
+test('sweepMarks：按顺序判 done，error 恒出 error，没抓完整的不出', () => {
+  const att = [{ key: 'follows', complete: true, error: false }, { key: 'likers:1', complete: false, error: true },
+    { key: 'likers:2', complete: true, error: false }, { key: 'likers:3', complete: false, error: false }];
+  assert.deepStrictEqual(ui.sweepMarks(att, 3),
+    [{ key: 'follows', result: 'done' }, { key: 'likers:1', result: 'error' }, { key: 'likers:2', result: 'done' }]);
+  // 入队停在第 2 组（非 error 来源里的第 2 个，即 likers:2）之前：只有关注算 done
+  assert.deepStrictEqual(ui.sweepMarks(att, 1), [{ key: 'follows', result: 'done' }, { key: 'likers:1', result: 'error' }]);
+  assert.deepStrictEqual(ui.sweepMarks(att, 0), [{ key: 'likers:1', result: 'error' }]);
+  assert.deepStrictEqual(ui.sweepMarks([], 0), []);
+});
+
+const recOf = (targetUid, paths, statuses, extra) => ({
+  v: 1, targetUid, targetName: 'x', friendsCount: 10, paths, createdAt: 1, updatedAt: 1,
+  sources: statuses.map((st, i) => (i === 0
+    ? { key: 'follows', kind: 'follows', status: st, fails: 0 }
+    : { key: 'likers:' + i, kind: 'likers', mid: String(i), mblogid: 'B' + i, likes: 5, status: st, fails: 0 })),
+  ...extra,
+});
+
+test('findSweepRecord：uid 主页按 uid；昵称 / 个性域名主页按路径；全部完成或没有记录 → null', () => {
+  const a = recOf('8100000004', ['/n/示例号'], ['done', 'pending']);
+  const b = recOf('777777777', ['/p/custom1', '/777777777'], ['pending']);
+  const done = recOf('888888888', ['/n/完成了'], ['done', 'given-up']);
+  const records = { 8100000004: a, 777777777: b, 888888888: done };
+  // uid 主页按 uid 匹配，与记录里的路径无关
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'uid', value: '8100000004' }, '/u/8100000004'), a);
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'uid', value: '777777777' }, '/777777777'), b);
+  // uid 主页不按路径匹配：路径在别人记录的 paths 里也不算
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'uid', value: '123456789' }, '/777777777'), null);
+  // 昵称 / 个性域名主页按 paths
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'name', value: '示例号' }, '/n/示例号'), a);
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'custom', value: 'custom1' }, '/p/custom1'), b);
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'name', value: '别人' }, '/n/别人'), null);
+  // 全部来源 done / given-up：不算未完成
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'uid', value: '888888888' }, '/u/888888888'), null);
+  assert.strictEqual(ui.findSweepRecord(records, { kind: 'name', value: '完成了' }, '/n/完成了'), null);
+  // 没有记录
+  assert.strictEqual(ui.findSweepRecord({}, { kind: 'uid', value: '8100000004' }, '/u/8100000004'), null);
+  assert.strictEqual(ui.findSweepRecord(undefined, { kind: 'uid', value: '8100000004' }, '/u/8100000004'), null);
+});
+
+test('sweepCall：消息形状；lastError / 无回复 / 回复带 error 都 reject', async () => {
+  const prev = global.chrome;
+  const sent = [];
+  const withRuntime = (reply, lastError) => {
+    const rt = { lastError: undefined, sendMessage: (msg, cb) => { sent.push(msg); rt.lastError = lastError; cb(reply); rt.lastError = undefined; } };
+    global.chrome = { runtime: rt };
+  };
+  try {
+    withRuntime({ ok: true, finished: false });
+    assert.deepStrictEqual(await ui.sweepCall('mark', { myUid: '100', targetUid: '8100000004', updates: [] }), { ok: true, finished: false });
+    assert.deepStrictEqual(sent[0], { type: 'wb-sweep', op: 'mark', myUid: '100', targetUid: '8100000004', updates: [] });
+    withRuntime(undefined, { message: '扩展已重载' });
+    await assert.rejects(ui.sweepCall('get', { myUid: '100' }), /扩展已重载/);
+    withRuntime(undefined);
+    await assert.rejects(ui.sweepCall('get', { myUid: '100' }), /无回复/);
+    withRuntime({ error: 'bad uid' });
+    await assert.rejects(ui.sweepCall('get', { myUid: '100' }), /bad uid/);
+    delete global.chrome;
+    await assert.rejects(ui.sweepCall('get', { myUid: '100' }), /后台不可用/);
+  } finally {
+    if (prev === undefined) delete global.chrome; else global.chrome = prev;
+  }
+});
+
+// 续抓流程的跑法：默认经 runProfileSweep；opts.entry 时经 runProfileSweepEntry（含解析目标 / 问 N）
+async function runSweepR(extra, opts = {}) {
+  const log = { calls: [], modal: [], scan: [], paginate: [], likers: [], msgs: [], confirms: [], prompts: [], sweep: [], warns: [] };
+  const restore = ui._setDeps(sweepDeps(log, {
+    sweepCall: async (op, args) => { log.sweep.push({ op, args, afterConfirms: log.confirms.length }); return { ok: true }; },
+    warn: (...a) => log.warns.push(a),
+    resolveTargetUser: async () => opts.target || TARGET,
+    ...extra,
+  }));
+  const prev = { c: global.confirm, p: global.prompt, l: global.location };
+  global.confirm = (t) => { log.confirms.push(t); return opts.confirm !== undefined ? opts.confirm : true; };
+  global.prompt = (t) => { log.prompts.push(t); return opts.prompt !== undefined ? opts.prompt : '50'; };
+  global.location = { pathname: opts.pathname || '/u/8100000004' };
+  const sink = { set: (t) => log.msgs.push(t) };
+  const stop = opts.shouldStop || (() => false);
+  try {
+    if (opts.entry) await ui.runProfileSweepEntry('100', sink, stop, undefined, opts.sweepOpts);
+    else await ui.runProfileSweep(opts.target || TARGET, '100', sink, stop, opts.n || 50, opts.sweepOpts);
+  } finally {
+    restore();
+    for (const [k, g] of [['c', 'confirm'], ['p', 'prompt'], ['l', 'location']]) {
+      if (prev[k] === undefined) delete global[g]; else global[g] = prev[k];
+    }
+  }
+  log.last = log.msgs[log.msgs.length - 1];
+  log.ops = log.sweep.map((s) => s.op);
+  log.marks = log.sweep.filter((s) => s.op === 'mark').map((s) => s.args.updates);
+  return log;
+}
+const done = (key) => ({ key, result: 'done' });
+
+test('普通流程：确认后发 begin；全部抓完并入队后 mark 全部 done', async () => {
+  const log = await runSweepR();
+  assert.deepStrictEqual(log.ops, ['begin', 'mark'], log.msgs.join('\n'));
+  const [begin, mark] = log.sweep;
+  assert.strictEqual(begin.afterConfirms, 1, 'begin 必须在用户点确定之后');
+  assert.strictEqual(begin.args.myUid, '100');
+  assert.deepStrictEqual(begin.args.record, ui.buildSweepRecord(TARGET, [post('5001', 1570, true), post('5002', 340, true)], '/u/8100000004'));
+  assert.deepStrictEqual(mark.args, { myUid: '100', targetUid: '8100000004', updates: [done('follows'), done('likers:5001'), done('likers:5002')] });
+  assert.strictEqual(log.calls.length, 3);
+  assert.deepStrictEqual(log.warns, []);
+});
+
+test('中途限流：被限流的那个来源与之后没抓的来源不出现在 mark 里', async () => {
+  const log = await runSweepR({
+    scanRecentPosts: threePosts,
+    fetchPostLikers: async (mid) => fetchedOf(['l' + mid], {}, mid === '5002' ? { endReason: 'ratelimited', total: null } : {}),
+  });
+  assert.match(log.last, /第 3 条起未抓/);
+  assert.deepStrictEqual(log.ops, ['begin', 'mark']);
+  assert.deepStrictEqual(log.marks, [[done('follows'), done('likers:5001')]]);
+
+  // 冷却预算截掉的来源（没尝试）同样不出现；冷却后恢复的来源算抓完整
+  const asked = [];
+  const log2 = await runSweepR({ createThrottle: fastThrottle, scanRecentPosts: threePosts, fetchPostLikers: likersWith418(['5001', '5002'], asked) });
+  assert.deepStrictEqual(asked, ['5001', '5002']);
+  assert.deepStrictEqual(log2.marks, [[done('follows'), done('likers:5001'), done('likers:5002')]]);
+
+  // 关注就限流：关注不 done，帖子一条没抓 → 没有可记的，不发 mark
+  const log3 = await runSweepR({ paginate: async () => fetchedOf(['x1'], {}, { endReason: 'ratelimited', total: null }) });
+  assert.deepStrictEqual(log3.ops, ['begin']);
+});
+
+test('关注接口报错：mark 里关注是 error，帖子是 done', async () => {
+  const log = await runSweepR({ paginate: async () => { throw new Error('仅粉丝可见'); } });
+  assert.deepStrictEqual(log.marks, [[{ key: 'follows', result: 'error' }, done('likers:5001'), done('likers:5002')]]);
+  assert.match(log.last, /关注抓取失败：仅粉丝可见/);
+});
+
+test('审核取消 / 估算确认取消 / 中断：有 begin（取消估算时连 begin 都没有），没有 mark', async () => {
+  const cancelReview = await runSweepR({ showBlockReviewModal: async () => ({ confirmed: false, ids: [] }) });
+  assert.strictEqual(cancelReview.last, '已取消');
+  assert.deepStrictEqual(cancelReview.ops, ['begin']);
+
+  const cancelConfirm = await runSweepR({}, { confirm: false });
+  assert.strictEqual(cancelConfirm.last, '已取消');
+  assert.deepStrictEqual(cancelConfirm.ops, []);
+
+  const stopped = await runSweepR({ fetchPostLikers: async (mid) => fetchedOf(['l' + mid], {}, mid === '5002' ? { endReason: 'stopped' } : {}) });
+  assert.match(stopped.last, /已中断.*未加入队列/);
+  assert.deepStrictEqual(stopped.ops, ['begin']);
+
+  // 抓完后、读已拉黑缓存期间中断
+  let s = false;
+  const stoppedLate = await runSweepR({ getBlockedCache: async () => { s = true; return new Set(); } }, { shouldStop: () => s });
+  assert.match(stoppedLate.last, /已中断.*未加入队列/);
+  assert.deepStrictEqual(stoppedLate.ops, ['begin']);
+
+  // 关注抛错后用户中断（抛错的来源也不记 error）
+  let s2 = false;
+  const stoppedErr = await runSweepR({ paginate: async () => { s2 = true; throw new Error('网络断开'); } }, { shouldStop: () => s2 });
+  assert.match(stoppedErr.last, /已中断.*未加入队列/);
+  assert.deepStrictEqual(stoppedErr.ops, ['begin']);
+});
+
+test('没有需要拉黑的对象：抓完整的来源照样 mark done', async () => {
+  const log = await runSweepR({
+    paginate: async () => fetchedOf(['w1', 'b1']),
+    fetchPostLikers: async (mid) => fetchedOf(['w1'], {}, mid === '5002' ? { endReason: 'ratelimited', total: null } : {}),
+  });
+  assert.match(log.last, /没有需要拉黑的对象/);
+  assert.strictEqual(log.modal.length, 0);
+  assert.strictEqual(log.calls.length, 0);
+  // 5002 被限流截断，不算抓完整
+  assert.deepStrictEqual(log.marks, [[done('follows'), done('likers:5001')]]);
+});
+
+test('分组入队第 2 组抛错：只有第 1 组的来源 mark done', async () => {
+  const failOn = (n) => {
+    let i = 0;
+    return async (op, args) => { if (++i === n) throw new Error('后台不可达'); return { added: args.entries.length, dupes: 0, state: { status: 'running' } }; };
+  };
+  const log = await runSweepR({ queueCall: failOn(2) });
+  assert.match(log.last, /入队中途失败/);
+  assert.deepStrictEqual(log.marks, [[done('follows')]]);
+
+  // 审核里被移空而跳过的组算已走完：关注组被移空，5001 入队成功，5002 抛错 → 关注、5001 done
+  const log2 = await runSweepR({
+    queueCall: failOn(2),
+    showBlockReviewModal: async (list) => ({ confirmed: true, ids: list.map((c) => c.uid).filter((u) => u !== 'x1') }),
+  });
+  assert.match(log2.last, /入队中途失败/);
+  assert.deepStrictEqual(log2.marks, [[done('follows'), done('likers:5001')]]);
+
+  // 关注抛错（不成组）：组序号只数成功抓到的来源 → 5001 组成功、5002 组抛错 → 关注 error、5001 done
+  const log3 = await runSweepR({ queueCall: failOn(2), paginate: async () => { throw new Error('仅粉丝可见'); } });
+  assert.match(log3.last, /入队中途失败/);
+  assert.deepStrictEqual(log3.marks, [[{ key: 'follows', result: 'error' }, done('likers:5001')]]);
+});
+
+const RESUME = {
+  v: 1, targetUid: '8100000004', targetName: '示例博主丙', friendsCount: 560, paths: ['/u/8100000004'],
+  createdAt: 1, updatedAt: 2,
+  sources: [
+    { key: 'follows', kind: 'follows', status: 'done', fails: 0 },
+    { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'B5001', likes: 1570, status: 'pending', fails: 0 },
+    { key: 'likers:5009', kind: 'likers', mid: '5009', mblogid: 'B5009', likes: 99, status: 'given-up', fails: 2 },
+    { key: 'likers:5002', kind: 'likers', mid: '5002', mblogid: 'B5002', likes: 340, status: 'pending', fails: 1 },
+  ],
+};
+
+test('续抓：不问 N、不扫描、不 begin；只抓 pending 的来源；确认框文案含剩余条数与预计人数', async () => {
+  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME } });
+  assert.deepStrictEqual(log.prompts, []);
+  assert.deepStrictEqual(log.scan, []);
+  assert.deepStrictEqual(log.paginate, []);
+  assert.deepStrictEqual(log.likers.map((l) => l.mid), ['5001', '5002']);
+  assert.deepStrictEqual(log.confirms, ['上次没抓完：还剩 2 条帖子，预计最多约 400 人。继续抓取？']);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.kind), ['likers', 'likers']);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.postId), ['B5001', 'B5002']);
+  assert.deepStrictEqual(log.ops, ['mark']);
+  assert.deepStrictEqual(log.sweep[0].args, { myUid: '100', targetUid: '8100000004', updates: [done('likers:5001'), done('likers:5002')] });
+  assert.match(log.last, /已加入队列 2 人/);
+
+  // 直接调 runProfileSweep 带 resume 同样不扫描；再次被限流就只记抓完整的
+  const log2 = await runSweepR({
+    fetchPostLikers: async (mid) => fetchedOf(['l' + mid], {}, mid === '5002' ? { endReason: 'ratelimited', total: null } : {}),
+  }, { sweepOpts: { resume: RESUME } });
+  assert.deepStrictEqual(log2.scan, []);
+  assert.deepStrictEqual(log2.marks, [[done('likers:5001')]]);
+
+  // 续抓确认框取消：不抓、不记
+  const log3 = await runSweepR({}, { entry: true, confirm: false, sweepOpts: { resume: RESUME } });
+  assert.strictEqual(log3.last, '已取消');
+  assert.deepStrictEqual([log3.likers, log3.paginate, log3.ops], [[], [], []]);
+});
+
+test('续抓：记录的 targetUid 与解析出的目标不一致 → 当作没有记录，走普通流程（问 N、扫描、begin）', async () => {
+  for (const resume of [{ ...RESUME, targetUid: '999999999' },
+    // 记录里已没有 pending 来源：同样当作没有记录
+    { ...RESUME, sources: RESUME.sources.map((s) => ({ ...s, status: s.status === 'pending' ? 'done' : s.status })) }]) {
+    const log = await runSweepR({}, { entry: true, sweepOpts: { resume } });
+    assert.strictEqual(log.prompts.length, 1);
+    assert.deepStrictEqual(log.scan, [{ uid: '8100000004', n: 50 }]);
+    assert.match(log.confirms[0], /^@示例博主丙：关注约 200 人/);
+    assert.deepStrictEqual(log.ops, ['begin', 'mark']);
+    assert.deepStrictEqual(log.paginate, ['8100000004']);
+    assert.deepStrictEqual(log.sweep[0].args.record.sources.map((s) => s.key), ['follows', 'likers:5001', 'likers:5002']);
+  }
+  // 直接调 runProfileSweep 也再核一次目标：不一致就走普通流程
+  const log2 = await runSweepR({}, { sweepOpts: { resume: { ...RESUME, targetUid: '999999999' } } });
+  assert.strictEqual(log2.scan.length, 1);
+  assert.deepStrictEqual(log2.ops, ['begin', 'mark']);
+});
+
+test('续抓：只剩关注 / 关注 + 帖子 两种确认文案逐字一致', async () => {
+  const onlyFollows = { ...RESUME, friendsCount: 50,
+    sources: RESUME.sources.map((s) => ({ ...s, status: s.kind === 'follows' ? 'pending' : 'done' })) };
+  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: onlyFollows } });
+  assert.deepStrictEqual(log.confirms, ['上次没抓完：还剩关注，预计最多约 50 人。继续抓取？']);
+  assert.deepStrictEqual(log.paginate, ['8100000004']);
+  assert.deepStrictEqual(log.likers, []);
+  assert.deepStrictEqual(log.marks, [[done('follows')]]);
+
+  // 关注数未知 → 按 200 估；关注数超过 200 → 封顶 200
+  for (const friendsCount of [null, 560]) {
+    const l = await runSweepR({}, { entry: true, sweepOpts: { resume: { ...onlyFollows, friendsCount } } });
+    assert.deepStrictEqual(l.confirms, ['上次没抓完：还剩关注，预计最多约 200 人。继续抓取？']);
+  }
+
+  const both = { ...RESUME, friendsCount: 50, sources: [
+    { key: 'follows', kind: 'follows', status: 'pending', fails: 1 },
+    { key: 'likers:5002', kind: 'likers', mid: '5002', mblogid: 'B5002', likes: 30, status: 'pending', fails: 0 },
+    { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'B5001', likes: 1570, status: 'done', fails: 0 },
+  ] };
+  const log2 = await runSweepR({}, { entry: true, sweepOpts: { resume: both } });
+  assert.deepStrictEqual(log2.confirms, ['上次没抓完：还剩关注、1 条帖子，预计最多约 80 人。继续抓取？']);
+  // 顺序与记录一致：关注在前
+  assert.deepStrictEqual(log2.paginate, ['8100000004']);
+  assert.deepStrictEqual(log2.likers.map((l) => l.mid), ['5002']);
+  assert.deepStrictEqual(log2.calls.map((c) => c.args.task.kind), ['follows', 'likers']);
+});
+
+test('sweepCall 全部 reject：一键抓取照常走完、入队消息不变、状态行不含续抓相关报错', async () => {
+  const reject = async () => { throw new Error('扩展后台不可用'); };
+  for (const opts of [{}, { entry: true, sweepOpts: { resume: RESUME } }]) {
+    const ok = await runSweepR({}, opts);
+    const missing = await runSweepR({ sweepCall: undefined }, opts);   // 浏览器外 / 旧页面没有 sweepCall
+    const rejected = await runSweepR({ sweepCall: reject }, opts);
+    for (const l of [missing, rejected]) {
+      assert.deepStrictEqual(l.msgs, ok.msgs);
+      assert.deepStrictEqual(l.calls, ok.calls);
+      assert.deepStrictEqual(l.modal.length, 1);
+      assert.ok(!l.msgs.some((m) => /续抓|wb-sweep|扩展后台/.test(m)), l.msgs.join('\n'));
+    }
+    // 失败只告警：每次调用一条（ok 那一跑确实发了续抓消息，比较才有意义）
+    assert.ok(ok.ops.length > 0);
+    assert.strictEqual(rejected.warns.length, ok.ops.length);
+    assert.match(ok.last, /已加入队列/);
+  }
+});
+
+test('续抓的帖子来源 title / subject 与普通流程同口径（同一条微博归同一个看板任务）', async () => {
+  const tasklog = require('../tasklog.js');
+  const normal = await runSweepR();
+  const resumed = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME } });
+  assert.deepStrictEqual(resumed.scan, [], '应走续抓（不扫描）');
+  const n5001 = normal.calls.find((c) => c.args.task.postId === 'B5001').args;
+  const r5001 = resumed.calls.find((c) => c.args.task.postId === 'B5001').args;
+  assert.strictEqual(r5001.source, n5001.source);
+  assert.deepStrictEqual(r5001.task, n5001.task);
+  assert.strictEqual(tasklog.taskIdFor(r5001.task, 'x'), 'likers:B5001');
+  // 续抓剩关注时，关注组同样同口径
+  const onlyFollows = { ...RESUME, sources: RESUME.sources.map((s) => ({ ...s, status: s.kind === 'follows' ? 'pending' : 'done' })) };
+  const rf = (await runSweepR({}, { entry: true, sweepOpts: { resume: onlyFollows } })).calls[0].args;
+  assert.strictEqual(rf.source, normal.calls[0].args.source);
+  assert.deepStrictEqual(rf.task, normal.calls[0].args.task);
+});
