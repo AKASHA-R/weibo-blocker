@@ -34,8 +34,10 @@
     ['cleared', '已清空未拉'], ['skipped', '跳过'], ['dup', '已在其他任务'],
   ];
 
-  // 实时流水 / 速度只看这几种结果；速度只算拉黑成功的两种
-  const EVENT_STATUS = new Set(['done', 'already', 'failed', 'skipped']);
+  // 实时流水 / 速度只看这几种结果；速度只算拉黑成功的两种。
+  // gone（账号不存在，2026-12-19 合入 main）照 main 的口径算「跳过」的一种：进流水，主视觉不发粒子（dashstage 只认 done/already/failed）
+  const EVENT_STATUS = new Set(['done', 'already', 'failed', 'skipped', 'gone']);
+  const SKIPPED_STATUS = new Set(['skipped', 'gone']);   // 跳过 = 我关注的 + 账号不存在（同 _taskRow 的 skipped、_matches 的「跳过」筛选）
   const BLOCKED_STATUS = new Set(['done', 'already']);
   const FEED_LIMIT = 8;
   const RATE_MINUTES = 30;
@@ -368,7 +370,7 @@
     return out;
   }
 
-  // 实时流水：最近的 done/already/failed/skipped（at > 0），按 at 降序、同 at 保持遍历顺序，截到 limit 条。
+  // 实时流水：最近的 done/already/failed/skipped/gone（at > 0），按 at 降序、同 at 保持遍历顺序，截到 limit 条。
   // now 为有限数时排除 at > now 的记录（时钟回拨等造成的未来时间不能进流水：主视觉按见过的最大 at 判「新结果」，
   // 一条未来时间会让之后所有真实结果都不发粒子）；at === now 保留。不给 now 时不过滤。先过滤再排序截断。
   function recentEvents(peopleByTask, limit, now) {
@@ -387,13 +389,13 @@
     return out.slice(0, n);
   }
 
-  // 今天（本地零点起）被跳过（我关注的）的人数，按 uid 去重
+  // 今天（本地零点起）被跳过（我关注的 / 账号不存在）的人数，按 uid 去重
   function todaySkipped(peopleByTask, now) {
     const t0 = todayStart(_nowOf(now));
     const t1 = _tomorrowStart(t0);
     const seen = new Set();
     _eachPerson(peopleByTask, (taskId, uid, rec) => {
-      if (rec.status !== 'skipped') return;
+      if (!SKIPPED_STATUS.has(rec.status)) return;
       const at = _posNum(rec.at);
       if (at >= t0 && at < t1) seen.add(uid);
     });

@@ -173,7 +173,7 @@
   // 分段条配色（顺序与文案由 dashview.segments 决定）
   const SEG_COLOR = { blocked: '#2F5BEA', pending: '#C9D4F8', failed: '#D64545', unverified: '#E8A93A',
     cleared: '#F1C46A', skipped: '#D8DBE2', dup: '#B9C0CC' };
-  const FEED_CLASS = { done: 'ok', already: 'ok', failed: 'bad', skipped: 'skip' };
+  const FEED_CLASS = { done: 'ok', already: 'ok', failed: 'bad', skipped: 'skip', gone: 'skip' };
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 

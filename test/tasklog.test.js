@@ -659,3 +659,16 @@ test('recordReport：gone → 状态 gone 并移出 owner（看板归到「跳�
   assert.strictEqual(r.people['5'].status, 'gone');
   assert.strictEqual(T.ownerOf(r.index, '5'), null);
 });
+
+// ── 2026-12-19 合入 main（auto-retry）：gone 不是补拉候选 ──
+test('合入 main：resumeCandidates 不把 gone（账号不存在，已跳过）当候选；上报 gone 后再补拉也取不到他', () => {
+  const index = { tasks: [{ id: A_ID, kind: 'follows', title: 't', targetUid: '8100000003' }], owner: {} };
+  const people = { 1: { label: 'a', status: 'gone', at: 1 }, 2: { label: 'b', status: 'failed', at: 1 } };
+  assert.deepStrictEqual(T.resumeCandidates(index, people, A_ID, []).entries, [{ uid: '2', label: 'b' }]);
+
+  const st = T.recordEnqueue(T.emptyIndex(), {}, { task: { kind: 'follows', targetUid: '8100000003' }, source: 's', entries: ent('5', '6'), inQueueBefore: [] }, 1);
+  const r = T.recordReport(st.index, st.people, '5', 'gone', 2);
+  const id = r.index.tasks[0].id;
+  // 6 仍在队列里（不是候选）；5 是 gone（不是候选）
+  assert.deepStrictEqual(T.resumeCandidates(r.index, r.people, id, ['6']).entries, []);
+});

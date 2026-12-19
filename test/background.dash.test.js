@@ -844,3 +844,91 @@ test('service worker：importScripts 加载 sweeplog.js；wb-sweep begin/get/mar
   await sw.send({ type: 'wb-sweep', op: 'mark', myUid: '9', targetUid: '628', updates: [{ key: 'likers:5001', result: 'error' }] }, tab);
   assert.deepStrictEqual(Object.keys(sw.mem.wb_sweeps_9), ['700']);
 });
+
+// ── 2026-12-19 合入 main（auto-retry）：看板补拉 / 停止自动重试 在「暂停且待自动重试」时（真实队列服务 + 任务记录）──
+function realDeps() {
+  const Q = require('../queue.js');
+  const TL = require('../tasklog.js');
+  const data = {};
+  const store = {
+    data,
+    get: async (k) => {
+      const keys = Array.isArray(k) ? k : [k];
+      const o = {};
+      for (const key of keys) if (key in data) o[key] = JSON.parse(JSON.stringify(data[key]));
+      return o;
+    },
+    set: async (o) => { for (const [k, v] of Object.entries(o)) data[k] = JSON.parse(JSON.stringify(v)); },
+    remove: async (k) => { for (const key of (Array.isArray(k) ? k : [k])) delete data[key]; },
+  };
+  const clock = { t: 1000000 };
+  const tasklog = TL.createTaskLog({ store, now: () => clock.t, warn: () => {} });
+  const queue = Q.createQueueService({ store, now: () => clock.t, sleep: async () => {}, onCommit: (evt) => tasklog.onQueueCommit(evt) });
+  return { deps: makeDeps({ queue, tasklog, store }), store, clock, tasklog };
+}
+
+test('合入 main：队列「暂停且待自动重试」时补拉——人进队列、不解除暂停、retryAt 不变；回复 status 为入队后的 paused；到点照常自动恢复', async () => {
+  const { deps, store, clock, tasklog } = realDeps();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const task = { kind: 'follows', targetUid: '7', targetName: 'T', title: '@T 的关注' };
+  const q = (op, extra) => bg.handleMessage({ type: 'wb-queue', op, myUid: '9', ...(extra || {}) }, tab, deps);
+  await q('enqueue', { entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }, { uid: '3', label: 'c' }], source: 's', task });
+  assert.strictEqual((await q('claim')).ok, true);
+  await q('next');
+  await q('report', { uid: '1', result: 'fail', detail: '接口返回 HTTP 500' });
+  await q('report', { uid: '2', result: 'gone', detail: '用户不存在' });
+  await q('autoPause', { code: 'ratelimited' });
+  await tasklog.idle('9');
+  const before = JSON.parse(JSON.stringify(store.data.wb_queue_9));
+  assert.strictEqual(before.status, 'paused');
+  assert.ok(Number.isFinite(before.pause.retryAt));
+  assert.deepStrictEqual(before.items.map((i) => i.uid), ['3']);
+
+  const r = await bg.handleMessage({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7' }, dashSender(), deps);
+  assert.deepStrictEqual(r, { added: 1, dupes: 0, status: 'paused' });   // 只放回失败的 1；gone 的 2 不放回
+  const after = store.data.wb_queue_9;
+  assert.deepStrictEqual(after.items.map((i) => i.uid), ['3', '1']);
+  assert.strictEqual(after.status, 'paused');
+  assert.deepStrictEqual(after.pause, before.pause);                     // retryAt 原样，没被解除、没被 held
+  assert.deepStrictEqual([after.autoRetries, after.autoLog], [before.autoRetries, before.autoLog]);
+  assert.deepStrictEqual(after.failed, []);                              // 1 从失败列表收回，不两处都在
+  assert.deepStrictEqual(after.batch, { total: 4 });
+  assert.strictEqual(new Set(after.items.map((i) => i.uid)).size, after.items.length);
+
+  // 没到点：claim 不给执行权；到点：自动重试照常恢复，补回来的人在队列里
+  clock.t = before.pause.retryAt - 1;
+  assert.strictEqual((await q('claim')).ok, false);
+  clock.t = before.pause.retryAt;
+  const c = await q('claim');
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(c.state.status, 'running');
+  assert.deepStrictEqual(c.state.items.map((i) => i.uid), ['3', '1']);
+});
+
+test('合入 main：看板「停止自动重试」（wb-dash pause）在待自动重试时 → held、去掉 retryAt，到点 claim 不恢复；只有「继续」能解除', async () => {
+  const { deps, store, clock } = realDeps();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const q = (op, extra) => bg.handleMessage({ type: 'wb-queue', op, myUid: '9', ...(extra || {}) }, tab, deps);
+  const dash = (op) => bg.handleMessage({ type: 'wb-dash', op, myUid: '9' }, dashSender(), deps);
+  await q('enqueue', { entries: [{ uid: '1' }, { uid: '2' }], source: 's' });
+  await q('claim');
+  await q('autoPause', { code: 'whitelist' });
+  const retryAt = store.data.wb_queue_9.pause.retryAt;
+  assert.ok(Number.isFinite(retryAt));
+
+  const h = await dash('pause');
+  assert.strictEqual(h.state.status, 'paused');
+  assert.strictEqual(h.state.pause.code, 'whitelist');                   // 保留第一个原因
+  assert.strictEqual(h.state.pause.held, true);
+  assert.strictEqual('retryAt' in store.data.wb_queue_9.pause, false);
+
+  const V = require('../dashview.js');
+  const sum = V.summarize({ queue: store.data.wb_queue_9, index: { tasks: [], owner: {} }, peopleByTask: {}, now: clock.t });
+  assert.strictEqual(sum.autoRetryPending, false);                       // 看板不再显示「停止自动重试」
+  assert.match(sum.pauseText, /已停止自动重试，点继续才会恢复$/);
+
+  clock.t = retryAt + 3600000;
+  assert.strictEqual((await q('claim')).ok, false);
+  assert.strictEqual(store.data.wb_queue_9.status, 'paused');
+  assert.strictEqual((await dash('resume')).state.status, 'running');
+});

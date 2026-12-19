@@ -1279,6 +1279,7 @@
     describeQueue, queueBarView, queueBarStyle, queueButtonKind, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
     whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry,
     sweepCall, buildSweepRecord, sweepMarks, findSweepRecord, sweepButtonState, resolveSweepStart };
-  if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
+  // _setDeps 与按钮文案 / 操作表只给单测（核对 describeQueue 给出的每种按钮都有文案和操作，含 main 的 hold）
+  if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps, QUEUE_BTN_TEXT, QUEUE_BTN_OP };
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

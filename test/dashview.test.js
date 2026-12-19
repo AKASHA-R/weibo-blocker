@@ -862,3 +862,76 @@ test('看板：gone 的人算进「跳过」、不进可拉分母，名单里显
   assert.deepStrictEqual(rows.map((r) => r.uid).sort(), ['2', '3']);
   assert.strictEqual(rows.find((r) => r.uid === '2').statusText, '跳过 · 账号不存在或已注销');
 });
+
+// ── 2026-12-19 合入 main（auto-retry）：账号不存在（gone）在本分支新视图函数里的口径 ──
+// main 的规则（dashview._taskRow / _matches、dashboard 的 PERSON_PILL 与「跳过（我关注的 / 账号不存在）」）：
+// gone 是「跳过」的一种——计入跳过、不进可拉分母、「跳过」筛选能筛出。本分支的新函数照同一规则。
+
+test('合入 main：gone 不进可拉分母，任务行 percent 与可补拉人数都不算 gone', () => {
+  const people = { 'follows:A': { 1: P('done'), 2: P('gone'), 3: P('failed'), 4: P('gone') } };
+  const r = row(V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: people, now: NOW }), 'follows:A');
+  assert.strictEqual(r.reachable, 2);          // done + failed
+  assert.strictEqual(r.percent, 50);
+  assert.strictEqual(r.resumable, 1);          // 只有 failed；gone 不补拉
+  assert.strictEqual(r.skipped, 2);
+  assert.strictEqual(r.state, 'failed');
+});
+
+test('合入 main：只剩 gone 的任务读作「可见部分已拉完」，percent 100（不把 gone 当待拉）', () => {
+  const people = { 'follows:A': { 1: P('done'), 2: P('gone') } };
+  const r = row(V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: people, now: NOW }), 'follows:A');
+  assert.strictEqual(r.state, 'done');
+  assert.strictEqual(r.percent, 100);
+  assert.strictEqual(r.resumable, 0);
+});
+
+test('合入 main：分段条把 gone 并入「跳过」段（与任务行 skipped 同口径），不另开一段', () => {
+  const people = { 'follows:A': { 1: P('done'), 2: P('gone'), 3: P('skipped') } };
+  const r = row(V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: people, now: NOW }), 'follows:A');
+  assert.deepStrictEqual(V.segments(r), [
+    { key: 'blocked', label: '已拉黑', count: 1 },
+    { key: 'skipped', label: '跳过', count: 2 },
+  ]);
+});
+
+test('合入 main：recentEvents 收 gone（与 skipped 同为「跳过」），statusText 用 main 的「跳过 · 账号不存在或已注销」', () => {
+  const peopleByTask = { 'follows:A': { 1: P('done', 100), 2: P('gone', 300, '注销号'), 3: P('skipped', 200) } };
+  const ev = V.recentEvents(peopleByTask, 8, NOW);
+  assert.deepStrictEqual(ev.map((e) => e.uid), ['2', '3', '1']);
+  assert.deepStrictEqual(ev[0], { uid: '2', label: '注销号', status: 'gone', statusText: '跳过 · 账号不存在或已注销', at: 300, taskId: 'follows:A' });
+});
+
+test('合入 main：todaySkipped 含今天的 gone（与任务行「跳过 = 我关注的 + 账号不存在」同口径），按 uid 去重、只算今天', () => {
+  const peopleByTask = {
+    A: { 1: P('skipped', NOW), 2: P('gone', NOW - 1000), 3: P('gone', YESTERDAY) },
+    B: { 2: P('gone', NOW - 5), 4: P('gone', TODAY) },
+  };
+  assert.strictEqual(V.todaySkipped(peopleByTask, NOW), 3);   // 1、2（两任务只算一次）、4；3 是昨天
+  const s = V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': peopleByTask.A }, now: NOW });
+  assert.strictEqual(s.todaySkipped, 2);
+});
+
+test('合入 main：filterCounts 的「跳过」计入 gone，「全部」也算 gone', () => {
+  const c = V.filterCounts({ 1: P('gone'), 2: P('skipped'), 3: P('done') }, []);
+  assert.strictEqual(c.skipped, 2);
+  assert.strictEqual(c.all, 3);
+  assert.strictEqual(c.blocked, 1);
+});
+
+test('合入 main：看板暂停提示与小条同源——每种暂停原因（含 gone、待自动重试、已停止、已用完）看板 pauseText 都是小条 line2 的一段', () => {
+  const ui = require('../ui.js');
+  const at = new Date(2026, 11, 19, 3, 5).getTime();
+  const pauses = [
+    { code: 'user', at }, { code: 'trial', at }, { code: 'gone', at }, { code: 'whitelist', at },
+    { code: 'ratelimited', at, retryAt: at + 600000 }, { code: 'fails', at, retryAt: at + 1800000 },
+    { code: 'ratelimited', at, held: true }, { code: 'fails', at, exhausted: true }, { code: '???', at },
+  ];
+  for (const pause of pauses) {
+    const q = Q(['1'], 'paused', { pause, autoRetries: 1 });
+    const sum = V.summarize({ queue: q, index: IDX(), peopleByTask: {}, now: at });
+    const d = ui.describeQueue(q);
+    assert.ok(sum.pauseText, JSON.stringify(pause));
+    assert.ok(d.line2.includes(sum.pauseText), `${JSON.stringify(pause)}\n看板：${sum.pauseText}\n小条：${d.line2}`);
+    assert.strictEqual(sum.autoRetryPending, d.buttons.includes('hold'), JSON.stringify(pause));
+  }
+});
