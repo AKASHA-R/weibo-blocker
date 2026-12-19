@@ -429,6 +429,9 @@
   // 解析出目标之后的一键抓取流程。sink.set 写状态行，shouldStop 是「中断」，n 是已经过 resolveSweepN 的条数。
   // 白名单 → 扫 mymblog 挑有赞帖 → confirm 估算 → 串行：关注、按点赞数降序逐条帖子 → 合并 → 审核一次 → 分组入队。
   // 某来源 ratelimited：停后续来源，已抓部分照常审核并写明"第 k 条起未抓"；stopped：不审核、不入队。
+  // 帖子来源连续 SWEEP_FAIL_ABORT 条抛非限流错误（登录失效 / 403 / 断网多半是持续性的）：熔断，按"第 k 条起未抓"处理。
+  const SWEEP_FAIL_ABORT = 3;
+  const SWEEP_FAIL_SHOW = 3;   // 状态行里逐条列出的失败数上限，其余只计数
   async function runProfileSweep(target, myUid, sink, shouldStop, n) {
     const targetUid = target.uid;
     const name = target.screenName ? String(target.screenName) : '';
@@ -471,6 +474,7 @@
     const sources = [];
     const failures = [];   // 非限流的接口错误（如关注列表仅粉丝可见 ok:0）：不吞，写进状态，继续下一个来源
     let cutAt = -1;        // 撞限流的来源下标（0 = 关注，i = 第 i 条帖子）；-1 = 没撞
+    let failCut = -1;      // 连续失败熔断时，第一条未抓的帖子下标（0 起）；-1 = 没熔断
     const fetchedCount = () => sources.reduce((a, s) => a + s.fetched.ids.length, 0);
 
     sink.set('抓 TA 的关注…');
@@ -480,14 +484,15 @@
         onProgress: (k, t) => sink.set(`抓 TA 的关注… ${k}/${t ?? '?'}`),
       });
       sources.push({ key: 'follows', kind: 'follows', title: `${who} 的关注`, fetched });
-      if (fetched.endReason === 'stopped') { sink.set(stoppedMsg(fetchedCount())); return; }
+      if (fetched.endReason === 'stopped' || stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
       if (fetched.endReason === 'ratelimited') cutAt = 0;
     } catch (err) {
       if (stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
       failures.push(`关注抓取失败：${err.message}`);
     }
 
-    for (let i = 0; cutAt < 0 && i < picked.length; i++) {
+    let consecFails = 0;
+    for (let i = 0; cutAt < 0 && failCut < 0 && i < picked.length; i++) {
       const p = picked[i];
       const label = `第 ${i + 1}/${picked.length} 条帖子`;
       sink.set(`抓${label}的点赞者…`);
@@ -496,16 +501,26 @@
           max: core.LIMITS.LIKERS_DEFAULT_MAX, shouldStop: stop, onCooldown,
           onProgress: (k, t) => sink.set(`抓${label}的点赞者… ${k}/${t ?? '?'}`),
         });
-        sources.push({ key: 'likers:' + p.mid, kind: 'likers', postId: p.mid, title: `${who} 的一条微博`, fetched });
-        if (fetched.endReason === 'stopped') { sink.set(stoppedMsg(fetchedCount())); return; }
+        // 看板任务 id 用 mblogid（likers:${mblogid}），与操作栏「点赞拉黑」同口径，同一条微博归同一个任务
+        sources.push({ key: 'likers:' + p.mid, kind: 'likers', postId: p.mid, mblogid: p.mblogid || p.mid,
+          title: `${who} 的一条微博`, fetched });
+        // 中断可能落在抓取尾段而结果仍是 exhausted / max（m+web 合并满额会把 web 的 stopped 改写成 max），以 stop() 为准
+        if (fetched.endReason === 'stopped' || stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
         if (fetched.endReason === 'ratelimited') cutAt = i + 1;
+        consecFails = 0;
       } catch (err) {
         if (stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
         failures.push(`第 ${i + 1} 条帖子（mid ${p.mid}）抓取失败：${err.message}`);
+        if (++consecFails >= SWEEP_FAIL_ABORT && i + 1 < picked.length) failCut = i + 1;
       }
     }
 
-    const notes = [...failures];
+    const notes = failures.length > SWEEP_FAIL_SHOW
+      ? [...failures.slice(0, SWEEP_FAIL_SHOW), `另有 ${failures.length - SWEEP_FAIL_SHOW} 个来源抓取失败`]
+      : [...failures];
+    if (failCut >= 0) {
+      notes.push(`连续 ${SWEEP_FAIL_ABORT} 条帖子抓取失败，已停止：有赞帖子第 ${failCut + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
+    }
     if (cutAt >= 0 && cutAt < picked.length) {
       notes.push(`触发微博限流，有赞帖子第 ${cutAt + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
     } else if (cutAt >= 0) {
@@ -514,6 +529,8 @@
     const noteText = notes.length ? `；${notes.join('；')}` : '';
 
     const blocked = await loadBlockedSafe(myUid);
+    // 兜底：中断落在读取已拉黑缓存期间（各来源抓完后的中断已在循环里按 stop() 处理）
+    if (stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
     const { reviewList, groups, stats } = mergeSweepSources(sources, whitelist, blocked);
     const excl = `已排除白名单 ${stats.inWl} 人${whitelistSourceNote(wlInfo)}` + (stats.inBlocked ? `、此前已拉黑 ${stats.inBlocked} 人` : '');
     const head = `共抓到 ${stats.fetchedTotal} 人次（去重后 ${stats.unique} 人），${excl}`;
@@ -536,10 +553,10 @@
       const isFollows = s.kind === 'follows';
       const groupSubject = isFollows
         ? `${name ? '@' + name : '用户'}（UID ${targetUid}）的关注`
-        : `UID ${targetUid} 的微博（mid ${s.postId}）的点赞者`;
+        : `UID ${targetUid} 的微博 ${s.mblogid}（mid ${s.postId}）的点赞者`;
       const task = buildTaskMeta({
         kind: isFollows ? 'follows' : 'likers', targetUid, targetName: name,
-        postId: isFollows ? undefined : s.postId, fetched: s.fetched, inWl: g.inWl, inBlocked: g.inBlocked,
+        postId: isFollows ? undefined : s.mblogid, fetched: s.fetched, inWl: g.inWl, inBlocked: g.inBlocked,
       });
       let reply;
       try {

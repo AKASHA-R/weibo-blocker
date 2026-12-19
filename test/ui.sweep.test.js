@@ -109,21 +109,25 @@ test('全部帖子 0 赞时只抓关注', async () => {
 });
 
 test('中途限流保留已抓部分并停止后续来源', async () => {
+  const asked = [];
   const log = await runSweep({
     scanRecentPosts: async () => {
       const picked = [post('5001', 300), post('5002', 200), post('5003', 100)];
       return { own: picked, picked, pages: 1, endReason: 'enough' };
     },
     fetchPostLikers: async (mid, opts) => {
-      if (mid === '5003') throw new Error('第 3 条不该被请求');
+      asked.push(mid);
       return fetchedOf(['l' + mid], {}, mid === '5002' ? { endReason: 'ratelimited', total: null } : {});
     },
   });
+  // 不能靠抛错表示"不该被请求"——runProfileSweep 会把来源抛错记成失败并继续，测不出截断失效
+  assert.deepStrictEqual(asked, ['5001', '5002']);
+  assert.ok(!log.msgs.some((m) => /抓取失败/.test(m)), log.msgs.join('\n'));
   assert.deepStrictEqual(log.modal.length, 1, log.msgs.join('\n'));
   assert.deepStrictEqual(log.modal[0].list.map((c) => c.uid), ['x1', 'l5001', 'l5002']);
   assert.ok(log.msgs.some((m) => /第 3 条起未抓/.test(m)), log.msgs.join('\n'));
   assert.match(log.last, /第 3 条起未抓/);
-  assert.deepStrictEqual(log.calls.map((c) => c.args.task.postId), [null, '5001', '5002']);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.postId), [null, 'B5001', 'B5002']);
 });
 
 test('关注阶段就限流：帖子一条都不抓，已抓的关注照常审核', async () => {
@@ -234,7 +238,7 @@ test('stopped：中断后不弹审核、不入队', async () => {
   assert.match(log3.last, /已中断.*未加入队列/);
 });
 
-test('每组 enqueue 带正确 task：关注 kind follows；帖子 kind likers + postId=mid', async () => {
+test('每组 enqueue 带正确 task：关注 kind follows；帖子 kind likers + postId=mblogid（与操作栏点赞拉黑同一任务 id）', async () => {
   const log = await runSweep();
   assert.strictEqual(log.calls.length, 3, log.msgs.join('\n'));
   assert.deepStrictEqual(log.likers, [{ mid: '5001', max: core.LIMITS.LIKERS_DEFAULT_MAX }, { mid: '5002', max: core.LIMITS.LIKERS_DEFAULT_MAX }]);
@@ -245,12 +249,12 @@ test('每组 enqueue 带正确 task：关注 kind follows；帖子 kind likers +
     kind: 'follows', targetUid: '8100000004', targetName: '示例博主丙', postId: null,
     title: '@示例博主丙 的关注', totalCount: 560, fetchedCount: 3, excludedWhitelist: 1, excludedBlocked: 1,
   });
-  assert.strictEqual(p1.source, 'UID 8100000004 的微博（mid 5001）的点赞者');
+  assert.strictEqual(p1.source, 'UID 8100000004 的微博 B5001（mid 5001）的点赞者');
   assert.deepStrictEqual(p1.task, {
-    kind: 'likers', targetUid: '8100000004', targetName: '示例博主丙', postId: '5001',
+    kind: 'likers', targetUid: '8100000004', targetName: '示例博主丙', postId: 'B5001',
     title: '@示例博主丙 的一条微博', totalCount: 3, fetchedCount: 1, excludedWhitelist: 0, excludedBlocked: 0,
   });
-  assert.strictEqual(p2.task.postId, '5002');
+  assert.strictEqual(p2.task.postId, 'B5002');
   assert.deepStrictEqual(p2.entries, [{ uid: 'l5002', label: '' }]);
 });
 
@@ -262,4 +266,66 @@ test('关注接口报错（如仅粉丝可见）：不吞成空，状态写明�
   assert.deepStrictEqual(log.calls.map((c) => c.args.task.kind), ['likers', 'likers']);
   assert.ok(log.msgs.some((m) => /关注抓取失败：仅粉丝可见/.test(m)), log.msgs.join('\n'));
   assert.match(log.last, /关注抓取失败：仅粉丝可见/);
+});
+
+test('帖子组 task.postId 与操作栏点赞拉黑同口径：同一条微博归同一个看板任务', () => {
+  const tasklog = require('../tasklog.js');
+  const meta = ui.buildTaskMeta({ kind: 'likers', targetUid: '8100000004', postId: 'B5001', fetched: fetchedOf(['1']) });
+  assert.strictEqual(tasklog.taskIdFor(meta, 'x'), 'likers:B5001');
+});
+
+test('最后一个来源抓取中被中断（返回 exhausted / max）：不弹审核、不入队', async () => {
+  for (const endReason of ['exhausted', 'max']) {
+    let stopped = false;
+    const log = await runSweep({
+      fetchPostLikers: async (mid) => {
+        if (mid === '5002') stopped = true;   // 中断落在最后一条帖子抓取期间，但抓取恰好已拿完 / 合并后满额
+        return fetchedOf(['l' + mid], {}, mid === '5002' ? { endReason } : {});
+      },
+    }, { shouldStop: () => stopped });
+    assert.strictEqual(log.modal.length, 0, endReason + '\n' + log.msgs.join('\n'));
+    assert.strictEqual(log.calls.length, 0, endReason);
+    assert.match(log.last, /已中断.*未加入队列/, endReason);
+  }
+});
+
+test('关注抓完时已中断、帖子全为 0 赞：也不弹审核', async () => {
+  let stopped = false;
+  const log = await runSweep({
+    scanRecentPosts: async () => ({ own: [post('5003', 0)], picked: [], pages: 1, endReason: 'enough' }),
+    paginate: async () => { stopped = true; return fetchedOf(['x1'], {}, { endReason: 'exhausted' }); },
+  }, { shouldStop: () => stopped });
+  assert.strictEqual(log.modal.length, 0, log.msgs.join('\n'));
+  assert.strictEqual(log.calls.length, 0);
+  assert.match(log.last, /已中断.*未加入队列/);
+});
+
+test('帖子来源连续抛非限流错误：熔断，不把剩下的帖子都请求一遍，状态行不膨胀', async () => {
+  const picked = Array.from({ length: 200 }, (_, i) => post(String(6000 + i), 200 - i));
+  const asked = [];
+  const log = await runSweep({
+    scanRecentPosts: async () => ({ own: picked, picked, pages: 10, endReason: 'enough' }),
+    fetchPostLikers: async (mid) => { asked.push(mid); throw new Error('HTTP 403'); },
+  });
+  assert.strictEqual(asked.length, 3, log.msgs.join('\n'));
+  // 关注组照常审核入队，状态写明从第几条起未抓
+  assert.strictEqual(log.modal.length, 1);
+  assert.match(log.last, /连续 3 条帖子抓取失败.*第 4 条起未抓/);
+  assert.ok(log.last.length < 400, log.last);
+});
+
+test('帖子来源偶发错误（未连续达阈值）：继续抓后续帖子', async () => {
+  const picked = Array.from({ length: 5 }, (_, i) => post(String(7000 + i), 50 - i));
+  const asked = [];
+  const log = await runSweep({
+    scanRecentPosts: async () => ({ own: picked, picked, pages: 1, endReason: 'enough' }),
+    fetchPostLikers: async (mid) => {
+      asked.push(mid);
+      if (mid === '7000' || mid === '7001' || mid === '7003') throw new Error('网络断开');
+      return fetchedOf(['l' + mid]);
+    },
+  });
+  assert.deepStrictEqual(asked, ['7000', '7001', '7002', '7003', '7004']);
+  assert.match(log.last, /第 1 条帖子（mid 7000）抓取失败：网络断开/);
+  assert.match(log.last, /第 4 条帖子（mid 7003）抓取失败/);
 });

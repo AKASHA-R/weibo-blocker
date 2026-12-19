@@ -90,7 +90,7 @@ test('estimateSweep：关注与每帖都按 200 封顶；friendsCount 为 null �
 - Consumes: Task 1 全部；现有 `buildReviewList`、`buildTaskMeta`、`enqueueReviewed`、`reviewModal`、`loadBlockedSafe`、`fetchNote`、`whitelistSourceNote`、`cooldownText`、`WB.paginate`、`WB.fetchPostLikers`、`WB.buildMyWhitelist`。
 - Produces:
   - `mergeSweepSources(sources, whitelist, blocked) -> { reviewList, groups, stats }`（纯函数）
-    - `sources`: `[{ key, kind:'follows'|'likers', postId?, title, fetched }]`（按抓取顺序；`fetched` 为 paginate/fetchPostLikers 结果）
+    - `sources`: `[{ key, kind:'follows'|'likers', postId?（数字 mid）, mblogid?, title, fetched }]`（按抓取顺序；`fetched` 为 paginate/fetchPostLikers 结果）
     - `reviewList`: `[{ uid, label }]`，`label` = `${昵称 || 'UID ' + uid} · ${来源短名}`（来源短名：关注 → `关注`；帖子 → `第 i 条帖子`，i 从 1 计、按抓取顺序）
     - `groups`: `[{ source, ids: string[], cleanList: [{uid,label: 昵称}] , inWl, inBlocked }]`，一个人只出现在第一次出现的组
     - `stats`: `{ fetchedTotal, unique, inWl, inBlocked }`
@@ -101,7 +101,9 @@ test('estimateSweep：关注与每帖都按 200 封顶；friendsCount 为 null �
 `@{昵称}：关注约 {follows} 人；最近 {own.length} 条微博里 {picked.length} 条有赞（含置顶 {置顶数} 条），点赞者预计最多约 {likers} 人。合计预计最多约 {total} 人（去重前）。开始抓取？`
 `picked` 为空时第二句改为 `最近 {own.length} 条微博都没有人点赞`。
 
-审核弹窗 `subject`：`@{昵称}（UID {uid}）的关注 + {picked.length} 条有赞微博的点赞者`；后续入队各组 `subject` 沿用现有口径（关注组同 `runFollowBlock`，帖子组 `UID {uid} 的微博（mid {mid}）的点赞者`）。帖子组 `buildTaskMeta({ kind:'likers', targetUid, targetName, postId: mid, fetched, inWl, inBlocked })`。
+审核弹窗 `subject`：`@{昵称}（UID {uid}）的关注 + {picked.length} 条有赞微博的点赞者`；后续入队各组 `subject` 沿用现有口径（关注组同 `runFollowBlock`，帖子组同 `runLikerBlock`：`UID {uid} 的微博 {mblogid}（mid {mid}）的点赞者`）。帖子组 `buildTaskMeta({ kind:'likers', targetUid, targetName, postId: mblogid, fetched, inWl, inBlocked })`——看板任务 id 是 `likers:${mblogid}`（看板设计 §6.1），与操作栏「点赞拉黑」同口径，同一条微博两个入口归同一个任务；数字 mid 只用于抓取与文案。
+
+中断以 `shouldStop()` 为准：某来源抓取返回 exhausted / max 但期间已点「中断」（m+web 合并满额会把 web 的 stopped 改写成 max），同样按 stopped 处理。帖子来源连续 3 条抛非限流错误（登录失效 / 403 / 断网）即熔断，写明「第 k 条起未抓」；状态行最多逐条列 3 条失败，其余只计数。
 
 - [ ] **Step 1: 写失败测试 `test/ui.sweep.test.js`**（经 `ui._setDeps` 注入 `buildMyWhitelist`/`paginate`/`fetchPostLikers`/`scanRecentPosts`/`showBlockReviewModal`/`queueCall`/`maybeRunQueue`；`confirm`/`prompt` 用 `global` 桩）
 
@@ -119,7 +121,7 @@ test('审核移除后按组过滤，空组不入队', async () => { /* 用户移
 test('跨来源去重：入队消息里同一 uid 只出现一次', async () => {});
 test('确认框取消 / prompt 取消：不抓取、不入队', async () => {});
 test('stopped：中断后不弹审核、不入队', async () => {});
-test('每组 enqueue 带正确 task：关注 kind follows；帖子 kind likers + postId=mid', async () => {});
+test('每组 enqueue 带正确 task：关注 kind follows；帖子 kind likers + postId=mblogid', async () => {});
 ```
 
 - [ ] **Step 2: 跑 `node --test test/ui.sweep.test.js` 确认失败**
