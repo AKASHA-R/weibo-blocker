@@ -206,3 +206,80 @@ test('fetchPostLikers：m 通道的 throttle 必须 maxCooldowns:0（撞 418 立
   assert.strictEqual(seenOpts[1].maxCooldowns, undefined);
   assert.strictEqual(seenOpts[1].onCooldown, onCooldown);
 });
+
+// ── 对抗审查（e4b9de7）修复 ──
+test('审查 I4：m 通道不做漏出页探测（A.6.6 实测无漏出）——291 赞只请求第 1..5 页', async () => {
+  const calls = [];
+  const r = await core.paginate(core.API_SPEC.postLikersM, { arg: '1', fetchJson: mPages(291, 197, calls), throttle: fastThrottle() });
+  assert.strictEqual(r.ids.length, 197);
+  assert.deepStrictEqual(calls.map((c) => +c.match(/page=(\d+)/)[1]).sort((a, b) => a - b), [1, 2, 3, 4, 5]);
+});
+
+test('审查 I4：weibo.com 点赞通道同样不探测漏出页（A.6.3：硬墙 200 无漏出）——291 赞只请求 1..11 页', async () => {
+  const calls = [];
+  const r = await core.paginate(core.API_SPEC.postLikers, { arg: '1', fetchJson: webPages(291, 197, calls), throttle: fastThrottle() });
+  assert.strictEqual(r.ids.length, 197);
+  assert.deepStrictEqual(calls.map((c) => +c.match(/page=(\d+)/)[1]).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+});
+
+test('审查 I2：m 通道 ok:1 但 0 条而 total>0（疑似降级响应）→ 回落 weibo.com，不报"0 名点赞者"假成功', async () => {
+  const webCalls = [];
+  for (const empty of [{ ok: 1, data: { data: [], total_number: 291 } }, { ok: 1, data: null }]) {
+    webCalls.length = 0;
+    const r = await fetchPostLikers('1', { mGet: async () => empty, weiboGet: webPages(291, 197, webCalls), throttleFactory: fastThrottle });
+    assert.strictEqual(r.ids.length, 197, JSON.stringify(empty));
+    assert.ok(webCalls.length > 0);
+  }
+});
+
+test('审查 I2：m 通道 total=0（真的没人点赞）→ 不回落', async () => {
+  const webCalls = [];
+  const r = await fetchPostLikers('1', { mGet: async () => ({ ok: 1, data: { data: [], total_number: 0 } }), weiboGet: webPages(0, 0, webCalls), throttleFactory: fastThrottle });
+  assert.strictEqual(r.ids.length, 0);
+  assert.strictEqual(webCalls.length, 0);
+});
+
+test('审查 I3：m 通道中途普通错误（通道无响应）→ 保留 m 已抓部分并与 weibo.com 取并集；web 也 418 时不退回 20 人', async () => {
+  const m = async (path) => { const p = +path.match(/page=(\d+)/)[1]; if (p >= 3) throw new Error('m.weibo.cn 通道无响应'); return mPages(291, 197)(path); };
+  const w = async (path) => { if (/page=1\b/.test(path)) return webPages(291, 197)(path); throw new core.RateLimitedError(); };
+  const r = await fetchPostLikers('1', { mGet: m, weiboGet: w, throttleFactory: fastThrottle });
+  assert.ok(r.ids.length >= 100, `只剩 ${r.ids.length}`);
+  assert.strictEqual(r.endReason, 'ratelimited');
+});
+
+test('审查 I3：m 某条记录 user:null 不让整个 m 通道作废', async () => {
+  const m = async (path) => { const r = await mPages(65, 53)(path); if (/page=1\b/.test(path)) r.data.data.splice(5, 0, { user: null }, {}); return r; };
+  const webCalls = [];
+  const r = await fetchPostLikers('1', { mGet: m, weiboGet: webPages(65, 53, webCalls), throttleFactory: fastThrottle });
+  assert.strictEqual(r.ids.length, 53);
+  assert.strictEqual(r.channel, 'm');
+  assert.strictEqual(webCalls.length, 0);
+});
+
+test('审查 M1：m 被限流后 weibo.com 抛非限流错误（ok:0）→ 原错误上抛，不伪装成"限流"', async () => {
+  const m = async (path) => { if (/page=1\b/.test(path)) return mPages(291, 197)(path); throw new core.RateLimitedError(); };
+  const err = new Error('ok:0 权限');
+  await assert.rejects(fetchPostLikers('1', { mGet: m, weiboGet: async () => { throw err; }, throttleFactory: fastThrottle }), (e) => e === err);
+});
+
+test('审查 M2：跨通道进度不回退', async () => {
+  const seen = [];
+  const m = async (path) => { const p = +path.match(/page=(\d+)/)[1]; if (p >= 3) throw new core.RateLimitedError(); return mPages(291, 197)(path); };
+  await fetchPostLikers('1', { mGet: m, weiboGet: webPages(291, 197), throttleFactory: fastThrottle, onProgress: (n) => seen.push(n) });
+  for (let i = 1; i < seen.length; i++) assert.ok(seen[i] >= seen[i - 1], `进度回退：${seen.join(',')}`);
+  assert.strictEqual(seen[seen.length - 1], 197);
+});
+
+test('审查 M4：resolveNumericMid 的 m 回落——缺 user（无法校验作者）或缺 data → 抛 weibo.com 原错误，不 fail-open', async () => {
+  const webErr = new core.RateLimitedError();
+  for (const resp of [{ ok: 1, data: { mid: '4900000000000003' } }, { ok: 1 }, { ok: 1, data: { mid: '4900000000000003', user: {} } }]) {
+    await assert.rejects(resolveNumericMid('8100000006', 'x', { weiboGet: async () => { throw webErr; }, mGet: async () => resp }), (e) => e === webErr, JSON.stringify(resp));
+  }
+});
+
+test('审查 M7：background selfId 缺失时一律拒绝', async () => {
+  let called = false;
+  const r = await bg.handleMessage({ type: 'wb-mget', path: '/statuses/show?id=x' }, {}, { fetch: async () => { called = true; return { status: 200, text: async () => '{}' }; }, selfId: undefined });
+  assert.ok(r.error);
+  assert.strictEqual(called, false);
+});

@@ -20,7 +20,7 @@
   // 返回 undefined = 不是本模块的消息；否则返回 {status, text} 或 {error}。
   async function handleMessage(msg, sender, deps) {
     if (!msg || msg.type !== 'wb-mget') return undefined;
-    if (!sender || sender.id !== deps.selfId) return { error: 'sender not allowed' };
+    if (!deps.selfId || !sender || sender.id !== deps.selfId) return { error: 'sender not allowed' };
     if (!isAllowedPath(msg.path)) return { error: 'path not allowed' };
     try {
       const res = await deps.fetch(M_ORIGIN + msg.path, {

@@ -162,4 +162,4 @@
   - **匿名（`credentials:'omit'`）同样返回 50 条**——不依赖登录 cookie。
 - `GET https://m.weibo.cn/statuses/show?id={mblogid}` → `{ok:1, data:{id, mid, bid, attitudes_count, user:{id(number)}}}`，可替代 `/ajax/statuses/show` 解析数字 mid。
 - 跨域：内容脚本在 weibo.com 页面上，不能直接请求 m.weibo.cn（CORS），改由 `background.js`（MV3 service worker，`host_permissions` 含 `https://m.weibo.cn/*`）代理，只放行上面两个只读路径。**扩展 service worker 发出的请求能否被 m.weibo.cn 正常接受（Origin/Referer 校验），重载扩展后需真机确认**；不行时插件自动回落 weibo.com 通道。
-- **"点赞拉黑只抓到 20 人"的归因**：weibo.com 通道和 paginate 逻辑在正常状态下都能翻到 ~200（用真机页形状跑真实 paginate：291 赞 → 197，65 赞 → 53）。只抓到 20 人的唯一路径是：第 1 页成功，后续页都撞 418。新版本 paginate 会把已抓到的部分返回（endReason=ratelimited），所以 UI 显示 20/291。用 m 通道之后，同样 200 人只需约 7 次请求（原来约 14 次），而且换了一个限流桶。
+- **"点赞拉黑只抓到 20 人"的归因**：weibo.com 通道和 paginate 逻辑在正常状态下都能翻到 ~200（用真机页形状跑真实 paginate：291 赞 → 197，65 赞 → 53）。只抓到 20 人的唯一路径是：第 1 页成功，后续页都撞 418。新版本 paginate 会把已抓到的部分返回（endReason=ratelimited），所以 UI 显示 20/291。用 m 通道之后，同样 200 人只需 5 次请求（原来 weibo.com 通道含漏出页探测约 14 次；点赞列表两个通道都已关掉无依据的漏出页探测），而且换了一个限流桶。

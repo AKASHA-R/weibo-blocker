@@ -303,8 +303,9 @@
       pageMode: 'page',
       initial: 1,
       list: (r) => (r && r.data) || [],             // 响应 { ok, data:[...], total_number }，data 直接是数组
-      uid: (u) => u.user.id,                         // 每条记录的 uid 恒嵌在 .user 下
+      uid: (u) => (u && u.user ? u.user.id : null),  // 每条记录的 uid 嵌在 .user 下；单条缺 user 只跳过该条，不让整页抛错
       total: (r) => r && r.total_number,
+      noLeakProbe: true,                             // A.6.3：391/315 赞帖子第 11–30 页全空，无最后一页漏出
       next: () => null,
       // 显示名：docs/observations.md A.6.3（2026-12-18 真机）已实测 resp.data[].user.screen_name 存在。
       label: (u) => (u && u.user && u.user.screen_name) || '',
@@ -319,8 +320,9 @@
       pageSize: 50,
       wallPages: 4,
       list: (r) => (r && r.data && Array.isArray(r.data.data) ? r.data.data : []),
-      uid: (u) => u.user.id,
+      uid: (u) => (u && u.user ? u.user.id : null),
       total: (r) => r && r.data && r.data.total_number,
+      noLeakProbe: true,                             // A.6.6：291 赞帖子 p5–p8 全空（含 ceil(total/50)=6），无漏出
       next: () => null,
       label: (u) => (u && u.user && u.user.screen_name) || '',
     },
@@ -506,8 +508,11 @@
               await fetchBatched(W + 2, lastPage);                              // 无墙：抓全（尾页交给 extendTail）
             } else {
               // 有墙：只探测漏出页。用未截断的 ceil(total/20)——超出硬顶的页由 fetchAll 过滤并记 hardcap。
-              const realLast = Math.ceil(total / PS);
-              await fetchAll([realLast - 1, realLast, realLast + 1].filter((p) => p > W + 1));
+              // spec.noLeakProbe：点赞列表实测无漏出页（A.6.3 / A.6.6），探测只会白花请求、还可能在探测页撞 418。
+              if (!spec.noLeakProbe) {
+                const realLast = Math.ceil(total / PS);
+                await fetchAll([realLast - 1, realLast, realLast + 1].filter((p) => p > W + 1));
+              }
             }
           }
         }
@@ -554,7 +559,7 @@
   // 旧的顺序翻页逻辑，现仅用于 pageMode==='cursor'（契约：cursor 分支保持不动）。
   async function paginateSequential(spec, opts = {}) {
     const { onProgress, shouldStop, max = Infinity } = opts;
-    const doFetch = opts.fetchJson || weiboGet;
+    const doFetch = opts.fetchJson || (spec.host === 'm' ? transport.mGet : transport.weiboGet);
     const ids = [];
     const labels = new Map();
     const seen = new Set();

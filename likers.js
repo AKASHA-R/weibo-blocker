@@ -36,13 +36,10 @@
     return extractPostPermalink(node)?.mblogid ?? null;
   }
 
-  // base62短码 -> 数字mid：docs/observations.md A.6.3 实测 GET /ajax/statuses/show?id={mblogid}
-  // 直接返回整条微博 {ok:1, idstr:数字mid, user:{idstr}}，与帖子在博主时间线的位置无关、只需一次请求。
-  // （旧实现只查博主 mymblog 第 1 页，帖子不在最新一页就解析失败。）
-  // 返回数字 mid 字符串；拿不到或不是纯数字返回 null。weiboGet 的异常（418、ok:0 等）向上抛。
-  // 返回数字 mid 字符串；拿不到或不是纯数字返回 null。
-  // weibo.com 先查；它抛错（418 限流等）时回落 m.weibo.cn /statuses/show（A.6.6：weibo.com 整站 418 时 m 站照常可用），
-  // 两边都失败则抛 weibo.com 的原错误。作者校验对两条通道一视同仁。
+  // base62 短码 → 数字 mid。返回数字 mid 字符串；拿不到或不是纯数字返回 null。
+  // 先查 weibo.com GET /ajax/statuses/show?id={mblogid}（A.6.3：与帖子在时间线的位置无关、一次请求）；
+  // 它抛错（418 限流、帖子不可见等）时回落 m.weibo.cn /statuses/show（A.6.6：weibo.com 整站 418 时 m 站照常）。
+  // m 站结果必须带 data.user.id 才采用（否则无法校验作者，不能 fail-open），否则抛 weibo.com 的原错误。
   async function resolveNumericMid(ownerUid, mblogid, opts = {}) {
     const get = opts.weiboGet || core.weiboGet;
     let resp;
@@ -53,8 +50,9 @@
       let m;
       try { m = await mget(`/statuses/show?id=${encodeURIComponent(mblogid)}`); } catch (_) { throw webErr; }
       const d = m && m.data;
-      // m 站 data.mid / data.id 都是数字 mid；优先 mid（字符串，避免大整数精度问题）
-      resp = d ? { idstr: d.mid != null ? String(d.mid) : d.id, user: d.user ? { id: d.user.id } : undefined } : null;
+      if (!d || !d.user || d.user.id == null) throw webErr;
+      // data.mid / data.id 都是数字 mid；优先 mid，统一转字符串
+      resp = { idstr: String(d.mid != null ? d.mid : d.id), user: { id: d.user.id } };
     }
     if (!resp) return null;
     const mid = String(resp.idstr || resp.id || '');
@@ -72,42 +70,45 @@
   }
 
   // 双通道抓点赞者（docs/observations.md A.6.6）：
-  //  1. 先走 m.weibo.cn（每页 50 条，同样 ~200 墙只需约 5 次请求；与 weibo.com 分开限流）。
-  //     m 通道的 throttle 不做 418 冷却（maxCooldowns:0）——撞了就立刻换通道，不在这里干等 3 分钟。
-  //  2. m 通道抛错（后台不可用/HTTP 错/ok:0）或被限流（endReason=ratelimited）→ 回落 weibo.com 通道，
-  //     结果与 m 已抓部分按"m 在前"取并集去重，再按 max 截断。weibo.com 通道保留正常的 418 冷却重试。
-  //  3. 用户中断（stopped）不回落；m 正常抓完（exhausted/max/hardcap）不再花 weibo.com 的请求额度。
+  //  1. 先走 m.weibo.cn（每页 50 条，~200 墙约 5 次请求；与 weibo.com 分开限流）。m 通道 throttle 不做 418 冷却
+  //     （maxCooldowns:0），并且 m 通道的任何失败（418、通道无响应、HTTP 错、ok:0）都转成"限流"让 paginate
+  //     返回已抓部分——m 只是加速/绕行通道，它的错误不该丢掉已抓到的人（审查 I3）。
+  //  2. m 被"限流"、或 0 条但 total 不为 0（疑似降级响应，审查 I2）→ 回落 weibo.com（保留正常 418 冷却），
+  //     与 m 已抓部分按"m 在前"取并集去重，按 max 截断。weibo.com 的非限流错误照常上抛（审查 M1，铁律 H5）。
+  //  3. 用户中断（stopped）不回落；m 正常抓完不花 weibo.com 的请求额度。进度跨通道不回退（审查 M2）。
   //  opts.spec 存在时走旧的单通道路径（兼容旧调用与单测）。
   async function fetchPostLikers(numericMid, opts = {}) {
     const paginate = opts.paginate || core.paginate;
     const max = opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX;
-    const base = { arg: numericMid, max, shouldStop: opts.shouldStop, onProgress: opts.onProgress, onCooldown: opts.onCooldown };
-    if (opts.spec) return paginate(opts.spec, { ...base, throttle: opts.throttle });
+    const onProgress = opts.onProgress;
+    const base = { arg: numericMid, max, shouldStop: opts.shouldStop, onCooldown: opts.onCooldown };
+    if (opts.spec) return paginate(opts.spec, { ...base, onProgress, throttle: opts.throttle });
 
     const mkThrottle = opts.throttleFactory || ((o) => core.createThrottle({ ...core.FETCH_PACING, ...o }));
-    let mRes = null;
-    try {
-      mRes = await paginate(core.API_SPEC.postLikersM, {
-        ...base, fetchJson: opts.mGet || core.mGet,
-        throttle: mkThrottle({ maxCooldowns: 0, shouldStop: opts.shouldStop }),
-      });
-    } catch (e) {
-      core.warn('fetchPostLikers: m.weibo.cn 通道失败，改走 weibo.com', e && e.message);
-    }
-    if (mRes && mRes.endReason !== 'ratelimited') return { ...mRes, channel: 'm' };
-    if (mRes) core.warn(`fetchPostLikers: m.weibo.cn 通道限流（已抓 ${mRes.ids.length}），改走 weibo.com 补齐`);
+    const mget = opts.mGet || core.mGet;
+    const mFetch = async (path) => {
+      try { return await mget(path); } catch (e) {
+        if (e && (e.code === 'RATE_LIMITED' || e.code === 'STOPPED')) throw e;
+        const wrapped = new core.RateLimitedError(`m.weibo.cn 通道失败：${(e && e.message) || e}`);
+        wrapped.cause = e;
+        throw wrapped;
+      }
+    };
+    const mRes = await paginate(core.API_SPEC.postLikersM, {
+      ...base, onProgress, fetchJson: mFetch,
+      throttle: mkThrottle({ maxCooldowns: 0, shouldStop: opts.shouldStop }),
+    });
+    const suspiciousEmpty = mRes.ids.length === 0 && mRes.total !== 0 && mRes.endReason !== 'stopped';
+    if (mRes.endReason !== 'ratelimited' && !suspiciousEmpty) return { ...mRes, channel: 'm' };
+    core.warn(`fetchPostLikers: m.weibo.cn 通道未抓全（${mRes.endReason}，已抓 ${mRes.ids.length}），改走 weibo.com 补齐`, mRes.error && mRes.error.message);
 
-    let webRes;
-    try {
-      webRes = await paginate(core.API_SPEC.postLikers, {
-        ...base, fetchJson: opts.weiboGet,
-        throttle: opts.throttle || mkThrottle({ shouldStop: opts.shouldStop, onCooldown: opts.onCooldown }),
-      });
-    } catch (e) {
-      if (mRes && mRes.ids.length) return { ...mRes, channel: 'm', error: e };
-      throw e;
-    }
-    if (!mRes || !mRes.ids.length) return { ...webRes, channel: 'web' };
+    const mCount = mRes.ids.length;
+    const webRes = await paginate(core.API_SPEC.postLikers, {
+      ...base, fetchJson: opts.weiboGet,
+      onProgress: onProgress && ((n, t) => onProgress(Math.min(max, Math.max(mCount, n)), t)),
+      throttle: opts.throttle || mkThrottle({ shouldStop: opts.shouldStop, onCooldown: opts.onCooldown }),
+    });
+    if (!mCount) return { ...webRes, channel: 'web' };
 
     const ids = [];
     const seen = new Set();
@@ -118,6 +119,7 @@
     const labels = new Map([...(mRes.labels || []), ...(webRes.labels || [])]);
     const total = webRes.total != null ? webRes.total : mRes.total;
     const endReason = ids.length >= max ? 'max' : webRes.endReason;
+    if (onProgress) onProgress(ids.length, total);
     const out = { ids, labels, total, pages: (mRes.pages || 0) + (webRes.pages || 0), endReason,
       reachedWall: total != null && ids.length < total, channel: 'm+web' };
     if (endReason === 'ratelimited') out.error = webRes.error;
