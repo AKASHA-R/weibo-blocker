@@ -53,6 +53,9 @@
       buttons.push('resume', 'clear');
     } else if (failedN) {
       line2 = `✅ 已跑完，失败 ${failedN} 人`;
+      // 跑完只剩失败列表时也给「清空」：失败列表非空小条就常驻，确定性失败的人重新入队多半再失败，
+      // 没有清空入口小条永远消不掉（2026-12-19 对抗审查，对计划 Task 5 按钮表的修订）。idle 时清空只清名单与计数。
+      buttons.push('clear');
     }
     if (failedN) buttons.push('requeue');
     return { line1, line2, buttons };
@@ -64,6 +67,15 @@
     return (Array.isArray(state.items) && state.items.length > 0)
       || state.status === 'paused'
       || (Array.isArray(state.failed) && state.failed.length > 0);
+  }
+
+  // 「清空」前的确认文案：暂停中沿用计划文案（剩余人数）；跑完只剩失败列表时说清空的是失败列表
+  function clearConfirmText(state) {
+    const s = state || {};
+    const left = Array.isArray(s.items) ? s.items.length : 0;
+    const failedN = Array.isArray(s.failed) ? s.failed.length : 0;
+    if (s.status !== 'paused' && !left && failedN) return `清空失败列表中的 ${failedN} 人？`;
+    return `清空队列中剩余的 ${left} 人？`;
   }
 
   // 入队回复 → 面板/点赞状态条上的一句话。暂停只有用户点「继续」能解除，入队不会让它开跑，要说清楚。
@@ -542,10 +554,7 @@
     }
     async function act(kind) {
       if (busy) return;
-      if (kind === 'clear') {
-        const left = (lastState && Array.isArray(lastState.items)) ? lastState.items.length : 0;
-        if (!confirm(`清空队列中剩余的 ${left} 人？`)) return;
-      }
+      if (kind === 'clear' && !confirm(clearConfirmText(lastState))) return;
       busy = true;
       try {
         const r = await WB.queueCall(QUEUE_BTN_OP[kind]);
@@ -595,7 +604,7 @@
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
-    describeQueue, queueBarVisible, describeEnqueue, mountQueueBar, refreshQueueBar };
+    describeQueue, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

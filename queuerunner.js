@@ -18,6 +18,7 @@
   // 与 queue.js 的 WHITELIST_MAX_AGE_MS 同值（queue.js 只在后台加载，内容脚本拿不到，单测保证两者一致）
   const WHITELIST_MAX_AGE_MS = 3600000;
   const REPORTABLE = new Set(['ok', 'already', 'fail', 'transient']);
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   // 发一条队列消息给后台。无 chrome.runtime（扩展已重载/卸载）、lastError、{error}、空回复、抛错一律 reject。
   // opts.myUid 仅供单测注入，缺省取 extractMyUid()。
@@ -160,11 +161,21 @@
     }
   }
 
+  // 只有 weibo.com 主站标签页能当执行器（设计 §3：拉黑请求从 weibo.com 页面发出）。
+  // core.js 的请求固定发往 https://weibo.com，子域（s.weibo.com 等）标签页发出去是跨域请求，内容脚本受 CORS 约束，
+  // 白名单拉取失败会把整个队列自动暂停（2026-12-19 对抗审查）。判据与 ui.js 的 isSupportedHost 一致（单测保证）。
+  function isQueueHost(hostname) {
+    return hostname === 'weibo.com' || hostname === 'www.weibo.com';
+  }
+
   // 本标签页最多一个执行器。content.js 载入时与每 10 秒调用一次（接手机制）。
-  // deps 仅供单测注入（含 myUid），缺省走真实实现。
+  // deps 仅供单测注入（含 myUid、hostname），缺省走真实实现。
   let activeRun = null;
   function maybeRunQueue(deps) {
     if (activeRun) return;
+    const hostname = (deps && hasOwn(deps, 'hostname')) ? deps.hostname
+      : (typeof location !== 'undefined' ? location.hostname : '');
+    if (!isQueueHost(hostname)) return;
     const myUid = N((deps && deps.myUid !== undefined) ? deps.myUid : uidMod.extractMyUid());
     if (!myUid) return;
     activeRun = Promise.resolve()
@@ -173,7 +184,7 @@
       .finally(() => { activeRun = null; });
   }
 
-  const api = { WHITELIST_MAX_AGE_MS, queueCall, runQueue, maybeRunQueue };
+  const api = { WHITELIST_MAX_AGE_MS, queueCall, runQueue, maybeRunQueue, isQueueHost };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

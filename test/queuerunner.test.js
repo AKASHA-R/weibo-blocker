@@ -53,7 +53,7 @@ function setup(opts = {}) {
   const getState = async () => (await svc.handle({ op: 'get', myUid: MY }, 0)).state;
   const enqueue = (ids) => svc.handle({ op: 'enqueue', myUid: MY, entries: ents(...ids), source: 's' }, 0);
   const deps = (tabId = 1, extra = {}) => ({
-    call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, ...extra,
+    call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, hostname: 'weibo.com', ...extra,
   });
   return { store, now, hooks, svc, ops, makeCall, blocked, blockOne, wlCalls, buildWhitelist, saved, saveBlocked, getState, enqueue, deps };
 }
@@ -446,4 +446,31 @@ test('maybeRunQueue：myUid 为空什么都不做；本标签页已有执行器�
   await new Promise((r) => setTimeout(r, 20));
   assert.strictEqual(claims, 2);
   assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
+});
+
+test('maybeRunQueue：只在 weibo.com 主站标签页领执行权；子域（s.weibo.com 等）与未知域名一律不 claim', async () => {
+  const h = setup();
+  await h.enqueue([1, 2]);
+  let claims = 0;
+  const real = h.makeCall(1);
+  const call = async (op, args) => { if (op === 'claim') claims++; return real(op, args); };
+  for (const hostname of ['s.weibo.com', 'm.weibo.com', 'passport.weibo.com', 'card.weibo.com', '', undefined]) {
+    R.maybeRunQueue(h.deps(1, { call, myUid: MY, hostname }));
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.strictEqual(claims, 0);
+  assert.deepStrictEqual(h.blocked, []);
+  assert.strictEqual((await h.getState()).status, 'running');   // 子域没去拉白名单失败、没把队列暂停
+
+  R.maybeRunQueue(h.deps(1, { call, myUid: MY, hostname: 'www.weibo.com' }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(claims, 1);
+  assert.deepStrictEqual(h.blocked, ['1', '2']);
+});
+
+test('isQueueHost 与 ui.isSupportedHost 判据一致（执行器与主页面板同只认主站）', () => {
+  const ui = require('../ui.js');
+  for (const h of ['weibo.com', 'www.weibo.com', 's.weibo.com', 'm.weibo.cn', 'weibo.com.evil.com', '']) {
+    assert.strictEqual(R.isQueueHost(h), ui.isSupportedHost(h), h);
+  }
 });

@@ -249,9 +249,9 @@ test('试跑满 300 停下', async () => { /* 入队 305 人 → blockOne 调 30
 - 小条：所有 `weibo.com` 页面右下角，队列非空、或 paused、或失败列表非空时显示；位置在 `#wb-liker-status` 之上不重叠；每 2 秒 `queueCall('get')` 刷新（页面隐藏时跳过）。`describeQueue` 输出：
   - line1：`拉黑队列  剩 {items.length} · 已完成 {done} · 失败 {failed}`
   - line2：running → `▶ 运行中（每秒 1 个，约 {ceil(items/60)} 分钟）`；paused → `⏸ ` + Global Constraints 的暂停原因文案 + `（剩余 {n} 人已保留）`；idle 且失败非空 → `✅ 已跑完，失败 {n} 人`
-  - buttons：running → `['pause']`；paused → `['resume','clear']`；失败非空时追加 `'requeue'`
-  - 点「继续」后调用 `maybeRunQueue()`。「清空」前用 `confirm('清空队列中剩余的 N 人？')`。
-- `content.js`：载入时 `mountQueueBar()` + `maybeRunQueue()`；`setInterval(maybeRunQueue, 10000)`（接手机制）。
+  - buttons：running → `['pause']`；paused → `['resume','clear']`；idle 且失败非空 → `['clear']`；失败非空时追加 `'requeue'`（2026-12-19 对抗审查修订：原表 idle 只有 requeue，确定性失败的人会让小条永远消不掉）
+  - 点「继续」后调用 `maybeRunQueue()`。「清空」前用 `confirm('清空队列中剩余的 N 人？')`；idle 只剩失败列表时为 `confirm('清空失败列表中的 N 人？')`。
+- `content.js`：载入时 `mountQueueBar()` + `maybeRunQueue()`；`setInterval(maybeRunQueue, 10000)`（接手机制）。`maybeRunQueue` 只在 `weibo.com` / `www.weibo.com` 主站标签页领执行权（2026-12-19 对抗审查修订：子域标签页向 `https://weibo.com` 发请求是跨域，白名单拉取失败会把队列自动暂停）；小条仍在所有页面显示。
 - `manifest.json`：`content_scripts[1].js` 按 Global Constraints 顺序加入 `queuerunner.js`；`version` → `2.3.0`。
 - `CLAUDE.md`：更新加载顺序铁律；补一条"队列状态只归后台 `queue.js` 服务所有，内容脚本不得直接读写 `wb_queue_*`"；shim 一条注明 `core.js`/`queue.js` 兼容 `self`；"已知接受的风险"加"后台队列未过真机，节拍绕开隐藏标签页节流是未验证假设（见 spec §8）"。
 
