@@ -291,9 +291,12 @@
     return paginateSequential(spec, opts);
   }
 
+  // 页号区间。上界先截到 PAGINATE_HARD_PAGE_CAP 再生成——total_number 实测见过 4e8 这种异常值，
+  // 不截断会生成上亿长的数组（第二轮审查 A：堆涨 807MB）。超出硬顶的页本来也不会抓。
   function rangeInclusive(a, b) {
+    const end = Math.min(b, LIMITS.PAGINATE_HARD_PAGE_CAP);
     const out = [];
-    for (let i = a; i <= b; i++) out.push(i);
+    for (let i = a; i <= end; i++) out.push(i);
     return out;
   }
 
@@ -306,6 +309,10 @@
   //  4. 结果按页号升序 + 页内顺序去重合并（并发不改变结果顺序），max 截断在合并后做。
   //  5. 418 被 throttle 重试到放弃 → 返回已抓部分（endReason='ratelimited'）；StoppedError → 'stopped'；
   //     其他错误（含 ok:0 的 H5 隐私错误）照旧向上抛——铁律。
+  //  6. opts.noWall（本人关注列表 = 白名单专用）：不做第 WALL_PAGES+1 页墙判定——本人列表第 11 页
+  //     偶然为空会被误判"有墙"，只拿到一部分却报 exhausted，绕过白名单完整性检查 = 误伤。
+  //     改为按页号分批（每批 WALL_PAGES 页）从 2 抓到 lastPage，某一整批全空就停（防 total 异常跑飞）。
+  //  7. 无墙抓全（noWall 或第 WALL_PAGES+1 页非空）都走分批 + 整批全空即停；lastPage 先截到硬顶。
   async function paginatePages(spec, opts) {
     const { onProgress, shouldStop, max = Infinity } = opts;
     const doFetch = opts.fetchJson || weiboGet;
@@ -423,20 +430,39 @@
       }
     }
 
+    // 无墙抓全：从 from 到 to（已截到硬顶）按 W 页一批抓，某一整批全部抓到且全空 → 停。
+    // 防 total 异常（如 4e8）时一路请求到硬顶；真实列表里连续 W 页全空 = 已到底。
+    async function fetchBatched(from, to) {
+      for (let start = from; start <= to; start += W) {
+        if (failure || prefixSatisfied()) return;
+        const batch = rangeInclusive(start, Math.min(start + W - 1, to));
+        if (!batch.length) return;
+        await fetchAll(batch);
+        if (failure) return;
+        if (batch.every((p) => pagesData.has(p) && pagesData.get(p).length === 0)) return;
+      }
+    }
+
     await fetchAll([1]);
     if (!failure && pagesData.has(1)) {
       if (total == null) {
         await sequentialRest();
       } else {
-        const lastPage = Math.ceil(total / LIMITS.PAGE_SIZE);
-        const firstBatch = rangeInclusive(2, Math.min(lastPage, W));
-        if (lastPage > W) firstBatch.push(W + 1);
-        await fetchAll(firstBatch);
-        if (!failure && lastPage > W && pagesData.has(W + 1)) {
-          if (pagesData.get(W + 1).length > 0) {
-            await fetchAll(rangeInclusive(W + 2, lastPage + 1));           // 无墙：抓全
-          } else {
-            await fetchAll([lastPage - 1, lastPage, lastPage + 1].filter((p) => p > W + 1)); // 有墙：只探测漏出页
+        const lastPage = Math.min(Math.ceil(total / LIMITS.PAGE_SIZE), CAP);
+        if (opts.noWall) {
+          await fetchBatched(2, lastPage);
+        } else {
+          const firstBatch = rangeInclusive(2, Math.min(lastPage, W));
+          if (lastPage > W) firstBatch.push(W + 1);
+          await fetchAll(firstBatch);
+          if (!failure && lastPage > W && pagesData.has(W + 1)) {
+            if (pagesData.get(W + 1).length > 0) {
+              await fetchBatched(W + 2, lastPage);                              // 无墙：抓全（尾页交给 extendTail）
+            } else {
+              // 有墙：只探测漏出页。用未截断的 ceil(total/20)——超出硬顶的页由 fetchAll 过滤并记 hardcap。
+              const realLast = Math.ceil(total / LIMITS.PAGE_SIZE);
+              await fetchAll([realLast - 1, realLast, realLast + 1].filter((p) => p > W + 1));
+            }
           }
         }
         await extendTail();
