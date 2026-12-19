@@ -149,9 +149,165 @@
     return s;
   }
 
+  // ── 后台服务（本文件下半）：持久化 + 执行权租约 + 消息处理 ─────────────
+  // 只在扩展后台（service worker）里实例化一份；内容脚本经 chrome.runtime 消息访问。
+  // 执行权（租约）只存内存：后台被休眠重启后租约丢失，由原执行标签页的下一条消息重新取得。
+
+  const AUTO_PAUSE_CODES = new Set(['ratelimited', 'whitelist']);
+  const MAX_SLEEP_MS = 1000;
+  const storeKey = (myUid) => `wb_queue_${myUid}`;
+
+  // 存储里读出的对象补齐缺省字段，防止旧版本/损坏数据让纯函数崩溃
+  function reviveState(raw) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items)) return emptyState();
+    const base = emptyState();
+    return {
+      ...base,
+      ...raw,
+      counts: { ...base.counts, ...(raw.counts || {}) },
+      failed: Array.isArray(raw.failed) ? raw.failed : [],
+      trial: { ...base.trial, ...(raw.trial || {}) },
+    };
+  }
+
+  function createQueueService(opts) {
+    const store = opts.store;
+    const now = opts.now || (() => Date.now());
+    const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+
+    const states = new Map();   // myUid -> State（已从存储加载的）
+    const leases = new Map();   // myUid -> { tabId, until }
+    const chains = new Map();   // myUid -> Promise（同一账号的消息串行处理）
+
+    function holder(myUid) {
+      const l = leases.get(myUid);
+      if (!l) return null;
+      if (now() > l.until) { leases.delete(myUid); return null; }
+      return l.tabId;
+    }
+    function grant(myUid, tabId) { leases.set(myUid, { tabId, until: now() + LEASE_MS }); }
+    function release(myUid) { leases.delete(myUid); }
+    const runnable = (s) => s.status === 'running' && s.items.length > 0;
+    // 持有者续约；无人持有（含后台重启后）且队列可跑时授予给 tabId。返回当前持有者
+    function touch(myUid, tabId, s) {
+      const h = holder(myUid);
+      if (h === tabId || (h === null && tabId != null && runnable(s))) { grant(myUid, tabId); return tabId; }
+      return h;
+    }
+
+    async function load(myUid) {
+      if (states.has(myUid)) return states.get(myUid);
+      const key = storeKey(myUid);
+      const rec = (await store.get(key)) || {};
+      const s = reviveState(rec[key]);
+      states.set(myUid, s);
+      return s;
+    }
+    // 先落盘再提交到内存：落盘失败则内存不前进，保持两者一致
+    async function commit(myUid, next) {
+      await store.set({ [storeKey(myUid)]: next });
+      states.set(myUid, next);
+      return next;
+    }
+
+    function serial(myUid, fn) {
+      const prev = chains.get(myUid) || Promise.resolve();
+      const run = prev.then(fn, fn);
+      chains.set(myUid, run.catch(() => {}));
+      return run;
+    }
+
+    async function process(msg, myUid, tabId) {
+      const s = await load(myUid);
+      switch (msg.op) {
+        case 'get':
+          return { state: s };
+        case 'enqueue': {
+          const r = enqueue(s, msg.entries, msg.source, now());
+          await commit(myUid, r.state);
+          return { state: r.state, added: r.added, dupes: r.dupes };
+        }
+        case 'pause': {
+          const next = await commit(myUid, pauseQueue(s, 'user', now()));
+          release(myUid);
+          return { state: next };
+        }
+        case 'resume':
+          return { state: await commit(myUid, resumeQueue(s)) };
+        case 'clear': {
+          const next = await commit(myUid, clearQueue(s));
+          release(myUid);
+          return { state: next };
+        }
+        case 'requeueFailed':
+          return { state: await commit(myUid, requeueFailed(s, now())) };
+        case 'claim': {
+          const h = holder(myUid);
+          const ok = runnable(s) && (h === null || h === tabId) && tabId != null;
+          if (ok) grant(myUid, tabId);
+          return { ok, state: s };
+        }
+        case 'next': {
+          if (!s.items.length) { if (holder(myUid) === tabId) release(myUid); return { stop: 'empty' }; }
+          if (s.status !== 'running') { if (holder(myUid) === tabId) release(myUid); return { stop: 'not-running' }; }
+          if (touch(myUid, tabId, s) !== tabId) return { stop: 'lock' };
+          return { item: head(s) };
+        }
+        case 'report': {
+          const h = holder(myUid);
+          // 只拒绝"别的标签页正持有执行权"的情况；无人持有（后台重启、刚被暂停）时照收，
+          // applyResult 自己会忽略不在队头的 uid，不会复活或重复计数
+          if (h !== null && h !== tabId) return { stop: 'lock' };
+          const next = applyResult(s, msg.uid, msg.result, now());
+          if (next !== s) await commit(myUid, next);
+          touch(myUid, tabId, next);
+          return { state: next };
+        }
+        case 'autoPause': {
+          if (!AUTO_PAUSE_CODES.has(msg.code)) return { error: `未知的自动暂停原因：${msg.code}` };
+          const next = await commit(myUid, pauseQueue(s, msg.code, now()));
+          release(myUid);
+          return { state: next };
+        }
+        case 'sleepCheck':
+          return { keepGoing: touch(myUid, tabId, s) === tabId && s.status === 'running' };
+        default:
+          return { error: `未知的队列操作：${msg.op}` };
+      }
+    }
+
+    const OPS = new Set(['get', 'enqueue', 'pause', 'resume', 'clear', 'requeueFailed',
+      'claim', 'next', 'report', 'autoPause', 'sleep']);
+
+    async function handle(msg, tabId) {
+      if (!msg || typeof msg !== 'object') return { error: '消息格式错误' };
+      const myUid = N(msg.myUid);
+      if (!myUid) return { error: 'myUid 为空，拒绝操作队列' };
+      if (!OPS.has(msg.op)) return { error: `未知的队列操作：${msg.op}` };
+      try {
+        if (msg.op === 'sleep') {
+          // 睡眠在串行链之外进行：睡眠期间到达的暂停/清空等消息不被阻塞，醒来再判断是否继续
+          const ms = Math.min(Math.max(0, Number(msg.ms) || 0), MAX_SLEEP_MS);
+          await sleep(ms);
+          return await serial(myUid, () => process({ op: 'sleepCheck' }, myUid, tabId));
+        }
+        return await serial(myUid, () => process(msg, myUid, tabId));
+      } catch (e) {
+        return { error: String((e && e.message) || e) };
+      }
+    }
+
+    function tabRemoved(tabId) {
+      for (const [myUid, l] of leases) if (l.tabId === tabId) leases.delete(myUid);
+    }
+
+    return { handle, tabRemoved };
+  }
+
   const api = {
     TRIAL_LIMIT, FAIL_ABORT, WHITELIST_MAX_AGE_MS, LEASE_MS,
     emptyState, head, enqueue, applyResult, pauseQueue, resumeQueue, clearQueue, requeueFailed,
+    createQueueService,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
