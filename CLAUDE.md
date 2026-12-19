@@ -10,7 +10,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 - **目标用户只能经 `uid.js` 的 `parseProfilePath` + `resolveTargetUser`（`/ajax/profile/info?uid|screen_name|custom=`）确定**——`/n/昵称`、个性域名主页的 URL/DOM 里没有 uid（A.6.1）。不要加回 `[data-uid]`、内联脚本 `"oid"` 之类猜测兜底：取错 uid = 拉黑错人的关注。
 - **点赞者双通道（A.6.6）**：`likers.fetchPostLikers` 先走 m.weibo.cn（`API_SPEC.postLikersM`，经 `background.js` 代理，`core.mGet`），撞 418 / 出错再回落 weibo.com 并取并集。`background.js` 只代理白名单只读路径（`isAllowedPath`），**不要把它改成通用代理**；新增 m 站路径先在 A.6.6 实测记录。`paginate` 的每页条数/墙页数取 `spec.pageSize`/`spec.wallPages`，缺省 20/10。
 - **`paginate()` 遇空页不能当到底**：非本人列表第 11 页起被墙，但 `ceil(total/20)` 那一页会漏出数据（A.6.2）；`count` 被服务端压到 20。改分页逻辑前先读 A.6.2。
-- **白名单逻辑只有 `whitelist.js` 的 `buildMyWhitelist` 一份**，供关注拉黑和点赞拉黑共用，不要另写一套。
+- **白名单逻辑只有 `whitelist.js` 的 `buildMyWhitelist` 一份**，供关注拉黑和点赞拉黑共用，不要另写一套。缓存是**增量校验**而非定时过期（2026-12-19）：全量后长期保留，10 分钟内零请求复用；之后每次只拉"我的关注"第 1 页，`total_number` 与全量那次一致且第 1 页的人全在缓存里才复用，否则全量；7 天强制全量。比对的是缓存记录里的 `total`（全量时的 `total_number`），**不要改成比缓存人数**——两者常不相等（A.6.2），改了会每次都判不一致、退回全量。`endReason==='max'` 的截断结果不写 `total`。扩展重载后旧页面的 storage 失效必须报"请刷新页面"，不能吞成"没缓存"（那正是"每次都重抓白名单"的成因之一）。
 - **UID 比较前必须过 `normalizeUid()`**，禁止 number/string 混比；`myUid` 取不到时上层必须中止，不能在无白名单保护下继续拉黑。
 - **不做拉黑粉丝、不做拉黑评论点赞者**——两者均实测确认接口层面不可行（粉丝列表对非本人 404；评论点赞接口 404 且前端无引用），已从范围移除，不要重新加回。
 - **`uid.js` 的 `extractMyUid()` 里那段读 `document.documentElement` 的 `data-wb-my-uid` 兜底不能删**——content script 默认跑在隔离世界，读不到页面主世界的 `window.$CONFIG`（2026-07-20 真机实测确认，详见 `docs/observations.md` A.1）。这个属性是 `config-bridge.js`（`manifest.json` 里 `world:"MAIN"` 的独立注入条目）转写过来的，两者要么一起改，要么都别动。

@@ -55,6 +55,15 @@
     return s;
   }
 
+  // 白名单来源说明（whitelist.js 的 onSource 回调），拼进结果文案，让用户看得到这次有没有重抓
+  function whitelistSourceNote(info) {
+    if (!info) return '';
+    if (info.source === 'cache') return '（白名单用缓存，0 次请求）';
+    if (info.source === 'verified') return '（白名单缓存校验通过，1 次请求）';
+    if (info.source === 'full') return '（白名单已全量更新，之后会复用）';
+    return '';
+  }
+
   function cooldownText(ms, nth) {
     return `触发微博限流（第 ${nth} 次），冷却 ${Math.round(ms / 1000)} 秒后自动继续，自动降速…`;
   }
@@ -207,8 +216,9 @@
         if (WB.normalizeUid(targetUid) === WB.normalizeUid(myUid)) { status.textContent = '❌ 这是你自己的主页，已中止'; return; }
 
         status.textContent = '构建白名单（拉取我的关注）…';
+        let wlInfo = null;
         const whitelist = await WB.buildMyWhitelist({
-          myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
+          myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, onSource: (i) => { wlInfo = i; },
           onProgress: (n) => { status.textContent = `白名单：已拉我的关注 ${n} 人`; },
           onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
           shouldStop: () => stopFlag,
@@ -228,7 +238,7 @@
         const inWl = ids.filter((id) => whitelist.has(id)).length;
         const inBlocked = ids.length - inWl - reviewList.length;
         const note = fetchNote(fetched);
-        const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
+        const excl = `已排除白名单 ${inWl} 人${whitelistSourceNote(wlInfo)}` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
         if (reviewList.length === 0) {
           status.textContent = `共抓到 ${ids.length} 人${note}，${excl}，没有需要拉黑的对象`;
           return;
@@ -289,8 +299,9 @@
       if (!numericMid) { sink.set('❌ 无法解析这条微博的 mid，已中止'); return; }
 
       sink.set('构建白名单（拉我的关注）…');
+      let wlInfo = null;
       const whitelist = await WB.buildMyWhitelist({
-        myUid, paginate: WB.paginate, spec: WB.API_SPEC.following,
+        myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, onSource: (i) => { wlInfo = i; },
         onProgress: (n) => sink.set(`白名单：已拉我的关注 ${n} 人`),
         onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
         shouldStop: () => stopFlag,
@@ -311,7 +322,7 @@
       const inWl = ids.filter((id) => whitelist.has(id)).length;
       const inBlocked = ids.length - inWl - reviewList.length;
       const note = fetchNote(fetched);
-      const excl = `已排除白名单 ${inWl} 人` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
+      const excl = `已排除白名单 ${inWl} 人${whitelistSourceNote(wlInfo)}` + (inBlocked ? `、此前已拉黑 ${inBlocked} 人` : '');
       if (reviewList.length === 0) {
         sink.set(`共抓取到 ${ids.length} 名点赞者${note}，${excl}，没有需要拉黑的对象`);
         return;
@@ -529,7 +540,7 @@
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, normalizeSpeed, describeBlockResult,
-    isSupportedHost, fetchNote };
+    isSupportedHost, fetchNote, whitelistSourceNote };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

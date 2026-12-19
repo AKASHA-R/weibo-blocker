@@ -145,3 +145,11 @@ test('fetchNote hardcap 不说成平台墙', () => {
 test('fetchNote 完整抓到 → 空串', () => {
   assert.strictEqual(fetchNote({ endReason: 'exhausted', reachedWall: false, total: 20, ids: new Array(20) }), '');
 });
+
+test('whitelistSourceNote：告诉用户白名单这次花了几次请求', () => {
+  const { whitelistSourceNote } = require('../ui.js');
+  assert.match(whitelistSourceNote({ source: 'cache', size: 300 }), /缓存.*0 次请求/);
+  assert.match(whitelistSourceNote({ source: 'verified', size: 300 }), /校验.*1 次请求/);
+  assert.match(whitelistSourceNote({ source: 'full', size: 300 }), /全量/);
+  assert.strictEqual(whitelistSourceNote(null), '');
+});
