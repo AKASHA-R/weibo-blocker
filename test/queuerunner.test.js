@@ -641,3 +641,24 @@ test('blockOne 抛意外错误时，上报的原因是这次错误自己的 mess
   assert.strictEqual(s.failed[0].reason, '这次的意外');
   assert.strictEqual(s.lastError.message, '这次的意外');
 });
+
+test('端到端：限流暂停 → 10 分钟内再开跑不发请求 → 到点后自动恢复并接着拉黑', async () => {
+  let limited = true;
+  const h = setup({ blockResult: () => (limited ? 'ratelimited' : 'ok') });
+  await h.enqueue([1, 2]);
+  await R.runQueue(h.deps());                                   // 冷却用尽 → 自动暂停 ratelimited
+  let s = await h.getState();
+  assert.strictEqual(s.pause.code, 'ratelimited');
+  assert.ok(Number.isFinite(s.pause.retryAt));
+  const sent = h.blocked.length;
+  const r1 = await R.runQueue(h.deps());                        // 还没到点：拿不到执行权
+  assert.strictEqual(r1.stopReason, 'not-claimed');
+  assert.strictEqual(h.blocked.length, sent);
+  limited = false;
+  h.now.advance(s.pause.retryAt - h.now() + 1);
+  await R.runQueue(h.deps());                                   // 到点：自动恢复
+  s = await h.getState();
+  assert.strictEqual(s.status, 'idle');
+  assert.strictEqual(s.counts.done, 2);
+  assert.strictEqual(s.autoRetries, 0);                         // 有人成功后清零
+});

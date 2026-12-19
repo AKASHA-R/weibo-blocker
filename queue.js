@@ -11,6 +11,11 @@
   // 同一个人最多试 FAIL_ABORT 次（临时性失败留队头重试），仍不行就移入失败列表、队列继续；
   // 连续 FAIL_ABORT 个不同的人都失败才自动暂停（按人计，不按次计——2026-12-19 用户反馈「每次失败都要手动点继续」）。
   const FAIL_ABORT = 3;
+  // 整体性暂停的自动重试（2026-12-19 用户同意）：限流 / 连续 3 人失败 / 白名单核对失败 这三种暂停，
+  // 隔 10 分钟 → 30 分钟 → 1 小时自动恢复一次；连续 3 次自动恢复之间没有任何人拉黑成功，就不再自动恢复，等用户点继续。
+  // 用户自己点的暂停（user）和首次试跑闸门（trial）永不自动恢复。
+  const AUTO_RETRY_DELAYS_MS = [10 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
+  const AUTO_RETRY_CODES = new Set(['ratelimited', 'fails', 'whitelist']);
   const WHITELIST_MAX_AGE_MS = 3600000;  // 运行中白名单超过 1 小时在下一个人之前再刷新
   const LEASE_MS = 30000;                // 执行权租约 30 秒无续约即失效
 
@@ -27,6 +32,7 @@
       failed: [],
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
+      autoRetries: 0,                                      // 连续自动重试次数；有人拉黑成功或用户点继续即清零
       lastError: null,                                     // 最近一次失败 { uid, message, at }；成功后清空
     };
   }
@@ -69,6 +75,26 @@
   }
 
   // detail（可选）：这次失败的原因文案（执行器从 blocker.getLastBlockError 取），记进 lastError 与失败条目的 reason。
+  // 暂停信息：可自动重试的原因且次数没用完时带 retryAt
+  function makePause(s, code, now) {
+    const p = { code, at: now };
+    const n = s.autoRetries || 0;
+    if (AUTO_RETRY_CODES.has(code) && n < AUTO_RETRY_DELAYS_MS.length) p.retryAt = now + AUTO_RETRY_DELAYS_MS[n];
+    return p;
+  }
+
+  // 到点的自动重试：恢复运行并记 1 次；没到点 / 不是可自动重试的暂停 → 原样返回同一个引用
+  function autoResumeDue(state, now) {
+    const p = state && state.pause;
+    if (!state || state.status !== 'paused' || !p || !Number.isFinite(p.retryAt) || now < p.retryAt) return state;
+    const s = clone(state);
+    s.pause = null;
+    s.consecutiveFail = 0;
+    s.autoRetries = (s.autoRetries || 0) + 1;
+    s.status = s.items.length ? 'running' : 'idle';
+    return s;
+  }
+
   function toFailed(item, now, detail) {
     const { tries, ...rest } = item;                       // eslint-disable-line no-unused-vars
     const f = { ...rest, failedAt: now };
@@ -89,6 +115,7 @@
       s.counts.done++;                                     // done = 成功总数，already 是其子集
       if (result === 'already') s.counts.already++;
       s.consecutiveFail = 0;
+      s.autoRetries = 0;                                   // 有人拉黑成功：自动重试重新计数
       s.lastError = null;
     } else if (result === 'skipped') {
       s.items.shift();
@@ -118,7 +145,7 @@
     // 自动暂停只在运行中触发：用户已暂停时不改写原因
     if (s.status === 'running') {
       if (s.consecutiveFail >= FAIL_ABORT) {
-        s.status = 'paused'; s.pause = { code: 'fails', at: now };
+        s.status = 'paused'; s.pause = makePause(s, 'fails', now);
       } else if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT && SENT_RESULTS.has(result)) {
         s.status = 'paused'; s.pause = { code: 'trial', at: now };
       } else if (!s.items.length) {
@@ -132,7 +159,7 @@
     const s = clone(state);
     if (s.status === 'paused') return s;                   // 已暂停：保留第一个原因（如 trial 不被 user 覆盖）
     s.status = 'paused';
-    s.pause = { code, at: now };
+    s.pause = makePause(s, code, now);
     return s;
   }
 
@@ -141,6 +168,7 @@
     if (s.status !== 'paused') return s;
     if (s.pause && s.pause.code === 'trial') s.trial.passed = true;   // 试跑暂停后点继续 = 试跑通过
     s.pause = null;
+    s.autoRetries = 0;                                     // 用户亲自点了继续：自动重试重新计数
     s.consecutiveFail = 0;                                 // 用户确认后重新计数，避免继续后第一次失败就再停
     s.status = s.items.length ? 'running' : 'idle';
     return s;
@@ -287,7 +315,7 @@
     }
 
     async function process(msg, myUid, tabId, ctx) {
-      const s = await load(myUid);
+      let s = await load(myUid);
       if (ctx) ctx.before = s;
       switch (msg.op) {
         case 'get':
@@ -306,6 +334,9 @@
         case 'requeueFailed':
           return { state: await commit(myUid, requeueFailed(s, now()), ctx) };
         case 'claim': {
+          // 自动重试到点：在这里恢复（各标签页每 10 秒 claim 一次；get 只读不触发）
+          const resumed = autoResumeDue(s, now());
+          if (resumed !== s) { await commit(myUid, resumed, ctx); s = resumed; }
           const h = holder(myUid);
           const ok = runnable(s) && (h === null || h === tabId) && tabId != null && !closedTabs.has(tabId);
           if (ok) {                                        // 新一次开跑：解除该标签页的吊销
@@ -395,6 +426,7 @@
 
   const api = {
     TRIAL_LIMIT, FAIL_ABORT, WHITELIST_MAX_AGE_MS, LEASE_MS,
+    AUTO_RETRY_DELAYS_MS, autoResumeDue,
     emptyState, head, enqueue, applyResult, pauseQueue, resumeQueue, clearQueue, requeueFailed,
     createQueueService,
   };

@@ -521,3 +521,16 @@ test('describeQueue：只有连续失败暂停才显示最近错误；用户暂�
   assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'user', at: 0 } }).line2, /最近错误/);
   assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'ratelimited', at: 0 } }).line2, /最近错误/);
 });
+
+test('describeQueue：会自动重试的暂停写明几点重试、第几次；重试用尽写明需要手动继续', () => {
+  const { describeQueue } = require('../ui.js');
+  const Q2 = require('../queue.js');
+  const at = new Date(2026, 11, 19, 3, 5).getTime();
+  const base = { ...Q2.emptyState(), status: 'paused', items: [{ uid: '2', label: '', source: 's', addedAt: 0 }] };
+  assert.strictEqual(describeQueue({ ...base, autoRetries: 1, pause: { code: 'ratelimited', at: 0, retryAt: at } }).line2,
+    '⏸ 触发微博限流，冷却后仍未恢复，已暂停；03:05 自动重试（第 2/3 次）（剩余 1 人已保留）');
+  assert.strictEqual(describeQueue({ ...base, autoRetries: 3, pause: { code: 'ratelimited', at: 0 } }).line2,
+    '⏸ 触发微博限流，冷却后仍未恢复，已暂停；已自动重试 3 次仍未恢复，请检查后手动点继续（剩余 1 人已保留）');
+  assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'user', at: 0 } }).line2, /自动重试/);
+  assert.doesNotMatch(describeQueue({ ...base, autoRetries: 3, pause: { code: 'trial', at: 0 } }).line2, /自动重试/);
+});

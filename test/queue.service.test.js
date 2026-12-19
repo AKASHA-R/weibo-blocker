@@ -722,3 +722,21 @@ test('report：队头第 3 次 transient 被移入失败列表时，onCommit 收
   const reports = evts.filter((e) => e.op === 'report');
   assert.deepStrictEqual(reports.map((e) => e.msg.result), ['transient', 'transient', 'fail']);
 });
+
+test('claim：自动重试时间没到 → 不给执行权；到点 → 自动恢复并给执行权，状态落盘', async () => {
+  let t = 1000;
+  const store = memStore();
+  const svc = createQueueService({ store, now: () => t, sleep: async () => {} });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  t += 10 * 60 * 1000 - 1;
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.status, 'paused');   // get 不触发恢复
+  t += 1;
+  const c = await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(c.state.status, 'running');
+  assert.strictEqual(c.state.autoRetries, 1);
+  assert.strictEqual(store.db ? store.db.wb_queue_9.status : (await store.get('wb_queue_9')).wb_queue_9.status, 'running');
+});

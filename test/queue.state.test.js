@@ -25,7 +25,7 @@ test('emptyState：空闲、无暂停、计数全 0、试跑未通过', () => {
   assert.deepStrictEqual(Q.emptyState(), {
     items: [], status: 'idle', pause: null,
     counts: { done: 0, already: 0, failed: 0, skipped: 0 },
-    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, lastError: null,
+    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, autoRetries: 0, lastError: null,
   });
   assert.strictEqual(Q.head(Q.emptyState()), null);
 });
@@ -43,7 +43,8 @@ test('enqueue：暂停中入队不恢复运行', () => {
   const s = Q.pauseQueue(Q.enqueue(Q.emptyState(), [e('1')], 's', 1).state, 'fails', 2);
   const r = Q.enqueue(s, [e('2')], 's', 3).state;
   assert.strictEqual(r.status, 'paused');
-  assert.deepStrictEqual(r.pause, { code: 'fails', at: 2 });
+  assert.deepStrictEqual(r.pause, s.pause);                    // 入队不改暂停信息（含自动重试时间）
+  assert.strictEqual(r.pause.code, 'fails');
   assert.deepStrictEqual(r.items.map((i) => i.uid), ['1', '2']);
 });
 
@@ -119,7 +120,7 @@ test('applyResult：连续第 3 个人失败时自动暂停 fails', () => {
   assert.strictEqual(s.status, 'running');                     // 才 2 个人失败
   s = Q.applyResult(s, '3', 'fail', 5);
   assert.strictEqual(s.status, 'paused');
-  assert.deepStrictEqual(s.pause, { code: 'fails', at: 5 });
+  assert.deepStrictEqual(s.pause, { code: 'fails', at: 5, retryAt: 5 + 10 * 60 * 1000 });
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['4', '5']);   // 剩下的人保留
 });
 
@@ -265,7 +266,7 @@ test('暂停中「清空」不解除暂停：清空后再入队仍 paused，只�
     const p = Q.pauseQueue(Q.enqueue(Q.emptyState(), uids(2), 's', 1).state, code, 2);
     const r = Q.enqueue(Q.clearQueue(p), uids(2, 100), 's', 3).state;
     assert.strictEqual(r.status, 'paused');
-    assert.deepStrictEqual(r.pause, { code, at: 2 });
+    assert.deepStrictEqual(r.pause, p.pause);                  // 清空 + 再入队都不改暂停信息
   }
   const fr = Q.enqueue(Q.clearQueue(f), uids(2, 100), 's', 50).state;
   assert.strictEqual(fr.status, 'paused');
@@ -432,4 +433,63 @@ test('微博明确拒绝（fail）连续 3 人同样暂停；中间有人成功�
   let t = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3'), e('4')], 's', 1).state;
   t = reportN(t, 3, 'fail');
   assert.strictEqual(t.pause.code, 'fails');
+});
+
+// ── 2026-12-19 用户同意：整体性暂停（限流 / 连续 3 人失败 / 白名单核对失败）自动重试，
+// 间隔 10 分钟 → 30 分钟 → 1 小时；连续 3 次自动重试都没有任何人拉黑成功才彻底停下等用户。
+const MIN = 60 * 1000;
+const three = () => Q.enqueue(Q.emptyState(), uids(9), 's', 1).state;
+test('自动重试：ratelimited / whitelist / fails 暂停带 retryAt（首次 10 分钟后）；user / trial 不带', () => {
+  assert.deepStrictEqual(Q.AUTO_RETRY_DELAYS_MS, [10 * MIN, 30 * MIN, 60 * MIN]);
+  assert.deepStrictEqual(Q.pauseQueue(three(), 'ratelimited', 1000).pause, { code: 'ratelimited', at: 1000, retryAt: 1000 + 10 * MIN });
+  assert.deepStrictEqual(Q.pauseQueue(three(), 'whitelist', 1000).pause, { code: 'whitelist', at: 1000, retryAt: 1000 + 10 * MIN });
+  assert.deepStrictEqual(Q.pauseQueue(three(), 'user', 1000).pause, { code: 'user', at: 1000 });
+  const f = reportN(three(), 3, 'fail', 500);
+  assert.deepStrictEqual(f.pause, { code: 'fails', at: 502, retryAt: 502 + 10 * MIN });
+  let t = Q.enqueue(Q.emptyState(), uids(400), 's', 1).state;
+  t = reportN(t, 300, 'ok');
+  assert.deepStrictEqual(Object.keys(t.pause).sort(), ['at', 'code']);          // trial：不自动恢复
+});
+test('autoResumeDue：没到点原样返回；到点恢复运行并记 1 次自动重试', () => {
+  const p = Q.pauseQueue(three(), 'ratelimited', 1000);
+  assert.strictEqual(Q.autoResumeDue(p, 1000 + 10 * MIN - 1), p);
+  const r = Q.autoResumeDue(p, 1000 + 10 * MIN);
+  assert.strictEqual(r.status, 'running');
+  assert.strictEqual(r.pause, null);
+  assert.strictEqual(r.autoRetries, 1);
+  assert.strictEqual(r.consecutiveFail, 0);
+  const u = Q.pauseQueue(three(), 'user', 1000);
+  assert.strictEqual(Q.autoResumeDue(u, 1e15), u);                              // 用户暂停永不自动恢复
+});
+test('自动重试间隔递增 10→30→60 分钟；第 3 次重试后再暂停就不再自动恢复', () => {
+  let s = Q.pauseQueue(three(), 'ratelimited', 0);
+  s = Q.autoResumeDue(s, s.pause.retryAt);
+  s = Q.pauseQueue(s, 'ratelimited', 5000);
+  assert.strictEqual(s.pause.retryAt, 5000 + 30 * MIN);
+  s = Q.autoResumeDue(s, s.pause.retryAt);
+  s = Q.pauseQueue(s, 'fails', 9000);
+  assert.strictEqual(s.pause.retryAt, 9000 + 60 * MIN);
+  s = Q.autoResumeDue(s, s.pause.retryAt);
+  assert.strictEqual(s.autoRetries, 3);
+  s = Q.pauseQueue(s, 'ratelimited', 20000);
+  assert.deepStrictEqual(s.pause, { code: 'ratelimited', at: 20000 });          // 彻底停，等用户
+  assert.strictEqual(Q.autoResumeDue(s, 1e15), s);
+});
+test('自动重试后只要有人拉黑成功就重新计数；用户手动点继续也重新计数', () => {
+  let s = Q.pauseQueue(three(), 'ratelimited', 0);
+  s = Q.autoResumeDue(s, s.pause.retryAt);
+  s = Q.applyResult(s, '1', 'ok', 1);
+  assert.strictEqual(s.autoRetries, 0);
+  s = Q.pauseQueue(s, 'ratelimited', 100);
+  assert.strictEqual(s.pause.retryAt, 100 + 10 * MIN);
+  let u = Q.pauseQueue(three(), 'ratelimited', 0);
+  u = Q.autoResumeDue(u, u.pause.retryAt);
+  u = Q.resumeQueue(Q.pauseQueue(u, 'ratelimited', 50));
+  assert.strictEqual(u.autoRetries, 0);
+});
+test('暂停中入队不恢复，也不改 retryAt；自动恢复时队列已空则转 idle', () => {
+  const p = Q.pauseQueue(three(), 'ratelimited', 1000);
+  assert.deepStrictEqual(Q.enqueue(p, [e('99')], 's', 2000).state.pause, p.pause);
+  const c = Q.clearQueue(p);
+  assert.strictEqual(Q.autoResumeDue(c, c.pause.retryAt).status, 'idle');
 });
