@@ -293,7 +293,7 @@ function fakeQueue(reply) {
 test('background.handleMessage：wb-queue 转给 deps.queue.handle(msg, sender.tab.id) 并原样回传结果', async () => {
   const q = fakeQueue({ ok: true, state: { status: 'running' } });
   const msg = { type: 'wb-queue', op: 'claim', myUid: '9' };
-  const r = await bg.handleMessage(msg, { id: 'abc', tab: { id: 7 } }, { selfId: 'abc', queue: q, fetch: async () => { throw new Error('不应 fetch'); } });
+  const r = await bg.handleMessage(msg, { id: 'abc', url: 'https://weibo.com/u/1', tab: { id: 7 } }, { selfId: 'abc', queue: q, fetch: async () => { throw new Error('不应 fetch'); } });
   assert.deepStrictEqual(r, { ok: true, state: { status: 'running' } });
   assert.strictEqual(q.calls.length, 1);
   assert.strictEqual(q.calls[0][0], msg);
@@ -303,7 +303,8 @@ test('background.handleMessage：wb-queue 转给 deps.queue.handle(msg, sender.t
 test('background.handleMessage：wb-queue 外来 sender / selfId 缺失一律拒绝，不调用队列', async () => {
   const q = fakeQueue({ state: {} });
   const msg = { type: 'wb-queue', op: 'pause', myUid: '9' };
-  for (const [sender, selfId] of [[{ id: 'other', tab: { id: 1 } }, 'abc'], [{ tab: { id: 1 } }, 'abc'], [{ id: 'abc', tab: { id: 1 } }, undefined], [undefined, 'abc']]) {
+  const W = 'https://weibo.com/u/1';
+  for (const [sender, selfId] of [[{ id: 'other', url: W, tab: { id: 1 } }, 'abc'], [{ url: W, tab: { id: 1 } }, 'abc'], [{ id: 'abc', url: W, tab: { id: 1 } }, undefined], [undefined, 'abc']]) {
     const r = await bg.handleMessage(msg, sender, { selfId, queue: q });
     assert.ok(r && r.error, JSON.stringify([sender, selfId]));
   }
@@ -312,7 +313,8 @@ test('background.handleMessage：wb-queue 外来 sender / selfId 缺失一律拒
 
 test('background.handleMessage：wb-queue 无 sender.tab（如弹出页、后台自身）拒绝，不调用队列', async () => {
   const q = fakeQueue({ state: {} });
-  for (const sender of [{ id: 'abc' }, { id: 'abc', tab: {} }, { id: 'abc', tab: null }]) {
+  const W = 'https://weibo.com/u/1';
+  for (const sender of [{ id: 'abc', url: W }, { id: 'abc', url: W, tab: {} }, { id: 'abc', url: W, tab: null }]) {
     const r = await bg.handleMessage({ type: 'wb-queue', op: 'get', myUid: '9' }, sender, { selfId: 'abc', queue: q });
     assert.ok(r && r.error, JSON.stringify(sender));
   }
@@ -321,7 +323,7 @@ test('background.handleMessage：wb-queue 无 sender.tab（如弹出页、后台
 
 test('background.handleMessage：队列服务抛错 → 回 {error}，不让 sendResponse 悬空', async () => {
   const q = { handle: async () => { throw new Error('存储坏了'); } };
-  const r = await bg.handleMessage({ type: 'wb-queue', op: 'get', myUid: '9' }, { id: 'abc', tab: { id: 1 } }, { selfId: 'abc', queue: q });
+  const r = await bg.handleMessage({ type: 'wb-queue', op: 'get', myUid: '9' }, { id: 'abc', url: 'https://weibo.com/u/1', tab: { id: 1 } }, { selfId: 'abc', queue: q });
   assert.match(r.error, /存储坏了/);
 });
 
@@ -335,7 +337,7 @@ function loadServiceWorker(opts = {}) {
   const mem = {};
   const listeners = { message: [], removed: [] };
   const sandbox = {
-    console, setTimeout: opts.setTimeout || setTimeout, clearTimeout, Promise,
+    console, setTimeout: opts.setTimeout || setTimeout, clearTimeout, Promise, URL,
     fetch: async () => { throw new Error('不应 fetch'); },
     chrome: {
       runtime: { id: 'ext-self', onMessage: { addListener: (f) => listeners.message.push(f) } },
@@ -367,26 +369,26 @@ function loadServiceWorker(opts = {}) {
 
 test('service worker：importScripts 加载 core.js、queue.js，队列消息走通并落盘到 wb_queue_${myUid}', async () => {
   const sw = loadServiceWorker();
-  assert.deepStrictEqual(sw.imported, ['core.js', 'queue.js']);
+  assert.deepStrictEqual(sw.imported, ['core.js', 'queue.js', 'tasklog.js']);
   assert.strictEqual(typeof sw.sandbox.WB.normalizeUid, 'function');
   assert.strictEqual(typeof sw.sandbox.WB.createQueueService, 'function');
   assert.strictEqual(sw.listeners.message.length, 1);
-  const tab = (id) => ({ id: 'ext-self', tab: { id } });
+  const tab = (id) => ({ id: 'ext-self', url: 'https://weibo.com/u/1', tab: { id } });
   const r = await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, tab(5));
   assert.strictEqual(r.added, 2);
   assert.deepStrictEqual(sw.mem.wb_queue_9.items.map((i) => i.uid), ['1', '2']);
   assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(5))).ok, true);
   assert.deepStrictEqual((await sw.send({ type: 'wb-queue', op: 'next', myUid: '9' }, tab(5))).item.uid, '1');
   // 外来扩展、无标签页的消息被拒
-  assert.ok((await sw.send({ type: 'wb-queue', op: 'get', myUid: '9' }, { id: 'evil', tab: { id: 5 } })).error);
-  assert.ok((await sw.send({ type: 'wb-queue', op: 'get', myUid: '9' }, { id: 'ext-self' })).error);
+  assert.ok((await sw.send({ type: 'wb-queue', op: 'get', myUid: '9' }, { id: 'evil', url: 'https://weibo.com/u/1', tab: { id: 5 } })).error);
+  assert.ok((await sw.send({ type: 'wb-queue', op: 'get', myUid: '9' }, { id: 'ext-self', url: 'https://weibo.com/u/1' })).error);
   // 无关消息不认领
   assert.strictEqual(await sw.send({ type: 'other' }, tab(5)), '(无监听器认领)');
 });
 
 test('service worker：持有执行权的标签页关闭（tabs.onRemoved）立即释放，别的标签页可接手', async () => {
   const sw = loadServiceWorker();
-  const tab = (id) => ({ id: 'ext-self', tab: { id } });
+  const tab = (id) => ({ id: 'ext-self', url: 'https://weibo.com/u/1', tab: { id } });
   await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }], source: 's' }, tab(5));
   assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(5))).ok, true);
   assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(6))).ok, false);
@@ -399,7 +401,7 @@ test('service worker：sleep 由后台 setTimeout 计时（计时器触发前不
   const timers = [];
   const fakeSetTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
   const sw = loadServiceWorker({ setTimeout: fakeSetTimeout });
-  const tab = (id) => ({ id: 'ext-self', tab: { id } });
+  const tab = (id) => ({ id: 'ext-self', url: 'https://weibo.com/u/1', tab: { id } });
   await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }], source: 's' }, tab(5));
   assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(5))).ok, true);
   let reply = null;
@@ -415,7 +417,7 @@ test('service worker：sleep 由后台 setTimeout 计时（计时器触发前不
 test('service worker：sleep 进行中关闭持有标签页 → 醒来不重新授予，别的标签页立即接手', async () => {
   const timers = [];
   const sw = loadServiceWorker({ setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; } });
-  const tab = (id) => ({ id: 'ext-self', tab: { id } });
+  const tab = (id) => ({ id: 'ext-self', url: 'https://weibo.com/u/1', tab: { id } });
   await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }], source: 's' }, tab(5));
   assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(5))).ok, true);
   const p = sw.send({ type: 'wb-queue', op: 'sleep', myUid: '9', ms: 1000 }, tab(5));
