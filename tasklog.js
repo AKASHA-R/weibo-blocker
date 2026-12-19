@@ -231,6 +231,40 @@
     return { index: idx, removed: true };
   }
 
+  // 补拉（spec 2026-12-19-dashboard-v2-and-resume §5.4）：取出一个任务里可以放回队列的人。
+  // 入选：failed、cleared，以及记为 queued 但已不在队列 items 里的人（待核对）。按 people 的键序。
+  // 只读：不改任何状态——放回队列后由 onCommit → recordEnqueue 照常记回 queued。
+  function resumeCandidates(index, people, taskId, queueItemUids) {
+    const meta = index && (index.tasks || []).find((m) => m && m.id === taskId);
+    if (!meta) return { error: '任务不存在或已被移除' };
+    const inQ = new Set((queueItemUids || []).map(N));
+    const p = people || {};
+    const seen = new Set();
+    const entries = [];
+    for (const raw of Object.keys(p)) {
+      const uid = N(raw);
+      const rec = p[raw];
+      if (!uid || !rec || seen.has(uid)) continue;
+      const s = rec.status;
+      if (s === 'failed' || s === 'cleared' || (s === 'queued' && !inQ.has(uid))) {
+        seen.add(uid);
+        entries.push({ uid, label: String(rec.label || '') });
+      }
+    }
+    return { meta: { ...meta }, entries };
+  }
+
+  // 由任务元数据还原入队参数，保证 taskIdFor(task, source) 落回同一个任务 id。
+  // 四个计数字段不带：mergeMeta 遇 null/缺失保留旧值，补拉不会把计数改小。
+  function resumeEnqueueArgs(meta) {
+    const m = meta || {};
+    if (m.kind === 'source') return { source: String(m.id || '').slice('source:'.length) };
+    return {
+      source: m.title,
+      task: { kind: m.kind, targetUid: m.targetUid, targetName: m.targetName, postId: m.postId, title: m.title },
+    };
+  }
+
   // ── 后台服务（本文件下半）─────────────────────────────────
   // 只在扩展后台实例化一份，由队列服务的 onCommit 回调驱动。同一账号的更新串行处理（照 queue.js 的 serial）。
 
@@ -367,18 +401,36 @@
       });
     }
 
+    // 看板「继续这个任务」：只读，挂在该账号串行链上（排在已提交的记录更新之后）。
+    // queueState 为队列服务当前状态（只读），用其 items 判断记为 queued 的人是否还在队列里。
+    function resumeCandidatesFor(myUid, taskId, queueState) {
+      const u = N(myUid);
+      if (!u) return Promise.resolve({ error: 'myUid 为空' });
+      return serial(u, async () => {
+        const index = await loadIndex(u);
+        // 索引里没有这个任务时不读人员键（可能是移除后残留的孤立键）
+        const known = index.tasks.some((m) => m.id === taskId);
+        const people = known ? (await loadPeople(u, [taskId]))[taskId] : {};
+        const items = (queueState && Array.isArray(queueState.items)) ? queueState.items : [];
+        return resumeCandidates(index, people, taskId, items.map((i) => i && i.uid));
+      }).catch((e) => {
+        warn('读取任务记录失败', e);
+        return { error: `读取任务记录失败：${String((e && e.message) || e)}` };
+      });
+    }
+
     // 等待串行链跑完（测试用）：不给 myUid 时等所有账号
     function idle(myUid) {
       if (myUid != null) return chains.get(N(myUid)) || Promise.resolve();
       return Promise.all([...chains.values()]).then(() => {});
     }
 
-    return { onQueueCommit, removeTask: removeTaskFor, idle };
+    return { onQueueCommit, removeTask: removeTaskFor, resumeCandidates: resumeCandidatesFor, idle };
   }
 
   const api = {
     emptyIndex, taskIdFor, ownerOf, recordToday, recordEnqueue, recordReport, recordClear, recordRequeue, removeTask,
-    createTaskLog,
+    resumeCandidates, resumeEnqueueArgs, createTaskLog,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
