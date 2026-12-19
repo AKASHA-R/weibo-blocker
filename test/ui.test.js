@@ -192,11 +192,11 @@ test('queueBarVisible：队列非空、或暂停、或失败列表非空时显�
   assert.strictEqual(queueBarVisible(null), false);
 });
 
-test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.3.0', () => {
+test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.4.0', () => {
   const m = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
   assert.deepStrictEqual(m.content_scripts[1].js, ['core.js', 'uid.js', 'whitelist.js', 'blockedcache.js', 'blocker.js',
     'likers.js', 'queuerunner.js', 'ui.js', 'content.js']);
-  assert.strictEqual(m.version, '2.3.0');
+  assert.strictEqual(m.version, '2.4.0');
 });
 
 test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数）；队列暂停中时提示要点继续', () => {
@@ -207,4 +207,274 @@ test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数
   assert.ok(paused.startsWith('已加入队列 5 人（重复 0 人），后台每秒拉黑 1 个'));
   assert.match(paused, /暂停/);
   assert.match(paused, /继续/);
+});
+
+// ── 看板（2026-12-19，docs/superpowers/plans/2026-12-19-task-dashboard.md Task 4）──
+
+test('manifest：看板不新增权限，看板脚本不进内容脚本', () => {
+  const m = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
+  assert.deepStrictEqual(m.permissions, ['cookies', 'storage']);
+  assert.deepStrictEqual(m.host_permissions, ['https://weibo.com/*', 'https://*.weibo.com/*', 'https://m.weibo.cn/*']);
+  const all = m.content_scripts.flatMap((c) => c.js);
+  assert.ok(!all.includes('dashboard.js') && !all.includes('dashview.js') && !all.includes('tasklog.js'));
+});
+
+test('buildTaskMeta：关注入口——标题「@昵称 的关注」，数字取自抓取结果与排除数', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const meta = buildTaskMeta({
+    kind: 'follows', targetUid: 8100000005, targetName: '示例博主丁',
+    fetched: { ids: ['1', '2', '3'], total: 2840 }, inWl: 2, inBlocked: 1,
+  });
+  assert.deepStrictEqual(meta, {
+    kind: 'follows', targetUid: '8100000005', targetName: '示例博主丁', postId: null,
+    title: '@示例博主丁 的关注', totalCount: 2840, fetchedCount: 3, excludedWhitelist: 2, excludedBlocked: 1,
+  });
+});
+
+test('buildTaskMeta：点赞入口——postId 为 mblogid，标题「@博主昵称 的一条微博」', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const meta = buildTaskMeta({
+    kind: 'likers', targetUid: '8100000006', targetName: '示例博主戊', postId: 'Qrs2DefGh',
+    fetched: { ids: ['9', '8'], total: 391 }, inWl: 0, inBlocked: 0,
+  });
+  assert.strictEqual(meta.kind, 'likers');
+  assert.strictEqual(meta.postId, 'Qrs2DefGh');
+  assert.strictEqual(meta.targetUid, '8100000006');
+  assert.strictEqual(meta.title, '@示例博主戊 的一条微博');
+  assert.strictEqual(meta.totalCount, 391);
+  assert.strictEqual(meta.fetchedCount, 2);
+  assert.strictEqual(meta.excludedWhitelist, 0);
+  assert.strictEqual(meta.excludedBlocked, 0);
+});
+
+test('buildTaskMeta：无昵称时标题用 UID（关注与点赞各一）', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const f = buildTaskMeta({ kind: 'follows', targetUid: '123', targetName: '', fetched: { ids: [], total: 0 }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(f.title, 'UID 123 的关注');
+  assert.strictEqual(f.targetName, '');
+  const l = buildTaskMeta({ kind: 'likers', targetUid: '456', postId: 'Abc123', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(l.title, 'UID 456 的一条微博');
+  assert.strictEqual(l.targetName, '');
+  // 显式给了 title 时用给的
+  const t = buildTaskMeta({ kind: 'follows', targetUid: '1', title: '自定义', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(t.title, '自定义');
+});
+
+test('buildTaskMeta：fetched.total 缺失（undefined/null）时 totalCount 为 null，不是 0 或 NaN', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  for (const fetched of [{ ids: ['1'] }, { ids: ['1'], total: null }]) {
+    const meta = buildTaskMeta({ kind: 'follows', targetUid: '1', targetName: 'a', fetched, inWl: 0, inBlocked: 0 });
+    assert.strictEqual(meta.totalCount, null, JSON.stringify(fetched));
+    assert.strictEqual(meta.fetchedCount, 1);
+  }
+  // total 为 0 是真实值（不是缺失），保留
+  assert.strictEqual(buildTaskMeta({ kind: 'follows', targetUid: '1', fetched: { ids: [], total: 0 }, inWl: 0, inBlocked: 0 }).totalCount, 0);
+});
+
+test('buildTaskMeta 产出的任务信息能被 tasklog 归到正确的任务 id', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const tasklog = require('../tasklog.js');
+  const f = buildTaskMeta({ kind: 'follows', targetUid: 8100000005, targetName: 'a', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(tasklog.taskIdFor(f, 'x'), 'follows:8100000005');
+  const l = buildTaskMeta({ kind: 'likers', targetUid: '1', postId: 'Qrs2DefGh', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(tasklog.taskIdFor(l, 'x'), 'likers:Qrs2DefGh');
+});
+
+test('enqueueReviewed：把 task 放进 enqueue 消息，entries/source 不变', async () => {
+  const ui = require('../ui.js');
+  const core = require('../core.js');
+  // ui.js 在 Node 里的 root 是孤立对象：经导出的 _setDeps 注入 queueCall 等依赖
+  const calls = [];
+  const restore = ui._setDeps({
+    queueCall: async (op, args) => { calls.push({ op, args }); return { added: 1, dupes: 0, state: { status: 'running', items: [] } }; },
+    maybeRunQueue: () => {},
+  });
+  try {
+    const task = { kind: 'follows', targetUid: '7', title: '@a 的关注' };
+    const text = await ui.enqueueReviewed([{ uid: '1', label: '甲' }, { uid: '2', label: '' }], ['1', '2'], '主题', task);
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].op, 'enqueue');
+    assert.deepStrictEqual(calls[0].args, { entries: [{ uid: '1', label: '甲' }, { uid: '2', label: '' }], source: '主题', task });
+    assert.match(text, /已加入队列 1 人/);
+  } finally { restore(); }
+  void core;
+});
+
+// ── dashboard.js 的纯函数（DOM 部分只能在 test/preview/dashboard-preview.html 目检）──
+const dash = require('../dashboard.js');
+
+test('看板 accountsFromKeys：从存储键找出账号，默认最近活跃账号，不在其中时取第一个', () => {
+  const keys = ['wb_queue_111', 'wb_tasks_222', 'wb_task_222_follows:9', 'wb_queue_222', 'wb_last_uid', 'wb_whitelist_333', 'other'];
+  assert.deepStrictEqual(dash.accountsFromKeys(keys, '222'), { uids: ['111', '222'], current: '222' });
+  assert.deepStrictEqual(dash.accountsFromKeys(keys, '999'), { uids: ['111', '222'], current: '111' });
+  assert.deepStrictEqual(dash.accountsFromKeys(keys, undefined), { uids: ['111', '222'], current: '111' });
+  assert.deepStrictEqual(dash.accountsFromKeys(['x'], '1'), { uids: [], current: null });
+  // 人员键 wb_task_ 不能被当成账号键 wb_tasks_ 误认
+  assert.deepStrictEqual(dash.accountsFromKeys(['wb_task_5_follows:1'], null), { uids: [], current: null });
+  // 数字 uid 经 normalizeUid
+  assert.deepStrictEqual(dash.accountsFromKeys(['wb_queue_42'], 42), { uids: ['42'], current: '42' });
+});
+
+test('看板 isWatchedKey：只对当前账号的队列/索引/人员键重读', () => {
+  assert.strictEqual(dash.isWatchedKey('wb_queue_1', '1'), true);
+  assert.strictEqual(dash.isWatchedKey('wb_tasks_1', '1'), true);
+  assert.strictEqual(dash.isWatchedKey('wb_task_1_likers:Ab', '1'), true);
+  assert.strictEqual(dash.isWatchedKey('wb_queue_12', '1'), false);
+  assert.strictEqual(dash.isWatchedKey('wb_task_12_x', '1'), false);
+  assert.strictEqual(dash.isWatchedKey('wb_whitelist_1', '1'), false);
+  // 账号列表变化（新账号首次入队）也要重读
+  assert.strictEqual(dash.isWatchedKey('wb_queue_99', '1', { anyAccount: true }), true);
+  assert.strictEqual(dash.isWatchedKey('wb_last_uid', '1'), true);
+});
+
+test('看板 formatPersonTime：今天 HH:mm，其他日子 MM-DD HH:mm，无时间为空', () => {
+  const now = new Date(2026, 11, 19, 15, 0).getTime();
+  assert.strictEqual(dash.formatPersonTime(new Date(2026, 11, 19, 9, 5).getTime(), now), '09:05');
+  assert.strictEqual(dash.formatPersonTime(new Date(2026, 11, 18, 23, 59).getTime(), now), '12-18 23:59');
+  assert.strictEqual(dash.formatPersonTime(new Date(2025, 0, 3, 7, 8).getTime(), now), '01-03 07:08');
+  assert.strictEqual(dash.formatPersonTime(0, now), '');
+  assert.strictEqual(dash.formatPersonTime(undefined, now), '');
+});
+
+test('看板 paginate：每页 200，页码越界夹到有效范围', () => {
+  const rows = Array.from({ length: 450 }, (_, i) => i);
+  let p = dash.pageOf(rows, 0);
+  assert.deepStrictEqual([p.page, p.pages, p.rows.length, p.rows[0]], [0, 3, 200, 0]);
+  p = dash.pageOf(rows, 2);
+  assert.deepStrictEqual([p.page, p.rows.length, p.rows[0]], [2, 50, 400]);
+  p = dash.pageOf(rows, 9);
+  assert.strictEqual(p.page, 2);
+  p = dash.pageOf(rows, -3);
+  assert.strictEqual(p.page, 0);
+  p = dash.pageOf([], 0);
+  assert.deepStrictEqual([p.page, p.pages, p.rows.length], [0, 1, 0]);
+  assert.strictEqual(dash.PAGE_SIZE, 200);
+});
+
+test('看板 progressWidths：蓝段 blocked/reachable、红段 failed/reachable，分母为 0 时都为 0', () => {
+  assert.deepStrictEqual(dash.progressWidths({ blocked: 120, failed: 1, reachable: 188 }), { ok: 63.83, fail: 0.53 });
+  assert.deepStrictEqual(dash.progressWidths({ blocked: 0, failed: 0, reachable: 0 }), { ok: 0, fail: 0 });
+  // 越界保护：两段合计不超过 100
+  const w = dash.progressWidths({ blocked: 5, failed: 5, reachable: 5 });
+  assert.ok(w.ok + w.fail <= 100);
+});
+
+// ── 对抗审查补测（Task 4）──
+
+test('buildTaskMeta：抓取被截断（max / ratelimited / hardcap / stopped）时不报总数也不报抓到数，看板不能说成平台墙', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  for (const endReason of ['max', 'ratelimited', 'hardcap', 'stopped']) {
+    const meta = buildTaskMeta({
+      kind: 'likers', targetUid: '1', postId: 'P', inWl: 0, inBlocked: 0,
+      fetched: { ids: ['1', '2'], total: 391, endReason, reachedWall: true },
+    });
+    assert.strictEqual(meta.totalCount, null, endReason);
+    assert.strictEqual(meta.fetchedCount, null, endReason);
+  }
+  // 翻到底才撞墙：照常报
+  const wall = buildTaskMeta({ kind: 'follows', targetUid: '1', inWl: 0, inBlocked: 0,
+    fetched: { ids: ['1', '2'], total: 2840, endReason: 'exhausted', reachedWall: true } });
+  assert.deepStrictEqual([wall.totalCount, wall.fetchedCount], [2840, 2]);
+});
+
+test('buildTaskMeta + tasklog + dashview：被限流截断的重抓不改小已显示的平台墙数字，也不凭空造出平台墙', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const tasklog = require('../tasklog.js');
+  const dashview = require('../dashview.js');
+  const ids = (n) => Array.from({ length: n }, (_, i) => String(i + 1));
+  const ent = (n) => ids(n).map((uid) => ({ uid, label: '' }));
+  const wallOf = (index, people) => dashview.summarize({ queue: { status: 'idle', items: [], failed: [] },
+    index, peopleByTask: { [index.tasks[0].id]: people }, now: 1 }).tasks[0].wallText;
+  // 首次就被限流截断：没有提示条
+  const cut = buildTaskMeta({ kind: 'follows', targetUid: '9', targetName: 'a', inWl: 0, inBlocked: 0,
+    fetched: { ids: ids(37), total: 2840, endReason: 'ratelimited', reachedWall: true } });
+  let r = tasklog.recordEnqueue(tasklog.emptyIndex(), {}, { task: cut, source: 's', entries: ent(37), inQueueBefore: [] }, 1);
+  assert.strictEqual(wallOf(r.index, r.people), null);
+  // 再抓一次翻到底：192 / 2840
+  const full = buildTaskMeta({ kind: 'follows', targetUid: '9', targetName: 'a', inWl: 0, inBlocked: 0,
+    fetched: { ids: ids(192), total: 2840, endReason: 'exhausted', reachedWall: true } });
+  r = tasklog.recordEnqueue(r.index, r.people, { task: full, source: 's', entries: ent(192), inQueueBefore: [] }, 2);
+  assert.match(wallOf(r.index, r.people), /平台只开放 192 个/);
+  // 第三次被限流截断：数字不变小
+  r = tasklog.recordEnqueue(r.index, r.people, { task: cut, source: 's', entries: ent(37), inQueueBefore: [] }, 3);
+  assert.match(wallOf(r.index, r.people), /平台只开放 192 个/);
+});
+
+// 入口接线：两个入口必须把 task 带进 enqueue，kind / postId / 昵称接对（去掉 task 时后台退回 source 任务，标题、平台墙全丢）
+function entryDeps(calls, extra) {
+  return {
+    extractMyUid: () => '100',
+    buildMyWhitelist: async () => new Set(['w1']),
+    getBlockedCache: async () => new Set(['b1']),
+    showBlockReviewModal: async (list) => ({ confirmed: true, ids: list.map((c) => c.uid) }),
+    queueCall: async (op, args) => { calls.push({ op, args }); return { added: args.entries.length, dupes: 0, state: { status: 'running' } }; },
+    maybeRunQueue: () => {},
+    paginate: async () => { throw new Error('不该调用'); },
+    API_SPEC: { following: {} },
+    ...extra,
+  };
+}
+
+test('runLikerBlock：入队带 task（likers、postId=mblogid、targetUid=博主、标题用 onOwner 拿到的昵称、抓取与排除数）', async () => {
+  const ui = require('../ui.js');
+  const calls = [];
+  const restore = ui._setDeps(entryDeps(calls, {
+    resolveNumericMid: async (ownerUid, mblogid, opts) => {
+      if (opts && opts.onOwner) opts.onOwner({ uid: ownerUid, screenName: '示例博主戊' });
+      return '5000000000000001';
+    },
+    fetchPostLikers: async () => ({ ids: ['w1', 'b1', 'x1', 'x2'], labels: new Map(), total: 391, endReason: 'exhausted', reachedWall: true }),
+  }));
+  const msgs = [];
+  try {
+    await ui.runLikerBlock('Qrs2DefGh', '8100000006', { set: (t) => msgs.push(t) }, { max: 200 });
+  } finally { restore(); }
+  assert.strictEqual(calls.length, 1, msgs.join('\n'));
+  assert.strictEqual(calls[0].op, 'enqueue');
+  assert.deepStrictEqual(calls[0].args.entries.map((e) => e.uid), ['x1', 'x2']);
+  assert.deepStrictEqual(calls[0].args.task, {
+    kind: 'likers', targetUid: '8100000006', targetName: '示例博主戊', postId: 'Qrs2DefGh',
+    title: '@示例博主戊 的一条微博', totalCount: 391, fetchedCount: 4, excludedWhitelist: 1, excludedBlocked: 1,
+  });
+});
+
+test('runFollowBlock：关注入口入队带 task（follows、targetUid、标题「@昵称 的关注」、抓取与排除数）', async () => {
+  const ui = require('../ui.js');
+  const calls = [];
+  const restore = ui._setDeps(entryDeps(calls, {
+    paginate: async (spec, opts) => {
+      assert.strictEqual(opts.arg, '8100000005');
+      return { ids: ['w1', 'b1', 'x1'], labels: new Map([['x1', '甲']]), total: 2840, endReason: 'exhausted', reachedWall: true };
+    },
+  }));
+  const msgs = [];
+  try {
+    await ui.runFollowBlock({ uid: '8100000005', screenName: '示例博主丁' }, '100', { set: (t) => msgs.push(t) }, () => false);
+  } finally { restore(); }
+  assert.strictEqual(calls.length, 1, msgs.join('\n'));
+  assert.deepStrictEqual(calls[0].args.entries, [{ uid: 'x1', label: '甲' }]);
+  assert.deepStrictEqual(calls[0].args.task, {
+    kind: 'follows', targetUid: '8100000005', targetName: '示例博主丁', postId: null,
+    title: '@示例博主丁 的关注', totalCount: 2840, fetchedCount: 3, excludedWhitelist: 1, excludedBlocked: 1,
+  });
+  assert.match(msgs[msgs.length - 1], /已加入队列 1 人/);
+});
+
+test('看板 canRemoveTask：与后台 tasklog.removeTask 同一判据——只看仍在队列 items / failed 里、归本任务的人', () => {
+  const tasklog = require('../tasklog.js');
+  const index = { tasks: [{ id: 'T' }, { id: 'U' }], owner: { 1: 'T', 2: 'T', 3: 'U' } };
+  const cases = [
+    { items: [], failed: [] },                       // 记录里可能还写着 failed（记录落后），队列里已没有：可移除
+    { items: [{ uid: '1' }], failed: [] },           // 还在队列里：不可
+    { items: [], failed: [{ uid: '2' }] },           // 还在失败列表里：不可
+    { items: [{ uid: '3' }], failed: [{ uid: '3' }] },  // 别的任务的人：不挡
+    null,
+  ];
+  for (const q of cases) {
+    const items = (q && q.items) || [], failed = (q && q.failed) || [];
+    const backend = tasklog.removeTask(index, 'T', items.map((i) => i.uid), failed.map((f) => f.uid)).removed;
+    assert.strictEqual(dash.canRemoveTask(index, 'T', q), backend, JSON.stringify(q));
+  }
+  assert.strictEqual(dash.canRemoveTask(index, 'T', { items: [], failed: [] }), true);
+  assert.strictEqual(dash.canRemoveTask(index, 'T', { items: [], failed: [{ uid: '2' }] }), false);
 });

@@ -40,6 +40,9 @@
   // 先查 weibo.com GET /ajax/statuses/show?id={mblogid}（A.6.3：与帖子在时间线的位置无关、一次请求）；
   // 它抛错（418 限流、帖子不可见等）时回落 m.weibo.cn /statuses/show（A.6.6：weibo.com 整站 418 时 m 站照常）。
   // m 站结果必须带 data.user.id 才采用（否则无法校验作者，不能 fail-open），否则抛 weibo.com 的原错误。
+  // opts.onOwner({ uid, screenName })：作者校验通过、即将返回 mid 时调用一次，把已读到的博主信息交给调用方
+  // （看板任务标题「@昵称 的一条微博」用，spec §10）。screen_name 缺失时 screenName 为 ''；作者对不上而中止时不调用；
+  // 回调抛错只告警，不影响返回值。
   async function resolveNumericMid(ownerUid, mblogid, opts = {}) {
     const get = opts.weiboGet || core.weiboGet;
     let resp;
@@ -52,7 +55,7 @@
       const d = m && m.data;
       if (!d || !d.user || d.user.id == null) throw webErr;
       // data.mid / data.id 都是数字 mid；优先 mid，统一转字符串
-      resp = { idstr: String(d.mid != null ? d.mid : d.id), user: { id: d.user.id } };
+      resp = { idstr: String(d.mid != null ? d.mid : d.id), user: { id: d.user.id, screen_name: d.user.screen_name } };
     }
     if (!resp) return null;
     const mid = String(resp.idstr || resp.id || '');
@@ -65,6 +68,10 @@
       // 宁可中止也不能去拉黑另一条帖子的点赞者（第二轮审查 E；旧 mymblog?uid=ownerUid 实现在此情形同样返回 null）。
       core.warn(`resolveNumericMid: 帖子 ${mblogid} 的作者 ${postOwner} 与卡片解析的 ${expected} 不一致（可能是转发/引用卡片），已中止`);
       return null;
+    }
+    if (postOwner && typeof opts.onOwner === 'function') {
+      try { opts.onOwner({ uid: postOwner, screenName: user.screen_name ? String(user.screen_name) : '' }); }
+      catch (e) { core.warn('resolveNumericMid: onOwner 回调出错（已忽略）', e); }
     }
     return mid;
   }
