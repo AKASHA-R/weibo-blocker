@@ -722,3 +722,52 @@ test('report：队头第 3 次 transient 被移入失败列表时，onCommit 收
   const reports = evts.filter((e) => e.op === 'report');
   assert.deepStrictEqual(reports.map((e) => e.msg.result), ['transient', 'transient', 'fail']);
 });
+
+test('旧数据没有 batch：读出后补成当前剩余人数；空队列不补', async () => {
+  const { store, svc } = setup();
+  store.data.wb_queue_8 = {
+    items: [
+      { uid: '1', label: 'a', source: 's', addedAt: 1 },
+      { uid: '2', label: 'b', source: 's', addedAt: 1 },
+      { uid: '3', label: 'c', source: 's', addedAt: 1 },
+    ],
+    status: 'paused', pause: { code: 'user', at: 1 },
+  };
+  store.data.wb_queue_9 = { items: [] };
+  const r8 = await svc.handle({ op: 'get', myUid: '8' }, 1);
+  assert.deepStrictEqual(r8.state.batch, { total: 3 });
+  assert.strictEqual(r8.state.items.length, 3);
+  assert.strictEqual(r8.state.status, 'paused');
+  const r9 = await svc.handle({ op: 'get', myUid: '9' }, 1);
+  assert.strictEqual('batch' in r9.state, false);
+});
+
+test('存储里合法的 batch 原样读回（后台重启不把分母缩成剩余人数）', async () => {
+  const { store, svc } = setup();
+  store.data.wb_queue_8 = {
+    items: [
+      { uid: '1', label: 'a', source: 's', addedAt: 1 },
+      { uid: '2', label: 'b', source: 's', addedAt: 1 },
+    ],
+    status: 'running', pause: null, batch: { total: 5 },
+  };
+  const r = await svc.handle({ op: 'get', myUid: '8' }, 1);
+  assert.deepStrictEqual(r.state.batch, { total: 5 });
+});
+
+test('存储里不合法的 batch（负数 / 字符串 / NaN / Infinity）按剩余人数补', async () => {
+  // 不经 JSON 往返的 store：NaN / Infinity 原样交给 reviveState（JSON 往返会把它们变成 null）
+  const data = {
+    wb_queue_1: { items: ents(1, 2), batch: { total: -1 } },
+    wb_queue_2: { items: ents(1, 2, 3), batch: { total: '3' } },
+    wb_queue_3: { items: ents(1), batch: { total: NaN } },
+    wb_queue_4: { items: ents(1, 2), batch: { total: Infinity } },
+  };
+  const store = { get: async (k) => (k in data ? { [k]: data[k] } : {}), set: async () => {} };
+  const svc = createQueueService({ store, now: () => 1, sleep: async () => {} });
+  const expected = { 1: 2, 2: 3, 3: 1, 4: 2 };
+  for (const [uid, n] of Object.entries(expected)) {
+    const r = await svc.handle({ op: 'get', myUid: uid }, 1);
+    assert.deepStrictEqual(r.state.batch, { total: n }, `wb_queue_${uid}`);
+  }
+});
