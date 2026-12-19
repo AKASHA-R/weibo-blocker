@@ -382,3 +382,21 @@ test('重新入队失败列表：不带 reason / failedAt / tries', () => {
   s = Q.requeueFailed(Q.resumeQueue(s), 20);
   assert.deepStrictEqual(Object.keys(s.items[0]).sort(), ['addedAt', 'label', 'source', 'uid']);
 });
+
+test('fail 上报带原因：失败条目记 reason、lastError 更新', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2, '用户不存在');
+  assert.strictEqual(s.failed[0].reason, '用户不存在');
+  assert.deepStrictEqual(s.lastError, { uid: '1', message: '用户不存在', at: 2 });
+});
+test('重新入队失败列表：带 reason 的失败条目重新入队后不带 reason', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2, '用户不存在');
+  s = Q.requeueFailed(s, 20);
+  assert.deepStrictEqual(Object.keys(s.items.find((i) => i.uid === '1')).sort(), ['addedAt', 'label', 'source', 'uid']);
+});
+test('clearQueue 清掉 lastError', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'transient', 2, 'Failed to fetch');
+  assert.strictEqual(Q.clearQueue(s).lastError, null);
+});

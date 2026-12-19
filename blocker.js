@@ -15,6 +15,7 @@
 
   async function blockUid(uid, deps = {}) {
     const post = deps.weiboPost || core.weiboPost;
+    lastError = '';                                        // 开头先清：不把上一个人的错误带给这一个人
     let data;
     try {
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });

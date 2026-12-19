@@ -70,3 +70,11 @@ test('getLastBlockError：记下最近一次失败的原因（抛错取 message�
   await B.blockUid('1', { weiboPost: async () => ({ ok: 1 }) });
   assert.strictEqual(B.getLastBlockError(), '');
 });
+
+test('getLastBlockError：每次 blockUid 开头先清空，不会把上一个人的错误带给下一个人', async () => {
+  const B = require('../blocker.js');
+  await B.blockUid('1', { weiboPost: async () => ({ ok: 0, message: '用户1专属错误' }) });
+  let during = null;
+  await B.blockUid('2', { weiboPost: async () => { during = B.getLastBlockError(); return { ok: 1 }; } });
+  assert.strictEqual(during, '');
+});

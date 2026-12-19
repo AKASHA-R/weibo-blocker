@@ -151,6 +151,7 @@
     s.failed = [];
     s.counts = fresh.counts;
     s.consecutiveFail = 0;
+    s.lastError = null;
     // 暂停只有用户点「继续」能解除：暂停中清空只清名单与计数，status/pause 原样保留，
     // 否则「清空 + 再入队」会绕过风控/连续失败/试跑暂停直接开跑
     if (s.status !== 'paused') { s.pause = null; s.status = 'idle'; }

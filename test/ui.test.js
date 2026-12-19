@@ -512,3 +512,12 @@ test('describeQueue：连续失败暂停时带上最近一次的错误原因（�
   assert.strictEqual(describeQueue({ ...s, lastError: null }).line2,
     '⏸ 连续失败 3 次，可能触发了风控或登录失效，已暂停（剩余 1 人已保留）');
 });
+
+test('describeQueue：只有连续失败暂停才显示最近错误；用户暂停/限流暂停不显示', () => {
+  const { describeQueue } = require('../ui.js');
+  const Q2 = require('../queue.js');
+  const base = { ...Q2.emptyState(), status: 'paused', items: [{ uid: '2', label: '', source: 's', addedAt: 0 }],
+    lastError: { uid: '1', message: '接口返回 HTTP 400', at: 0 } };
+  assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'user', at: 0 } }).line2, /最近错误/);
+  assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'ratelimited', at: 0 } }).line2, /最近错误/);
+});

@@ -620,3 +620,13 @@ test('真实白名单模块：缓存新鲜时开跑零请求', async () => {
   assert.strictEqual(pages, 0);
   assert.deepStrictEqual(h.blocked, ['1', '2']);   // 777 在白名单里被跳过
 });
+
+test('blockOne 抛意外错误时，上报的原因是这次错误自己的 message，不是上一个人的旧错误', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  const blockOne = async (uid) => { h.blocked.push(uid); throw new Error('这次的意外'); };
+  await R.runQueue(h.deps(1, { blockOne, lastError: () => '上一个人的旧错误' }));
+  const s = await h.getState();
+  assert.strictEqual(s.failed[0].reason, '这次的意外');
+  assert.strictEqual(s.lastError.message, '这次的意外');
+});
