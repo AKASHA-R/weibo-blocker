@@ -13,7 +13,7 @@ const Q = (uids, status, extra) => ({
   items: uids.map((uid) => ({ uid: String(uid), label: 'n' + uid, source: 's', addedAt: 1 })),
   status: status || (uids.length ? 'running' : 'idle'),
   pause: null,
-  counts: { done: 0, already: 0, failed: 0, skipped: 0 },
+  counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 },
   failed: [],
   consecutiveFail: 0,
   trial: { sent: 0, passed: false },
@@ -106,7 +106,7 @@ test('暂停文案逐字沿用 ui.js 的 QUEUE_PAUSE_TEXT', () => {
   assert.strictEqual(pt('user'), '已暂停');
   assert.strictEqual(pt('trial'), '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续');
   assert.strictEqual(pt('ratelimited'), '触发微博限流，冷却后仍未恢复，已暂停');
-  assert.strictEqual(pt('fails'), '连续失败 3 次，可能触发了风控或登录失效，已暂停');
+  assert.strictEqual(pt('fails'), '失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停');
   assert.strictEqual(pt('whitelist'), '白名单（我的关注）拉取失败，已暂停以防误伤');
 });
 
@@ -459,4 +459,29 @@ test('todayBlocked：索引的当日名单与人员记录取并集；任务被�
 test('类型标签：关注类为「关注」', () => {
   const sum = V.summarize({ queue: Q([], 'idle'), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': {} }, now: NOW });
   assert.strictEqual(row(sum, 'follows:A').kindLabel, '关注');
+});
+
+test('看板暂停说明带自动重试信息，并标出是否可「停止自动重试」（与小条同源 core.queueRetryNote）', () => {
+  const V = require('../dashview.js');
+  const at = new Date(2026, 11, 19, 3, 5).getTime();
+  const q = { items: [{ uid: '1' }], status: 'paused', failed: [], autoRetries: 1, pause: { code: 'ratelimited', at: at - 1, retryAt: at } };
+  const sum = V.summarize({ queue: q, index: { tasks: [], owner: {} }, peopleByTask: {}, now: at - 1 });
+  assert.match(sum.pauseText, /；03:05 自动重试（第 2\/3 次）$/);
+  assert.strictEqual(sum.autoRetryPending, true);
+  const held = V.summarize({ queue: { ...q, pause: { code: 'ratelimited', at: 0, held: true } }, index: { tasks: [], owner: {} }, peopleByTask: {}, now: at });
+  assert.strictEqual(held.autoRetryPending, false);
+});
+
+test('看板：gone 的人算进「跳过」、不进可拉分母，名单里显示「跳过 · 账号不存在或已注销」，「跳过」筛选能筛出', () => {
+  const V = require('../dashview.js');
+  assert.strictEqual(V.PERSON_STATUS_TEXT.gone, '跳过 · 账号不存在或已注销');
+  const index = { tasks: [{ id: 'follows:9', kind: 'follows', title: 't', updatedAt: 1 }], owner: {} };
+  const people = { 'follows:9': { 1: { label: '', status: 'done', at: 1 }, 2: { label: '', status: 'gone', at: 1 }, 3: { label: '', status: 'skipped', at: 1 } } };
+  const sum = V.summarize({ queue: { items: [], status: 'idle', failed: [] }, index, peopleByTask: people, now: 5 });
+  const row = sum.tasks[0];
+  assert.strictEqual(row.skipped, 2);
+  assert.strictEqual(row.reachable, 1);
+  const rows = V.personRows(people['follows:9'], [], null, 'skipped');
+  assert.deepStrictEqual(rows.map((r) => r.uid).sort(), ['2', '3']);
+  assert.strictEqual(rows.find((r) => r.uid === '2').statusText, '跳过 · 账号不存在或已注销');
 });

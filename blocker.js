@@ -21,7 +21,7 @@
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
     } catch (e) {
       // 只有真 418（weiboPost 抛 RateLimitedError，code=RATE_LIMITED）才交给 throttle 冷却重试。
-      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按临时性失败 transient 计——连续 3 次即停，
+      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按临时性失败 transient 计——同一人试 3 次进失败列表，连续 3 人或最近 10 人里 5 人失败才停（queue.js），
       // 并把真实原因打到控制台，而不是冷却 7 分钟后以"限流"名义中止（2026-12-18 对抗审查）。
       lastError = clip((e && e.message) || e);
       if (e && e.code === 'RATE_LIMITED') return 'ratelimited';
@@ -43,7 +43,25 @@
 
   // 批量拉黑不再在页面里当场跑：审核确认后入后台队列（queue.js），由 queuerunner.js 逐个调用 blockUid，
   // 连续失败停机（queue.js FAIL_ABORT）、418 冷却（core.createThrottle）都在那里（2026-12-18 后台拉黑队列）。
-  const api = { blockUid, getLastBlockError };
+  // 账号是否已不存在 / 注销（docs/observations.md A.6.9）：profile/info 返回 {ok:1, abnormal:true, message:"用户不存在"}。
+  // 返回原因文案（是）或 ''（不是 / 判断不了）。只在某人拉黑失败后由队列执行器调用 1 次：是则直接跳过，不重试、不计失败。
+  // 其余异常文案（注销冷静期、封禁、投诉等）未采样，不跳过；普通请求错误按"判断不了"返回 ''，限流（418）向上抛。
+  async function checkGone(uid, deps = {}) {
+    const u = N(uid);
+    if (!u) return '';
+    const get = deps.weiboGet || core.weiboGet;
+    try {
+      const resp = await get(`/ajax/profile/info?uid=${u}`);
+      const msg = String((resp && resp.message) || '');
+      // 只认已实测的「用户不存在」（A.6.9）；「注销冷静期」「封禁」等文案未采样，不跳过
+      return (resp && resp.abnormal === true && /用户不存在/.test(msg)) ? msg.slice(0, 60) : '';
+    } catch (e) {
+      if (e && e.code === 'RATE_LIMITED') throw e;         // 限流要让执行器知道：本次开跑别再查了
+      return '';
+    }
+  }
+
+  const api = { blockUid, getLastBlockError, checkGone };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

@@ -545,3 +545,10 @@ test('recordEnqueue：同来源再入队没带昵称时，不用空昵称与兜�
   const r3 = T.recordEnqueue(r2.index, r2.people, { task: t3, source: 's3', entries: ent('3'), inQueueBefore: [] }, 3);
   assert.strictEqual(r3.index.tasks[0].targetName, '博主甲');
 });
+
+test('recordReport：gone → 状态 gone 并移出 owner（看板归到「跳过」）', () => {
+  const st = T.recordEnqueue(T.emptyIndex(), {}, { task: { kind: 'follows', targetUid: '9' }, source: 's', entries: [{ uid: '5', label: 'a' }], inQueueBefore: [] }, 1);
+  const r = T.recordReport(st.index, st.people, '5', 'gone', 50);
+  assert.strictEqual(r.people['5'].status, 'gone');
+  assert.strictEqual(T.ownerOf(r.index, '5'), null);
+});

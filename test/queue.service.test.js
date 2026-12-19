@@ -479,12 +479,12 @@ test('睡眠期间被清空又重新入队：旧执行器停下，新名单由�
 
 test('report 触发连续失败自动暂停：立即释放执行权，继续后旧执行器不能接着跑', async () => {
   const { svc } = setup();
-  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3, 4), source: 's' }, 1);
   await svc.handle({ op: 'claim', myUid: '9' }, 1);
   let last;
-  for (let i = 0; i < 3; i++) {
+  for (const uid of ['1', '2', '3']) {                       // 连续 3 个不同的人被微博拒绝 → 暂停
     await svc.handle({ op: 'next', myUid: '9' }, 1);
-    last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient' }, 1);
+    last = await svc.handle({ op: 'report', myUid: '9', uid, result: 'fail' }, 1);
   }
   assert.strictEqual(last.state.pause.code, 'fails');
   await svc.handle({ op: 'resume', myUid: '9' }, 2);
@@ -721,4 +721,22 @@ test('report：队头第 3 次 transient 被移入失败列表时，onCommit 收
   assert.strictEqual(last.state.failed[0].reason, '接口返回 HTTP 400');
   const reports = evts.filter((e) => e.op === 'report');
   assert.deepStrictEqual(reports.map((e) => e.msg.result), ['transient', 'transient', 'fail']);
+});
+
+test('claim：自动重试时间没到 → 不给执行权；到点 → 自动恢复并给执行权，状态落盘', async () => {
+  let t = 1000;
+  const store = memStore();
+  const svc = createQueueService({ store, now: () => t, sleep: async () => {} });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  t += 10 * 60 * 1000 - 1;
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.status, 'paused');   // get 不触发恢复
+  t += 1;
+  const c = await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(c.state.status, 'running');
+  assert.strictEqual(c.state.autoRetries, 1);
+  assert.strictEqual(store.db ? store.db.wb_queue_9.status : (await store.get('wb_queue_9')).wb_queue_9.status, 'running');
 });
