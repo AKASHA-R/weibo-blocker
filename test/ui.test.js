@@ -151,7 +151,7 @@ const PAUSE_TEXT = {
   user: '已暂停',
   trial: '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续',
   ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
-  fails: '失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停',
+  fails: '连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停',
   whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
 };
 for (const [code, text] of Object.entries(PAUSE_TEXT)) {
@@ -207,11 +207,11 @@ test('queueBarVisible：队列非空、或暂停、或失败列表非空时显�
   assert.strictEqual(queueBarVisible(null), false);
 });
 
-test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.6.0', () => {
+test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.6.1', () => {
   const m = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
   assert.deepStrictEqual(m.content_scripts[1].js, ['core.js', 'uid.js', 'whitelist.js', 'blockedcache.js', 'blocker.js',
     'likers.js', 'queuerunner.js', 'ui.js', 'content.js']);
-  assert.strictEqual(m.version, '2.6.0');
+  assert.strictEqual(m.version, '2.6.1');
 });
 
 test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数）；队列暂停中时提示要点继续', () => {
@@ -565,9 +565,9 @@ test('describeQueue：连续失败暂停时带上最近一次的错误原因（�
   const s = { ...Q2.emptyState(), status: 'paused', pause: { code: 'fails', at: 0 },
     items: [{ uid: '2', label: '', source: 's', addedAt: 0 }], lastError: { uid: '1', message: '接口返回 HTTP 400', at: 0 } };
   assert.strictEqual(describeQueue(s).line2,
-    '⏸ 失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停；最近错误：接口返回 HTTP 400（剩余 1 人已保留）');
+    '⏸ 连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停；最近错误：接口返回 HTTP 400（剩余 1 人已保留）');
   assert.strictEqual(describeQueue({ ...s, lastError: null }).line2,
-    '⏸ 失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停（剩余 1 人已保留）');
+    '⏸ 连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停（剩余 1 人已保留）');
 });
 
 test('describeQueue：只有连续失败暂停才显示最近错误；用户暂停/限流暂停不显示', () => {

@@ -24,11 +24,16 @@ test('blockUid: {ok:1} → ok；{ok:1,is_new:true} → ok', async () => {
 
 // 2026-12-18 对抗审查（并发 I1）推翻旧语义"任何抛错都按限流"：XSRF 失效（403）/非 JSON 等会被冷却 7 分钟后
 // 才以"限流"名义中止，掩盖真实原因。现在只有真 418（code=RATE_LIMITED）走冷却。
-// 2026-12-18 后台队列：其余抛错（HTTP 错误/非 JSON/网络错误）是临时性失败 → 'transient'（队列里留在队头重试，
-// 仍计入连续失败 3 次停机）；接口有响应且明确拒绝的才是确定性失败 'fail'（见下方 ok:0 未知）。
-test('blockUid: 只有 RATE_LIMITED（HTTP 418）→ ratelimited；其他抛错 → transient', async () => {
-  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('接口返回 HTTP 403'); } }), 'transient');
-  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('拉黑接口返回非JSON'); } }), 'transient');
+// 2026-12-19 用户要求「拉黑失败就直接跳过」：微博给了答复的失败（HTTP 错误 / 返回看不懂的内容 / 明确拒绝）一律 'fail'，
+// 队列里只发这 1 次请求。只有压根没收到回应（core.weiboPost 抛 code=NO_RESPONSE：断网、连接中断）才是 'transient'，
+// 队列把这个人排到队尾再试 1 次。
+test('blockUid: RATE_LIMITED（HTTP 418）→ ratelimited；没收到回应（NO_RESPONSE）→ transient；其他抛错 → fail', async () => {
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('接口返回 HTTP 403'); } }), 'fail');
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('拉黑接口返回非JSON'); } }), 'fail');
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new TypeError('没打标记的异常'); } }), 'fail');
+  const { getLastBlockError } = require('../blocker.js');
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw Object.assign(new Error('没收到微博的回应（Failed to fetch）'), { code: 'NO_RESPONSE' }); } }), 'transient');
+  assert.strictEqual(getLastBlockError(), '没收到微博的回应（Failed to fetch）');
   assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw Object.assign(new Error('418'), { code: 'RATE_LIMITED', status: 418 }); } }), 'ratelimited');
 });
 
@@ -98,4 +103,29 @@ test('checkGone：只认已实测的「用户不存在」（A.6.9）；「注销
   assert.strictEqual(await B.checkGone('1', { weiboGet: get({ ok: 1, abnormal: true, message: '该账号正在注销冷静期', user: {} }) }), '');
   const rl = Object.assign(new Error('接口限流 HTTP 418'), { code: 'RATE_LIMITED' });
   await assert.rejects(B.checkGone('1', { weiboGet: get(rl) }), /418/);
+});
+
+// weiboPost：fetch 本身被拒绝（断网）或读响应体时连接中断 → 抛 code=NO_RESPONSE；有 HTTP 状态码的错误不带这个标记
+test('weiboPost：没收到回应时抛 code=NO_RESPONSE；HTTP 错误 / 非 JSON / 418 不带', async () => {
+  const core = require('../core.js');
+  const original = globalThis.fetch;
+  const post = () => core.weiboPost('/ajax/statuses/filterUser', { uid: '1' });
+  const codeOf = async () => { try { await post(); return 'no-throw'; } catch (e) { return e.code; } };
+  try {
+    globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
+    assert.strictEqual(await codeOf(), 'NO_RESPONSE');
+    await assert.rejects(post, /没收到微博的回应.*Failed to fetch/);
+    globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => { throw new TypeError('network error'); } });
+    assert.strictEqual(await codeOf(), 'NO_RESPONSE');
+    globalThis.fetch = async () => ({ ok: false, status: 403, text: async () => 'forbidden' });
+    assert.strictEqual(await codeOf(), undefined);
+    globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => '<html>' });
+    assert.strictEqual(await codeOf(), undefined);
+    globalThis.fetch = async () => ({ ok: false, status: 418, text: async () => '' });
+    assert.strictEqual(await codeOf(), 'RATE_LIMITED');
+    globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => '{"ok":1}' });
+    assert.deepStrictEqual(await post(), { ok: 1 });
+  } finally {
+    globalThis.fetch = original;
+  }
 });

@@ -106,7 +106,7 @@ test('暂停文案逐字沿用 ui.js 的 QUEUE_PAUSE_TEXT', () => {
   assert.strictEqual(pt('user'), '已暂停');
   assert.strictEqual(pt('trial'), '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续');
   assert.strictEqual(pt('ratelimited'), '触发微博限流，冷却后仍未恢复，已暂停');
-  assert.strictEqual(pt('fails'), '失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停');
+  assert.strictEqual(pt('fails'), '连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停');
   assert.strictEqual(pt('whitelist'), '白名单（我的关注）拉取失败，已暂停以防误伤');
 });
 

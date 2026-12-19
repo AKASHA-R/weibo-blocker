@@ -4,8 +4,11 @@
   const N = core.normalizeUid;
 
   // 单个拉黑：返回 'ok' | 'already' | 'ratelimited' | 'fail' | 'transient'
-  // 'fail' = 确定性失败（接口有响应且明确拒绝）；'transient' = 临时性失败（HTTP 错误/非 JSON/网络错误/XSRF 失效），
-  // 后台队列据此把人留在队头重试，两者都计入连续失败停机（docs/superpowers/specs/2026-12-18-background-block-queue-design.md §5.2）。
+  // 'fail' = 微博给了答复但没拉黑成功（明确拒绝、HTTP 错误、返回非 JSON、XSRF 失效）——队列只发这 1 次，直接记失败、拉下一个
+  //          （2026-12-19 用户要求「拉黑失败就直接跳过」）。
+  // 'transient' = 压根没收到微博的回应（weiboPost 抛 code=NO_RESPONSE：断网、连接中断）——微博没给过答复，甚至可能已经拉黑成功，
+  //          队列把这个人排到队尾再试 1 次，第 2 次还没回应才记失败。
+  // 两者都计入"连续 10 人失败"的整体性故障保险（queue.js FAIL_STREAK）。
   // 判据：docs/observations.md A.6.5 实测——新拉黑与重复拉黑都是 ok:1，重复拉黑带 is_new:false。
   // 最近一次 blockUid 没成功的原因（给队列小条显示；成功后清空）。2026-12-19 真机：队列卡在队头反复出错，
   // 原因只打在控制台里，用户和我都看不到。
@@ -21,12 +24,16 @@
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
     } catch (e) {
       // 只有真 418（weiboPost 抛 RateLimitedError，code=RATE_LIMITED）才交给 throttle 冷却重试。
-      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按临时性失败 transient 计——同一人试 3 次进失败列表，连续 3 人或最近 10 人里 5 人失败才停（queue.js），
-      // 并把真实原因打到控制台，而不是冷却 7 分钟后以"限流"名义中止（2026-12-18 对抗审查）。
+      // 没收到回应（NO_RESPONSE）→ transient；其余抛错（XSRF 失效 403、HTTP 4xx/5xx、非 JSON）冷却也不会好，微博已经答复过了 → fail。
+      // 真实原因打到控制台并记进 lastError，而不是冷却 7 分钟后以"限流"名义中止（2026-12-18 对抗审查）。
       lastError = clip((e && e.message) || e);
       if (e && e.code === 'RATE_LIMITED') return 'ratelimited';
-      (core.warn || console.warn)('拉黑请求失败（非限流，临时性）', N(uid), e && e.message);
-      return 'transient';
+      if (e && e.code === 'NO_RESPONSE') {
+        (core.warn || console.warn)('拉黑请求没收到回应', N(uid), e && e.message);
+        return 'transient';
+      }
+      (core.warn || console.warn)('拉黑请求失败（非限流）', N(uid), e && e.message);
+      return 'fail';
     }
     if (data && data.ok === 1) { lastError = ''; return data.is_new === false ? 'already' : 'ok'; }
     // ok 非 1 的情况 A.6.5 未采样到，下面的文本判据仍是启发式兜底。
@@ -42,9 +49,9 @@
   }
 
   // 批量拉黑不再在页面里当场跑：审核确认后入后台队列（queue.js），由 queuerunner.js 逐个调用 blockUid，
-  // 连续失败停机（queue.js FAIL_ABORT）、418 冷却（core.createThrottle）都在那里（2026-12-18 后台拉黑队列）。
+  // 连续失败停机（queue.js FAIL_STREAK）、418 冷却（core.createThrottle）都在那里（2026-12-18 后台拉黑队列）。
   // 账号是否已不存在 / 注销（docs/observations.md A.6.9）：profile/info 返回 {ok:1, abnormal:true, message:"用户不存在"}。
-  // 返回原因文案（是）或 ''（不是 / 判断不了）。只在某人拉黑失败后由队列执行器调用 1 次：是则直接跳过，不重试、不计失败。
+  // 返回原因文案（是）或 ''（不是 / 判断不了）。只在某人拉黑失败后由队列执行器调用 1 次：是则记为「账号不存在」而不是失败（不进失败列表、不计连续失败）。
   // 其余异常文案（注销冷静期、封禁、投诉等）未采样，不跳过；普通请求错误按"判断不了"返回 ''，限流（418）向上抛。
   async function checkGone(uid, deps = {}) {
     const u = N(uid);

@@ -479,10 +479,10 @@ test('睡眠期间被清空又重新入队：旧执行器停下，新名单由�
 
 test('report 触发连续失败自动暂停：立即释放执行权，继续后旧执行器不能接着跑', async () => {
   const { svc } = setup();
-  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3, 4), source: 's' }, 1);
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), source: 's' }, 1);
   await svc.handle({ op: 'claim', myUid: '9' }, 1);
   let last;
-  for (const uid of ['1', '2', '3']) {                       // 连续 3 个不同的人被微博拒绝 → 暂停
+  for (const uid of ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']) {   // 连续 10 个不同的人被微博拒绝 → 暂停
     await svc.handle({ op: 'next', myUid: '9' }, 1);
     last = await svc.handle({ op: 'report', myUid: '9', uid, result: 'fail' }, 1);
   }
@@ -709,18 +709,24 @@ test('onCommit：在串行链内按提交顺序调用（并发 enqueue）', asyn
   assert.strictEqual(calls[1].before, calls[0].after);
 });
 
-test('report：队头第 3 次 transient 被移入失败列表时，onCommit 收到的结果是 fail（任务看板据此记失败），并带 detail', async () => {
+test('report：没收到回应（transient）第 1 次排到队尾，onCommit 收到的仍是 transient（任务记录不动）；第 2 次进失败列表时是 fail，并带 detail', async () => {
   const evts = [];
   const store = memStore();
   const svc = createQueueService({ store, now: () => 1000, sleep: async () => {}, onCommit: (e) => { evts.push(e); } });
   await svc.handle({ op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, 1);
   await svc.handle({ op: 'claim', myUid: '9' }, 1);
-  let last;
-  for (let i = 0; i < 3; i++) last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '接口返回 HTTP 400' }, 1);
-  assert.deepStrictEqual(last.state.items.map((i) => i.uid), ['2']);
-  assert.strictEqual(last.state.failed[0].reason, '接口返回 HTTP 400');
+  const first = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '没收到微博的回应' }, 1);
+  assert.deepStrictEqual(first.state.items.map((i) => i.uid), ['2', '1']);
+  assert.deepStrictEqual(first.state.failed, []);
+  // 同一个人迟到的重复上报：已不在队头，被忽略、不提交
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '没收到微博的回应' }, 1);
+  await svc.handle({ op: 'report', myUid: '9', uid: '2', result: 'ok' }, 1);
+  const last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '没收到微博的回应' }, 1);
+  assert.deepStrictEqual(last.state.items, []);
+  assert.strictEqual(last.state.failed[0].reason, '没收到微博的回应');
   const reports = evts.filter((e) => e.op === 'report');
-  assert.deepStrictEqual(reports.map((e) => e.msg.result), ['transient', 'transient', 'fail']);
+  assert.deepStrictEqual(reports.map((e) => [e.msg.uid, e.msg.result]), [['1', 'transient'], ['2', 'ok'], ['1', 'fail']]);
+  assert.strictEqual(reports[2].msg.detail, '没收到微博的回应');
 });
 
 test('旧数据没有 batch：读出后补成当前剩余人数；空队列不补', async () => {
@@ -798,7 +804,7 @@ test('合入 main：main 形状的旧存储（有 autoRetries / recent / pause.r
     status: 'paused', pause: { code: 'ratelimited', at: 1, retryAt: 600001 },
     counts: { done: 3, already: 0, failed: 0, skipped: 0, gone: 2 },
     failed: [], consecutiveFail: 0, trial: { sent: 5, passed: false },
-    recent: [0, 2, 2], recentReq: [0], goneOk: false, autoRetries: 1, autoLog: [5], lastError: null,
+    recent: [0, 2, 2], recentReq: [0], goneOk: false, autoRetries: 1, autoLog: [5], lastError: null,   // recentReq：旧版字段，读出时丢弃
   };
   const r = (await svc.handle({ op: 'get', myUid: '8' }, 1)).state;
   assert.deepStrictEqual(r.batch, { total: 2 });
