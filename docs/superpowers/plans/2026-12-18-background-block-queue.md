@@ -96,7 +96,7 @@ test('队头不是该 uid 时上报被忽略', () => {
   assert.deepStrictEqual(Q.applyResult(s, '2', 'ok', 2), s);
   assert.deepStrictEqual(Q.applyResult(Q.clearQueue(s), '1', 'ok', 2), Q.clearQueue(s));
 });
-test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清 items/failed/counts/pause 但保留 trial', () => {});
+test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清 items/failed/counts，保留 trial，paused 时保留暂停（暂停只有继续能解除）', () => {});
 test('requeueFailed：失败列表整体追加到队尾并清空失败列表，不改变 paused 状态', () => {});
 test('纯函数：不修改入参', () => { /* deepStrictEqual 前后快照 */ });
 ```

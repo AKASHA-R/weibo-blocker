@@ -200,7 +200,7 @@ test('applyResult：uid 经 normalizeUid 与队头比较；未知结果被忽略
   assert.deepStrictEqual(Q.applyResult(s, '1', 'bogus', 2), s);
 });
 
-test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清 items/failed/counts/pause 但保留 trial', () => {
+test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清 items/failed/counts，保留 trial，paused 时保留暂停', () => {
   // running / idle 时 resume 不变
   const running = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
   assert.deepStrictEqual(Q.resumeQueue(running), running);
@@ -232,18 +232,59 @@ test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清
   s = Q.applyResult(s, '1', 'ok', 2);
   s = Q.applyResult(s, '2', 'fail', 3);
   s = Q.applyResult(s, '3', 'skipped', 4);
+  // 运行中清空 → idle
+  const cr = Q.clearQueue(s);
+  assert.deepStrictEqual(cr.items, []);
+  assert.deepStrictEqual(cr.failed, []);
+  assert.deepStrictEqual(cr.counts, { done: 0, already: 0, failed: 0, skipped: 0 });
+  assert.strictEqual(cr.pause, null);
+  assert.strictEqual(cr.status, 'idle');
+  assert.strictEqual(cr.consecutiveFail, 0);
+  assert.deepStrictEqual(cr.trial, { sent: 2, passed: false });
+  // 暂停中清空：只清名单与计数，暂停原样保留（暂停只有「继续」能解除）
   s = Q.pauseQueue(s, 'user', 5);
   const c = Q.clearQueue(s);
   assert.deepStrictEqual(c.items, []);
   assert.deepStrictEqual(c.failed, []);
   assert.deepStrictEqual(c.counts, { done: 0, already: 0, failed: 0, skipped: 0 });
-  assert.strictEqual(c.pause, null);
-  assert.strictEqual(c.status, 'idle');
-  assert.strictEqual(c.consecutiveFail, 0);
+  assert.deepStrictEqual(c.pause, { code: 'user', at: 5 });
+  assert.strictEqual(c.status, 'paused');
   assert.deepStrictEqual(c.trial, { sent: 2, passed: false });
 
   const passed = Q.clearQueue(Q.resumeQueue(reportN(Q.enqueue(Q.emptyState(), uids(301), 's', 1).state, 300, 'ok')));
   assert.deepStrictEqual(passed.trial, { sent: 300, passed: true });   // 清空不重置试跑通过标记
+});
+
+test('暂停中「清空」不解除暂停：清空后再入队仍 paused，只有继续能解除（含试跑闸门）', () => {
+  // fails / ratelimited / whitelist 暂停：清空 + 入队不得变回 running
+  let f = Q.enqueue(Q.emptyState(), uids(5), 's', 1).state;
+  f = reportN(f, 3, 'fail');
+  assert.deepStrictEqual([f.status, f.pause.code], ['paused', 'fails']);
+  for (const code of ['ratelimited', 'whitelist']) {
+    const p = Q.pauseQueue(Q.enqueue(Q.emptyState(), uids(2), 's', 1).state, code, 2);
+    const r = Q.enqueue(Q.clearQueue(p), uids(2, 100), 's', 3).state;
+    assert.strictEqual(r.status, 'paused');
+    assert.deepStrictEqual(r.pause, { code, at: 2 });
+  }
+  const fr = Q.enqueue(Q.clearQueue(f), uids(2, 100), 's', 50).state;
+  assert.strictEqual(fr.status, 'paused');
+  assert.strictEqual(fr.pause.code, 'fails');
+
+  // 试跑暂停：清空 + 入队不得再发请求；之后点继续才算试跑通过
+  let t = reportN(Q.enqueue(Q.emptyState(), uids(301), 's', 1).state, 300, 'ok');
+  assert.deepStrictEqual([t.status, t.pause.code], ['paused', 'trial']);
+  t = Q.enqueue(Q.clearQueue(t), uids(2, 1000), 's', 400).state;
+  assert.strictEqual(t.status, 'paused');
+  assert.deepStrictEqual(t.pause.code, 'trial');
+  t = Q.resumeQueue(t);
+  assert.strictEqual(t.status, 'running');
+  assert.deepStrictEqual(t.trial, { sent: 300, passed: true });
+
+  // 暂停中清空到 0 人后点继续 → idle，暂停解除
+  const emptyResumed = Q.resumeQueue(Q.clearQueue(Q.pauseQueue(Q.enqueue(Q.emptyState(), uids(2), 's', 1).state, 'trial', 2)));
+  assert.strictEqual(emptyResumed.status, 'idle');
+  assert.strictEqual(emptyResumed.pause, null);
+  assert.strictEqual(emptyResumed.trial.passed, true);
 });
 
 test('requeueFailed：失败列表整体追加到队尾并清空失败列表，不改变 paused 状态', () => {
