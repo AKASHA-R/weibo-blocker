@@ -38,7 +38,13 @@
 
     // max: WHITELIST_MAX 是绝不能是 Infinity 的最后一道防线（本人关注数极大时也不能卡死，
     // 宁可白名单不完整也要正常返回）；shouldStop 透传给中断按钮，让用户能在这一步就喊停。
-    const res = await paginate(spec, { arg: self, onProgress, shouldStop, max: WHITELIST_MAX });
+    // noWall：本人关注列表没有平台墙（A.6.2 的墙只对非本人生效）。不传的话第 11 页偶然为空会被误判
+    // "有墙"→只抓到一部分却报 exhausted，绕过下面的完整性检查（第二轮审查 A）。
+    // onCooldown/throttle 透传：抓取阶段 418 冷却时 UI 能显示倒计时，测试/调用方可注入 throttle（第二轮审查 F）。
+    const res = await paginate(spec, {
+      arg: self, onProgress, shouldStop, max: WHITELIST_MAX, noWall: true,
+      onCooldown: opts.onCooldown, throttle: opts.throttle,
+    });
     // 2026-12-18：paginate 遇限流/中断/硬顶会返回"部分结果"而不是抛错。白名单不完整 = 我关注的人
     // 会被当成陌生人拉黑，而且会被缓存 24 小时——所以这里必须中止，且绝不写缓存。
     // 'max'（达 WHITELIST_MAX）是既有的已知权衡（宁可不全也不能卡死），保持原行为。

@@ -68,3 +68,38 @@ test('白名单抓取完整（exhausted）时照常缓存', async () => {
   await buildMyWhitelist({ myUid: '999', paginate: fakePaginate, spec: {}, store });
   assert.deepStrictEqual(Object.keys(store.m), ['wb_whitelist_999']);
 });
+
+// ── 2026-12-18 第二轮审查 A：本人关注列表没有平台墙，第 11 页偶然为空不能被当成"有墙"而只拿一部分 ──
+test('buildMyWhitelist 调 paginate 时传 noWall: true（本人列表强制无墙模式）', async () => {
+  let seenOpts;
+  const spyPaginate = async (spec, opts) => { seenOpts = opts; return { ids: [], total: 0, endReason: 'exhausted' }; };
+  await buildMyWhitelist({ myUid: '999', paginate: spyPaginate, spec: {} });
+  assert.strictEqual(seenOpts.noWall, true);
+});
+
+test('buildMyWhitelist + 真 paginate：本人列表第 11 页为空、12–50 页有数据 → 白名单抓全 980 人', async () => {
+  const fetchJson = async (url) => {
+    const page = Number(new URL('https://x.com' + url).searchParams.get('page'));
+    const users = [];
+    if (page !== 11 && page <= 50) for (let i = 0; i < 20; i++) users.push({ id: page * 1000 + i });
+    return { ok: 1, users, total_number: 1000 };
+  };
+  const spec = { url: (p) => `/f?page=${p}`, pageMode: 'page', initial: 1,
+    list: (r) => r.users || [], uid: (u) => u.id, total: (r) => r.total_number, next: () => null };
+  const throttle = core.createThrottle({ concurrency: 3, minIntervalMs: 0, sleep: async () => {}, now: () => 0 });
+  const paginate = (s, o) => core.paginate(s, { ...o, fetchJson });
+  const wl = await buildMyWhitelist({ myUid: '999', paginate, spec, throttle, store: memStore(), forceRefresh: true });
+  assert.strictEqual(wl.size, 980 + 1);
+  assert.ok(wl.has('50019') && wl.has('12000'));
+});
+
+// ── 第二轮审查 F：白名单抓取阶段 418 冷却也要能提示 UI；throttle 可注入 ──
+test('buildMyWhitelist 透传 onCooldown 与 throttle 给 paginate', async () => {
+  let seenOpts;
+  const spyPaginate = async (spec, opts) => { seenOpts = opts; return { ids: [], total: 0, endReason: 'exhausted' }; };
+  const onCooldown = () => {};
+  const throttle = { run: async (fn) => fn() };
+  await buildMyWhitelist({ myUid: '999', paginate: spyPaginate, spec: {}, onCooldown, throttle });
+  assert.strictEqual(seenOpts.onCooldown, onCooldown);
+  assert.strictEqual(seenOpts.throttle, throttle);
+});

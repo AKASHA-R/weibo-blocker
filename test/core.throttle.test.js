@@ -210,13 +210,26 @@ test('throttle：非限流错误原样 reject，不重试、不冷却', async ()
   assert.strictEqual(await th.run(async () => 'next'), 'next');
 });
 
-test('throttle：默认值取 COOLDOWN（baseMs=60000）', async () => {
+test('throttle：默认值取 COOLDOWN（baseMs=180000，A.6.4 实测 182s 才恢复）', async () => {
   const clock = makeClock();
   const cooldowns = [];
   const th = createThrottle({ concurrency: 1, minIntervalMs: 0, sleep: clock.sleep, now: clock.now, onCooldown: (ms, nth) => cooldowns.push([ms, nth]) });
   let n = 0;
   await th.run(async () => { if (n++ === 0) throw new RateLimitedError('418', 418); });
-  assert.deepStrictEqual(cooldowns, [[60000, 1]]);
+  assert.deepStrictEqual(cooldowns, [[180000, 1]]);
+  assert.ok(clock.now() >= 180000, `冷却未真正等满 180s：now=${clock.now()}`);
+});
+
+test('throttle：默认 maxCooldowns=2 → 冷却 180s、360s 后仍 418 则 reject（最坏约 9 分钟）', { timeout: 5000 }, async () => {
+  const clock = makeClock();
+  const cooldowns = [];
+  const th = createThrottle({ concurrency: 1, minIntervalMs: 0, sleep: clock.sleep, now: clock.now, onCooldown: (ms, nth) => cooldowns.push([ms, nth]) });
+  let calls = 0;
+  await assert.rejects(() => th.run(async () => { calls++; throw new RateLimitedError('418', 418); }),
+    (err) => err instanceof RateLimitedError);
+  assert.deepStrictEqual(cooldowns, [[180000, 1], [360000, 2]]);
+  assert.strictEqual(calls, 3);
+  assert.strictEqual(clock.now(), 540000);
 });
 
 test('throttle：冷却开始前就已发出、冷却结束后才返回 418 的请求只重试，不再触发新冷却', { timeout: 5000 }, async () => {

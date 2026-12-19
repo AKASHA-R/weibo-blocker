@@ -50,8 +50,10 @@
     const postOwner = user ? core.normalizeUid(user.idstr || user.id) : '';
     const expected = core.normalizeUid(ownerUid);
     if (postOwner && expected && postOwner !== expected) {
-      // 转发卡片里 ownerUid 可能取的是转发者，mid 本身仍以接口为准。
-      core.warn(`resolveNumericMid: 帖子 ${mblogid} 的作者 ${postOwner} 与卡片解析的 ${expected} 不一致（可能是转发卡片），仍按接口返回的 mid ${mid} 处理`);
+      // 作者对不上 = 卡片解析出的永久链接可能不是用户点的那条帖子（转发/引用卡片等）。拉黑不可逆，
+      // 宁可中止也不能去拉黑另一条帖子的点赞者（第二轮审查 E；旧 mymblog?uid=ownerUid 实现在此情形同样返回 null）。
+      core.warn(`resolveNumericMid: 帖子 ${mblogid} 的作者 ${postOwner} 与卡片解析的 ${expected} 不一致（可能是转发/引用卡片），已中止`);
+      return null;
     }
     return mid;
   }
@@ -62,6 +64,8 @@
     return paginate(spec, {
       arg: numericMid, max: opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX,
       shouldStop: opts.shouldStop, onProgress: opts.onProgress,
+      // 透传给 paginate：抓取阶段 418 冷却时 UI 能提示；可注入 throttle（第二轮审查 F）。
+      onCooldown: opts.onCooldown, throttle: opts.throttle,
     });
   }
 

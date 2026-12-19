@@ -62,5 +62,6 @@ test('SPEED_PRESETS / FETCH_PACING / COOLDOWN 取值与契约一致', () => {
     fast: { concurrency: 6, minIntervalMs: 60 },
   });
   assert.deepStrictEqual(FETCH_PACING, { concurrency: 3, minIntervalMs: 250 });
-  assert.deepStrictEqual(COOLDOWN, { baseMs: 60000, maxCooldowns: 3 });
+  // A.6.4：418 后第 60s/120s 仍 418、第 182s 恢复 → 首次冷却 180s，最多 2 次（180s+360s，最坏约 9 分钟）。
+  assert.deepStrictEqual(COOLDOWN, { baseMs: 180000, maxCooldowns: 2 });
 });

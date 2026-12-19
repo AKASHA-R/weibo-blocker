@@ -538,3 +538,103 @@ test('total 准确时尾页探测只多 1 次请求（lastPage+1 为空即停）
   assert.strictEqual(res.ids.length, 120);
   assert.deepStrictEqual([...new Set(f.calls)].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7]);
 });
+
+// ── 2026-12-18 第二轮审查 A：total_number 异常巨大（实测见过 4e8）时请求 1..2000 页、堆涨 807MB；
+// 本人列表第 11 页偶然为空被误判"有墙"→只拿 240/1000 且 endReason 仍是 exhausted（绕过白名单完整性检查）。
+function makeSparseApi({ total, pageCounts }) {
+  const requested = [];
+  const fetchJson = async (url) => {
+    const page = Number(new URL('https://x.com' + url).searchParams.get('page'));
+    requested.push(page);
+    const n = pageCounts[page] || 0;
+    const users = [];
+    for (let i = 0; i < n; i++) users.push({ id: page * 1000 + i });
+    return { ok: 1, users, total_number: total };
+  };
+  return { fetchJson, requested };
+}
+
+test('noWall：total=4e8 但真实数据只有 3 页 → 请求数 ≈20（整批全空即停），ids 正确，endReason=exhausted', async () => {
+  const api = makeSparseApi({ total: 4e8, pageCounts: full(range(1, 3)) });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: instantThrottle(), noWall: true });
+  assert.strictEqual(res.ids.length, 60);
+  assert.deepStrictEqual(res.ids.slice(0, 2), ['1000', '1001']);
+  assert.ok(res.ids.includes('3019'));
+  assert.strictEqual(res.endReason, 'exhausted');
+  assert.ok(api.requested.length <= 22, `请求了 ${api.requested.length} 页：${api.requested.slice(0, 30)}…`);
+  assert.ok(Math.max(...api.requested) <= 22);
+});
+
+test('noWall：本人列表第 11 页偶然为空、12–50 页有数据（total=1000）→ 全部抓到，不误判为有墙', async () => {
+  const api = makeSparseApi({ total: 1000, pageCounts: { ...full(range(1, 10)), ...full(range(12, 50)) } });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: instantThrottle(), noWall: true });
+  assert.strictEqual(res.ids.length, 49 * 20);
+  assert.ok(res.ids.includes('50019') && res.ids.includes('12000'));
+  assert.strictEqual(res.endReason, 'exhausted');
+});
+
+test('对照：不带 noWall 时同一数据第 11 页为空会按有墙处理（说明 noWall 是必需的）', async () => {
+  const api = makeSparseApi({ total: 1000, pageCounts: { ...full(range(1, 10)), ...full(range(12, 50)) } });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: instantThrottle() });
+  assert.ok(res.ids.length < 49 * 20);
+});
+
+test('noWall：中间某一整批 10 页全空 → 停止（防 total 异常跑飞），不继续往后抓', async () => {
+  const api = makeSparseApi({ total: 2000, pageCounts: { ...full(range(1, 11)), ...full(range(30, 40)) } });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: instantThrottle(), noWall: true });
+  // 批次：2–11（非空）、12–21（全空）→ 停
+  assert.strictEqual(res.ids.length, 11 * 20);
+  assert.ok(Math.max(...api.requested) <= 21, `越过全空批次继续请求到了第 ${Math.max(...api.requested)} 页`);
+});
+
+test('noWall：每页都满、超过硬顶 → endReason=hardcap，且请求不超过硬顶页数', async () => {
+  const core = require('../core.js');
+  const originalCap = core.LIMITS.PAGINATE_HARD_PAGE_CAP;
+  core.LIMITS.PAGINATE_HARD_PAGE_CAP = 35;
+  try {
+    const pc = full(range(1, 100));
+    const api = makeSparseApi({ total: 4e8, pageCounts: pc });
+    const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: instantThrottle(), noWall: true });
+    assert.strictEqual(res.endReason, 'hardcap');
+    assert.strictEqual(Math.max(...api.requested), 35);
+    assert.strictEqual(new Set(api.requested).size, 35);
+  } finally {
+    core.LIMITS.PAGINATE_HARD_PAGE_CAP = originalCap;
+  }
+});
+
+test('非 noWall 无墙分支：total=4e8、第 11 页非空但数据只到第 15 页 → 不会把 12..2000 页全抓一遍', async () => {
+  const api = makeSparseApi({ total: 4e8, pageCounts: full(range(1, 15)) });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: instantThrottle() });
+  assert.strictEqual(res.ids.length, 300);
+  assert.ok(api.requested.length <= 40, `请求了 ${api.requested.length} 页`);
+});
+
+test('非 noWall 有墙分支：total=4e8 → 漏出页超出硬顶不抓，endReason=hardcap，请求数很少', async () => {
+  const api = makeSparseApi({ total: 4e8, pageCounts: full(range(1, 10)) });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: instantThrottle() });
+  assert.strictEqual(res.ids.length, 200);
+  assert.strictEqual(res.endReason, 'hardcap');
+  assert.ok(api.requested.length <= 12);
+});
+
+// ── 第二轮审查 F：抓取阶段 418 冷却时状态栏最长静默数分钟——paginate 的默认 throttle 必须带上 opts.onCooldown ──
+test('paginate 未注入 throttle 时把 opts.onCooldown 传给默认 throttle：418→冷却→成功，onCooldown 被调用', async () => {
+  const core = require('../core.js');
+  const originalBase = core.COOLDOWN.baseMs;
+  core.COOLDOWN.baseMs = 20;   // 临时调小，避免真实等待数分钟
+  try {
+    let calls = 0;
+    const fetchJson = async () => {
+      calls++;
+      if (calls === 1) throw new core.RateLimitedError('418', 418);
+      return { data: { users: [{ id: 1 }, { id: 2 }], total_number: 2 } };
+    };
+    const cooldowns = [];
+    const res = await paginate(pageSpec, { fetchJson, onCooldown: (ms, nth) => cooldowns.push([ms, nth]) });
+    assert.deepStrictEqual(res.ids, ['1', '2']);
+    assert.deepStrictEqual(cooldowns, [[20, 1]]);
+  } finally {
+    core.COOLDOWN.baseMs = originalBase;
+  }
+});
