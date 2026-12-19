@@ -103,17 +103,17 @@
 **新增纯函数（`dashview.js`，Node 可测）**
 
 - `rateSeries(peopleByTask, now, minutes=30)` → 长度 `minutes` 的每分钟人数数组（最旧在前）。
-- `recentEvents(peopleByTask, limit=8)` → `[{uid,label,status,at,taskId}]`，按 `at` 降序，只含 `done/already/failed/skipped`。
+- `recentEvents(peopleByTask, limit=8)`（实施时加了可选第三参 `now`，见 §9）→ `[{uid,label,status,at,taskId}]`，按 `at` 降序，只含 `done/already/failed/skipped`。
 - `todaySkipped(peopleByTask, now)`。
 - `_taskRow` 增加 `resumable`（= failed + cleared + 待核对）与 §5.1 的新 `reachable`。
 - `summarize` 增加 `todayPercent`、`todaySkipped`、`rateNow`。
 - `segments(row)`（分段条）、`sweepRows(sweeps, now)`（抓取未完成条）。
 
-**新模块 `dashstage.js`**（主视觉；`dashboard.html` 在 `dashview.js` 之后、`dashboard.js` 之前加载）：上半是可在 Node 里测的纯函数（节点布局、从流水里挑出新结果、曲线取点），下半是画布引擎 `createStage(canvas, opts) → { update(model), resize(), destroy() }`。引擎不读存储、不算任何业务数字，只画 `dashboard.js` 递给它的模型。
+**新模块 `dashstage.js`**（主视觉；`dashboard.html` 在 `dashview.js` 之后、`dashboard.js` 之前加载）：上半是可在 Node 里测的纯函数（节点布局、从流水里挑出新结果、曲线取点），下半是画布引擎 `createStage(canvas, opts) → { update(model), resize(), destroy() }`（实施时另有 `reset()` 与 `vortex()`，见 §9）。引擎不读存储、不算任何业务数字，只画 `dashboard.js` 递给它的模型。
 
 **渲染方式（X4）**：分两个区，规则不同。
 
-- **原地更新区**：主视觉区上的叠加面板、抓取未完成条、左任务列表（画布由 `dashstage.js` 自己逐帧画，`dashboard.js` 每次重绘只调一次 `stage.update(model)`）。节点按任务 id / 目标 uid 复用，只改文本与属性；环的 `stroke-dashoffset`、分段条宽度用 CSS transition；数字用 `requestAnimationFrame` 在 ≤400ms 内滚到新值，滚动期间 `aria-label` / `title` 给真值。顶栏沿用现有的节点复用逻辑（账号下拉不重建）。
+- **原地更新区**：主视觉区上的叠加面板、抓取未完成条、左任务列表（画布由 `dashstage.js` 自己逐帧画，`dashboard.js` 每次重绘只调一次 `stage.update(model)`）。节点按任务 id / 目标 uid 复用，只改文本与属性；环的 `stroke-dashoffset`、分段条宽度用 CSS transition（分段条在整块重建的右详情里，没有宽度过渡，见 §9）；数字用 `requestAnimationFrame` 在 ≤400ms 内滚到新值（实际只有主视觉的翻牌数字有滚动，其余数字直接更新，见 §9），滚动期间 `aria-label` / `title` 给真值。顶栏沿用现有的节点复用逻辑（账号下拉不重建）。
 - **整块重建区**：右详情整块（头部按钮、分段条、筛选标签、人员表、分页），每次重绘都换新节点，和现状一样。「按钮点击后禁用到下次重绘」靠的就是换节点，所以详情头部的「继续这个任务」「移除这个任务的记录」必须在这个区里；顶栏与抓取未完成条上的按钮在原地更新区，点击后禁用、**收到后台回复后由代码显式恢复**。
 - **选字推迟**：只有选区落在右详情里时才推迟，而且只推迟右详情的重建（最长 10 秒，同现状）；主视觉和任务列表照常更新。选区在别处不推迟。
 - 焦点：原地更新区的节点不换，焦点自然保留；右详情重建后仍按 `data-fk` 恢复。左列表与页面滚动位置照现状保留。
@@ -147,7 +147,7 @@
 1. 校验 `taskId` 为非空字符串。
 2. 经队列服务 `get` 取当前 `items` / `failed`（只读）。
 3. `tasklog.resumeCandidates(myUid, taskId, queueState)`（新增，挂在该账号串行链上）→ `{ meta, entries }` 或 `{ error }`。`entries` = 该任务人员里记录状态为 `failed`、`cleared`，或记录为 `queued` 但不在队列 `items` 里（待核对）的人，`{uid,label}`。任务不存在回 `{ error:'任务不存在或已被移除' }`。
-4. `entries` 为空直接回 `{ added:0, dupes:0 }`，不碰队列。
+4. `entries` 为空直接回 `{ added:0, dupes:0 }`，不碰队列。（实际回复还带 `status`：`{ added:0, dupes:0, status }`，见 §9）
 5. 调 `queue.handle({ op:'enqueue', myUid, entries, source, task }, DASHBOARD_TAB_ID)`。`task` 由 `meta` 还原（`kind / targetUid / targetName / postId / title`，四个计数字段不带——`mergeMeta` 遇 null 保留旧值），保证 `taskIdFor` 落回同一个任务（三种任务都已对照 `tasklog.js` 核过）；`kind==='source'` 的任务不带 `task`，`source` 取 `taskId` 去掉 `source:` 前缀；其余 `source` 用 `meta.title`（小条上显示的来源文字因此会和首次入队时的长说明不同，接受）。`myUid` 先过 `normalizeUid`。
 6. 回复只带 `{ added, dupes, status: state.status }`，不把整个队列状态回给看板。
 
@@ -170,10 +170,10 @@
 - `likes`、`friendsCount`：续抓确认框里的「预计最多约 X 人」要用（`estimateSweep` 按每帖赞数算）。`paths`：发起抓取时的 `location.pathname`，供面板在不发请求的前提下认出「这个主页有未完成抓取」。
 - 内容脚本不直接读写这个键，一律发 `{type:'wb-sweep'}` 消息（后台只接受本扩展、来自微博页面的，同 `wb-queue` 的来源校验），同一账号串行处理：
   - `get{myUid}` → 该账号未过期的全部记录；
-  - `begin{myUid, record}` → 新建 / 覆盖该目标的记录（后台过一遍清洗：uid 归一化、来源数上限 1 + `SWEEP.N_MAX`、字符串截断）；
+  - `begin{myUid, record}` → 新建 / 覆盖该目标的记录（后台过一遍清洗：uid 归一化、来源数上限 1 + `SWEEP.N_MAX`、字符串截断；帖子 id 不截断——`mid` / `mblogid` 不合规时整个来源丢弃或存 null，见 §9）；
   - `mark{myUid, targetUid, updates:[{key, result:'done'|'error'}]}` → 更新来源状态；记录不存在时什么都不做（**不复活已被忽略的记录**）；全部来源 `done` / `given-up` 后删掉该目标。
 - 看板只读这个键；「忽略」发 `wb-dash` 的 `dismissSweep`。
-- 超过 7 天的记录视为不存在，下次写入时顺带清掉（帖子与点赞会变）。
+- 超过 7 天的记录视为不存在，下次写入时顺带清掉（帖子与点赞会变）。（7 天从 `createdAt` 算起，见 §9）
 - 消息失败（后台不可达、扩展已重载）只告警，一键抓取本身照常跑完，只是这次不留续抓记录（X3）。
 
 **来源状态怎么记**（对照 `runProfileSweep` 的实际流程）：
@@ -257,3 +257,31 @@
 - 速度曲线和流水取自任务人员记录，移除任务记录后对应历史从图上消失。
 - 实粒子按「时间戳比上次见过的更新」判断新结果：同一毫秒内分两次读到的结果可能漏发一个粒子（只影响动画，不影响任何数字）。
 - 主视觉持续逐帧绘制，看板在前台开着时会一直占用一些 CPU / GPU；没有真机数据，靠真机清单第 1 条兜底。
+
+## 9. 实施期间的裁定（2026-12-19，以本节为准）
+
+实现（计划 `docs/superpowers/plans/2026-12-19-dashboard-v2-and-resume.md`）过程中主会话做出的裁定，按做出的先后排列；与前文或计划冲突处以本节为准。每条末尾是「若判断错，代价是什么」。
+
+1. **并行实施**：用户要求并行（「SWARM IT」），按文件不相交分波，每个并行任务一个独立 worktree（`../wb-d2-tN`，分支 `d2/tN`），审查通过后由主会话合并回 `feat/dashboard-v2`。若错：合并冲突，由主会话解决。
+2. **Task 8 的测试放新文件 `test/ui.queuebar.test.js`**，避免与 Task 10 并行改 `test/ui.test.js` 时冲突。若错：只是多一个测试文件。
+3. **计划里只给了名字与注释、函数体为空的测试**，是「要写的测试的名字与意图」，实现者必须填上真实断言；交回空函数体 = 缺陷。若错：只是多写了本来就该有的断言。
+4. **提交署名如实写**：子代理按自身环境给出的署名行提交（没有就写 Claude Opus 5.5），主会话用自己的署名。若错：只是 trailer 不统一。
+5. **续抓记录里超过 40 位或非数字的 `mid` 丢弃整个来源，不截断**（推翻计划）：截断后的 `mid` 会指向另一条帖子，绕过「只挑本人帖子」。若错：极长 `mid` 的帖子不进续抓记录，那一条不能续抓。
+6. **续抓记录按 `createdAt`（扫描时刻）满 7 天过期，不按 `updatedAt`**：过期的理由是帖子与点赞会变，取决于扫描有多旧；`mark` 不重扫。看板的 `sweepRows` 用同一字段。若错：7 天内还在续、但扫描已超 7 天的记录会提前失效。
+7. **`recentEvents` 加可选第三参 `now`**，给了就排除 `at > now` 的记录；不给行为不变。看板两处调用（舞台 20 条、流水 8 条）一律传 `now`：主视觉按「见过的最大 `at`」判新结果，一条未来时间的记录会让之后所有真实结果都不发粒子。若错：只是多一个可选参数。
+8. **`mblogid` 不截断**（推翻计划的「截断到 40」）：只有字符串且匹配 `/^[A-Za-z0-9]{1,40}$/` 才存，否则存 `null`、来源保留——记录里不能出现与提交值不同的帖子 id。若错：个别 `mblogid` 含其他字符的帖子续抓时任务 id 退回用 `mid`（与正常流程 `p.mblogid || p.mid` 同口径）。
+9. **舞台 API 增加 `reset()`**（清粒子、排队中的实粒子与光环，`seenAt` 回到「从未见过」）；看板切账号时调 `stage.reset()`，不再按计划「传空模型清场」（那样 `seenAt` 变 0，之后的历史全部回放），且任何时候都不得给舞台喂占位的空模型（反目标 X2）。若错：多一个方法。
+10. **百分比钳制**（推翻计划里裸的 `Math.round`）：任务行 `percent`——可拉为 0 → 0，已拉 ≥ 可拉 → 100，已拉为 0 → 0，其余钳到 1–99；`todayPercent` 同理（剩余为 0 → 100，今天为 0 → 0，其余 1–99）；小条 `queueBarView.percent` 同口径（剩余 > 0 时最多 99、已处理 > 0 时最少 1）。还有人没拉时界面不得读成「拉完」，环与数字口径一致。若错：99.6% 显示成 99。
+11. **一键抓取的续抓记录消息用 3 秒超时（可注入）而不是「不 await」**：`begin` 必须先于 `mark` 发出；后台不回消息时抓取不能挂死（X3）。若错：后台慢于 3 秒时这次不留续抓记录。
+12. **续抓前复查记录里的来源形状**（审查员 Minor 升为必修）：只留 pending，且是 `follows`（`key === 'follows'`）或 `likers`（`mid` 为纯数字字符串、`key === 'likers:' + mid`）的来源；过滤后为空当作没有记录；`mblogid` 为空时任务的帖子 id 用 `mid`。这是用 `mid` 选拉黑对象前的最后一道检查。若错：多一层过滤。
+13. **点「续抓」时重读一次记录**，没了就走原流程，不沿用挂载时读到的旧记录——否则看板里已忽略、或别的标签页已抓完的记录仍会被续抓，已完成来源被重抓重入队（X3）。若错：多一次消息往返。
+14. **面板按钮文案判定抽成纯函数（`sweepButtonState`）并测；`refreshSweepButton` 的调用加 `catch`**。若错：多一个纯函数与一处 `catch`。
+15. **`reset()` 同时清掉当前模型与节点**（`reset` 与下一次 `update` 之间画空舞台）：否则切账号后、新账号数据读回前，会继续画旧账号节点、发装饰粒子、点击选中旧账号的任务。若错：切账号瞬间舞台空一下。
+16. **小条按钮分主次**：只有「暂停 / 继续」是主操作（蓝底白字）；「失败的重新入队」蓝色描边；「清空」灰色描边——同一行两个实心蓝按钮分不出主次。若错：改一行样式。
+17. **小条外观小修一轮**：失败的重新入队改蓝色描边；按钮内边距收紧，四个按钮排在一行；进度弧隐藏时把色调落到环中文字与底环上；100% 时字号减小。若错：纯样式。
+18. **允许 Task 5 改两处「后台加载模块列表」的测试期望值**（各加 `'sweeplog.js'`，含 `test/mchannel.test.js` 的一行）：计划本身要求改加载列表，这两条断言钉的就是这个列表，属于「旧值被计划取代」而非行为回归。若错：只是两处期望值。
+19. **Task 10 的两点顾虑**：「无任务」空状态下仍显示抓取未完成条——保留（抓取可能在任何人入队前就被打断，那时没有任务但有未完成抓取）；右详情每次整块重建、分段条没有宽度过渡——接受（整块重建是 §5.2 定的，过渡动画只能放弃，§5.2 的「分段条宽度用 CSS transition」作废）。若错：无任务时多一条提示；分段条少一个动效。
+20. **Task 10 修复轮并入三项**：① 补拉成功后，按钮在存储追上前保持禁用（按任务 id 的在途标记，下次数据重读 / 10 秒 / 报错时清除，判定抽成纯函数 `resumeButtonState`），否则快点第二下会用「没有可放回的人」盖掉成功提示；② 在主视觉「剩余」面板显示「今天这批完成 X%」（`todayPercent` 非 null 时），算了却不显示是死输出；③ 翻牌数字的缓动不得过冲，过冲会闪出相邻数字。若错：都是小改。
+21. **只有主视觉的翻牌数字有滚动动画，其余数字直接更新**：计划任务书只要求了 `.stage-odo`，本文动画清单也只列了翻牌数字；§5.2「数字用 rAF 在 ≤400ms 内滚到新值」只指翻牌数字（实现是 CSS 过渡）。若错：其余数字少一点动效。
+22. **Task 11（预览页、文档、版本号）不等 Task 10 复审结束就开工**：两者文件不相交，Task 10 若再有修复，合并时一并带入。若错：Task 10 再改类名时预览页要跟着改。
+23. **允许 Task 11 改 `test/ui.test.js` 里钉版本号的断言**（标题与 `m.version` 由 2.5.0 改为 2.6.0，该文件其余不动），随后把 `manifest.json` 版本改为 2.6.0：计划要求升版本，这条断言钉的正是这个值，与第 18 条同类（旧值被计划取代，不是行为回归）。若错：只是一处期望值。
