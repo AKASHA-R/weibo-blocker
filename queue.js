@@ -18,6 +18,14 @@
   // FAIL_ABORT 人，队列会无限打下去。最近 RATE_WINDOW 个有结论的人（成功 / 失败；白名单跳过不算）里失败 ≥ RATE_FAILS 就暂停。
   const RATE_WINDOW = 10;
   const RATE_FAILS = 5;
+  // 终审补充：闸门按人计而临时失败每人重试 3 次，"成功与失败一个隔一个"（40% 的人、67% 的请求失败）仍拦不住。
+  // 再按请求算一道：最近 REQ_WINDOW 次拉黑请求里失败 ≥ REQ_FAILS 就暂停。
+  const REQ_WINDOW = 20;
+  const REQ_FAILS = 10;
+  // 账号不存在（gone）的保险：最近 RATE_WINDOW 个有结论的人里 ≥ GONE_TRIP 个是 gone 就暂停（原因 gone，不自动重试）——
+  // 万一判断出了问题（登录失效时资料接口对谁都说不存在），不能让队列一声不响把所有人跳光。
+  // 用户点「继续」= 确认这批确实很多不存在的账号，本批不再拦（goneOk），新一批重新把关。
+  const GONE_TRIP = 8;
   // 另有每日上限 AUTO_RETRY.dailyMax：只有"新拉黑成功"（ok）才清连续计数——重复拉黑（already）不走风控，说明不了问题；
   // 即使每轮都成功 1 人，24 小时内自动恢复也不超过 dailyMax 次（对抗审查：否则全天每 20 分钟去碰一次风控）。
   const AUTO_RETRY_DELAYS_MS = core.AUTO_RETRY.delaysMs;
@@ -39,7 +47,9 @@
       failed: [],
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
-      recent: [],                                          // 最近 RATE_WINDOW 个有结论的人：1 失败 / 0 成功（继续后清空）
+      recent: [],                                          // 最近 RATE_WINDOW 个有结论的人：0 成功 / 1 失败 / 2 账号不存在（继续后清空）
+      recentReq: [],                                       // 最近 REQ_WINDOW 次拉黑请求：0 成功 / 1 失败（继续后清空）
+      goneOk: false,                                       // 用户已确认"这批很多账号不存在"，本批不再触发 gone 保险
       autoRetries: 0,                                      // 连续自动重试次数；有人新拉黑成功或用户点继续即清零
       autoLog: [],                                         // 最近 24 小时内每次自动恢复的时间（每日上限用）
       lastError: null,                                     // 最近一次失败 { uid, message, at }；成功后清空
@@ -79,7 +89,9 @@
     // 已在失败列表里的人重新入队：从失败列表收回，避免同一人同时出现在两处
     if (taken.size) s.failed = s.failed.filter((f) => !taken.has(f.uid));
     // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
-    if (s.status === 'idle' && s.items.length) { s.status = 'running'; s.autoRetries = 0; }   // 新一批：自动重试重新计数
+    if (s.status === 'idle' && s.items.length) {           // 新一批：各计数与窗口重新来，不带上一批的旧账
+      s.status = 'running'; s.autoRetries = 0; s.recent = []; s.recentReq = []; s.goneOk = false;
+    }
     return { state: s, added, dupes };
   }
 
@@ -106,7 +118,7 @@
     s.autoLog = (Array.isArray(s.autoLog) ? s.autoLog : []).filter((t) => now - t < AUTO_RETRY_DAY_MS).concat(now);
     s.pause = null;
     s.consecutiveFail = 0;
-    s.recent = [];
+    s.recent = []; s.recentReq = [];
     s.autoRetries = (s.autoRetries || 0) + 1;
     s.status = s.items.length ? 'running' : 'idle';
     return s;
@@ -117,6 +129,12 @@
     r.push(v);
     s.recent = r;
   }
+  function pushReq(s, v) {
+    const r = Array.isArray(s.recentReq) ? s.recentReq.slice(-(REQ_WINDOW - 1)) : [];
+    r.push(v);
+    s.recentReq = r;
+  }
+  const countOf = (arr, v) => (Array.isArray(arr) ? arr.filter((x) => x === v).length : 0);
 
   function toFailed(item, now, detail) {
     const { tries, ...rest } = item;                       // eslint-disable-line no-unused-vars
@@ -140,22 +158,24 @@
       s.consecutiveFail = 0;
       if (result === 'ok') s.autoRetries = 0;              // 新拉黑成功才算恢复；already 不走风控，不清
       s.lastError = null;
-      pushRecent(s, 0);
+      pushRecent(s, 0); pushReq(s, 0);
     } else if (result === 'skipped') {
       s.items.shift();
       s.counts.skipped++;
     } else if (result === 'gone') {
       // 账号不存在 / 已注销（执行器在拉黑失败后查资料接口确认，A.6.9）：直接出队，
-      // 不进失败列表、不算连续失败、不进失败率窗口——这是那个人的问题，不是风控信号
+      // 不进失败列表、不算连续失败、不算失败率——这是那个人的问题，不是风控信号（另有 gone 保险，见 GONE_TRIP）
       s.items.shift();
       s.counts.gone = (s.counts.gone || 0) + 1;
+      pushRecent(s, 2);
     } else if (result === 'fail') {
       s.items.shift();
       s.failed.push(toFailed(h, now, detail));
       s.counts.failed++;
       s.consecutiveFail++;
-      pushRecent(s, 1);
+      pushRecent(s, 1); pushReq(s, 1);
     } else if (result === 'transient') {
+      pushReq(s, 1);
       // 先留在队头重试；同一个人累计 FAIL_ABORT 次仍出错 → 移入失败列表。否则一个稳定出错的人
       // （账号异常、接口对他报错）会让整条队列永远卡在队头：每次点「继续」都对他再打 3 次再停（2026-12-19 真机）。
       const tries = (h.tries || 0) + 1;
@@ -175,8 +195,10 @@
 
     // 自动暂停只在运行中触发：用户已暂停时不改写原因
     if (s.status === 'running') {
-      if (s.consecutiveFail >= FAIL_ABORT || s.recent.reduce((a, b) => a + b, 0) >= RATE_FAILS) {
+      if (s.consecutiveFail >= FAIL_ABORT || countOf(s.recent, 1) >= RATE_FAILS || countOf(s.recentReq, 1) >= REQ_FAILS) {
         s.status = 'paused'; s.pause = makePause(s, 'fails', now);
+      } else if (!s.goneOk && countOf(s.recent, 2) >= GONE_TRIP) {
+        s.status = 'paused'; s.pause = { code: 'gone', at: now };   // 不自动重试：要人看一眼
       } else if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT && SENT_RESULTS.has(result)) {
         s.status = 'paused'; s.pause = { code: 'trial', at: now };
       } else if (!s.items.length) {
@@ -205,9 +227,11 @@
     const s = clone(state);
     if (s.status !== 'paused') return s;
     if (s.pause && s.pause.code === 'trial') s.trial.passed = true;   // 试跑暂停后点继续 = 试跑通过
+    if (s.pause && s.pause.code === 'gone') s.goneOk = true;          // 用户确认：这批确实很多不存在的账号
     s.pause = null;
     s.autoRetries = 0;                                     // 用户亲自点了继续：自动重试重新计数
-    s.recent = [];
+    s.autoLog = [];                                        // 人在场确认过：每日上限也重新计
+    s.recent = []; s.recentReq = [];
     s.consecutiveFail = 0;                                 // 用户确认后重新计数，避免继续后第一次失败就再停
     s.status = s.items.length ? 'running' : 'idle';
     return s;
@@ -220,6 +244,7 @@
     s.failed = [];
     s.counts = fresh.counts;
     s.consecutiveFail = 0;
+    s.recent = []; s.recentReq = []; s.goneOk = false;
     s.lastError = null;
     // 暂停只有用户点「继续」能解除：暂停中清空只清名单与计数，status/pause 原样保留，
     // 否则「清空 + 再入队」会绕过风控/连续失败/试跑暂停直接开跑

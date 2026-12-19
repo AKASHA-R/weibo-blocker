@@ -80,15 +80,22 @@ test('getLastBlockError：每次 blockUid 开头先清空，不会把上一个�
 });
 
 // ── 2026-12-19 用户要求：账号不存在 / 已注销的人直接跳过。判据见 docs/observations.md A.6.9。
-test('checkGone：profile/info 返回 abnormal + 「用户不存在」→ 返回原因；正常账号 / 其他异常 / 请求出错 → 空串', async () => {
+test('checkGone：profile/info 返回 abnormal + 「用户不存在」→ 返回原因；正常账号 / 其他异常 / 普通请求出错 → 空串', async () => {
   const B = require('../blocker.js');
   const paths = [];
   const get = (resp) => async (p) => { paths.push(p); if (resp instanceof Error) throw resp; return resp; };
   assert.strictEqual(await B.checkGone(' 123 ', { weiboGet: get({ ok: 1, abnormal: true, message: '用户不存在', user: {} }) }), '用户不存在');
   assert.strictEqual(paths[0], '/ajax/profile/info?uid=123');
-  assert.strictEqual(await B.checkGone('1', { weiboGet: get({ ok: 1, abnormal: true, message: '该账号已注销', user: {} }) }), '该账号已注销');
   assert.strictEqual(await B.checkGone('1', { weiboGet: get({ ok: 1, data: { user: { id: 1 } } }) }), '');
   assert.strictEqual(await B.checkGone('1', { weiboGet: get({ ok: 1, abnormal: true, message: '该账号因被投诉暂时无法查看', user: {} }) }), '');
-  assert.strictEqual(await B.checkGone('1', { weiboGet: get(new Error('接口限流 HTTP 418')) }), '');
+  assert.strictEqual(await B.checkGone('1', { weiboGet: get(new Error('接口返回 HTTP 500')) }), '');
   assert.strictEqual(await B.checkGone('', { weiboGet: get({ ok: 1, abnormal: true, message: '用户不存在' }) }), '');
+});
+
+test('checkGone：只认已实测的「用户不存在」（A.6.9）；「注销冷静期」等未采样文案不跳过；限流错误向上抛给执行器', async () => {
+  const B = require('../blocker.js');
+  const get = (resp) => async () => { if (resp instanceof Error) throw resp; return resp; };
+  assert.strictEqual(await B.checkGone('1', { weiboGet: get({ ok: 1, abnormal: true, message: '该账号正在注销冷静期', user: {} }) }), '');
+  const rl = Object.assign(new Error('接口限流 HTTP 418'), { code: 'RATE_LIMITED' });
+  await assert.rejects(B.checkGone('1', { weiboGet: get(rl) }), /418/);
 });

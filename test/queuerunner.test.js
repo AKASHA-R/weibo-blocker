@@ -692,3 +692,13 @@ test('资料接口本身出错：不影响队列，按原来的失败流程走',
   await R.runQueue(h.deps(1, { checkGone: async () => { throw new Error('boom'); } }));
   assert.strictEqual((await h.getState()).failed.length, 1);
 });
+
+test('查账号是否存在时撞限流：本次开跑不再查（不拿 GET 去放大限流），其余人照原失败流程', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue([1, 2, 3]);
+  let checks = 0;
+  const checkGone = async () => { checks++; throw Object.assign(new Error('接口限流 HTTP 418'), { code: 'RATE_LIMITED' }); };
+  await R.runQueue(h.deps(1, { checkGone }));
+  assert.strictEqual(checks, 1);
+  assert.strictEqual((await h.getState()).failed.length, 3);
+});

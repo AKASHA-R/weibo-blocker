@@ -541,7 +541,7 @@ test('describeQueue：运行中有人失败时，显示最近一个失败的人�
   const it = (uid) => ({ uid, label: '', source: 's', addedAt: 0 });
   const s = { ...Q2.emptyState(), status: 'running', items: [it('3')],
     failed: [{ ...it('1'), failedAt: 1, reason: '旧原因' }, { ...it('2'), failedAt: 2, reason: '接口返回 HTTP 400' }] };
-  assert.strictEqual(describeQueue(s).line2, '▶ 运行中（每秒 1 个，约 1 分钟）；最近失败原因：接口返回 HTTP 400');
+  assert.strictEqual(describeQueue(s).line2, '▶ 运行中（每秒 1 个，约 1 分钟）；上次失败原因：接口返回 HTTP 400');
   assert.strictEqual(describeQueue({ ...s, failed: [] }).line2, '▶ 运行中（每秒 1 个，约 1 分钟）');
   assert.strictEqual(describeQueue({ ...s, failed: [{ ...it('1'), failedAt: 1 }] }).line2, '▶ 运行中（每秒 1 个，约 1 分钟）');
 });

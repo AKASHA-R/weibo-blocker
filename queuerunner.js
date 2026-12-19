@@ -66,6 +66,7 @@
     }));
     const checkGone = deps.checkGone || ((uid) => (blocker.checkGone ? blocker.checkGone(uid) : ''));
     const goneChecked = new Set();                         // 每人只查 1 次资料接口
+    let goneCheckOff = false;                              // 查的时候撞过限流：本次开跑不再查（这个 GET 不经节流器）
     const lastError = deps.lastError || (() => (blocker.getLastBlockError ? blocker.getLastBlockError() : ''));
     const saveBlocked = deps.saveBlocked || ((uids) => blockedcache.addToBlockedCache(myUid, uids));
     const now = deps.now || (() => Date.now());
@@ -187,9 +188,12 @@
 
         // 拉黑失败：先查一次这个人是不是账号不存在 / 已注销（A.6.9）——是就直接跳过，不重试、不计失败
         let goneWhy = '';
-        if ((result === 'fail' || result === 'transient') && !goneChecked.has(uid)) {
+        if ((result === 'fail' || result === 'transient') && !goneCheckOff && !goneChecked.has(uid)) {
           goneChecked.add(uid);
-          try { goneWhy = String((await checkGone(uid)) || ''); } catch (e) { warn('队列执行：查询账号是否存在失败（按原失败流程处理）', uid, e && e.message); }
+          try { goneWhy = String((await checkGone(uid)) || ''); } catch (e) {
+            if (e && e.code === 'RATE_LIMITED') goneCheckOff = true;
+            warn('队列执行：查询账号是否存在失败（按原失败流程处理）', uid, e && e.message);
+          }
           if (bgDown) return BG_UNAVAILABLE;
           if (goneWhy) { (core.log || console.log)('队列执行：跳过（账号不存在）', uid, goneWhy); result = 'gone'; }
         }

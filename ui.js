@@ -34,6 +34,7 @@
     ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
     fails: '失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停',
     whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
+    gone: '账号不存在的人太多（最近 10 人里 8 人），可能是判断出了问题，已暂停；确认无误后点继续，本批不再提醒',
   };
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
@@ -49,7 +50,7 @@
     const buttons = [];
     if (s.status === 'running') {
       const lastFailed = failedN ? s.failed[failedN - 1] : null;
-      const why = (lastFailed && lastFailed.reason) ? `；最近失败原因：${lastFailed.reason}` : '';
+      const why = (lastFailed && lastFailed.reason) ? `；上次失败原因：${lastFailed.reason}` : '';
       line2 = `▶ 运行中（每秒 1 个，约 ${Math.ceil(left / 60)} 分钟）${why}`;
       buttons.push('pause');
     } else if (s.status === 'paused') {

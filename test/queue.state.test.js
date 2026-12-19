@@ -25,7 +25,7 @@ test('emptyState：空闲、无暂停、计数全 0、试跑未通过', () => {
   assert.deepStrictEqual(Q.emptyState(), {
     items: [], status: 'idle', pause: null,
     counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 },
-    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, recent: [], autoRetries: 0, autoLog: [], lastError: null,
+    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, recent: [], recentReq: [], goneOk: false, autoRetries: 0, autoLog: [], lastError: null,
   });
   assert.strictEqual(Q.head(Q.emptyState()), null);
 });
@@ -158,11 +158,13 @@ test('applyResult：试跑计数含 fail/transient/already，skipped 不算', ()
   assert.strictEqual(s.trial.sent, 0);
   for (let i = 0; i < 100; i++) {
     const h = Q.head(s);
-    s = Q.applyResult(s, h.uid, 'transient', 10);               // 先 transient（留队头）
+    if (i % 4 === 0) s = Q.applyResult(s, h.uid, 'transient', 10);   // 每 4 人里 1 个先 transient（留队头）——不触发按请求的失败率闸门
     s = Q.applyResult(s, h.uid, 'already', 11);                 // 再 already 出队、清零连续失败
   }
-  assert.strictEqual(s.trial.sent, 200);
+  assert.strictEqual(s.trial.sent, 125);
   assert.strictEqual(s.status, 'running');
+  s = reportN(s, 75, 'ok');
+  assert.strictEqual(s.trial.sent, 200);
   for (let i = 0; i < 25; i++) {                                // 每 4 人失败 1 个：不触发失败率闸门（10 人里 ≥5 才停）
     s = Q.applyResult(s, Q.head(s).uid, 'fail', 12);
     for (let k = 0; k < 3; k++) s = Q.applyResult(s, Q.head(s).uid, 'ok', 13);
@@ -516,7 +518,7 @@ test('失败率闸门：每 3 人成功 1 个、其余临时失败——不再�
   const { s, requests } = feed(big(), 'TTO', 1000);
   assert.strictEqual(s.status, 'paused');
   assert.strictEqual(s.pause.code, 'fails');
-  assert.strictEqual(s.failed.length, 5);
+  assert.ok(s.failed.length <= 5);
   assert.ok(requests <= 20, `暂停前发了 ${requests} 次请求`);
 });
 test('失败率闸门：fail, fail, ok 循环同样暂停', () => {
@@ -609,14 +611,65 @@ test('gone（账号不存在）：直接出队记入 counts.gone，不进失败�
   let s = Q.enqueue(Q.emptyState(), uids(20), 's', 1).state;
   s = Q.applyResult(s, '1', 'fail', 2);
   s = Q.applyResult(s, '2', 'fail', 3);
-  const before = { cf: s.consecutiveFail, recent: s.recent.slice(), sent: s.trial.sent };
-  s = reportN(s, 10, 'gone');
-  assert.strictEqual(s.counts.gone, 10);
+  const fails = (st) => st.recent.filter((x) => x === 1).length;
+  const before = { cf: s.consecutiveFail, fails: fails(s), reqFails: s.recentReq.filter((x) => x === 1).length, sent: s.trial.sent };
+  s = reportN(s, 5, 'gone');
+  assert.strictEqual(s.counts.gone, 5);
   assert.strictEqual(s.failed.length, 2);
   assert.strictEqual(s.consecutiveFail, before.cf);
-  assert.deepStrictEqual(s.recent, before.recent);
-  assert.strictEqual(s.trial.sent, before.sent + 10);
+  assert.strictEqual(fails(s), before.fails);                  // 不算进失败率
+  assert.strictEqual(s.recentReq.filter((x) => x === 1).length, before.reqFails);
+  assert.strictEqual(s.trial.sent, before.sent + 5);
   assert.strictEqual(s.status, 'running');
-  assert.strictEqual(Q.head(s).uid, '13');
+  assert.strictEqual(Q.head(s).uid, '8');
   assert.strictEqual(Q.clearQueue(s).counts.gone, 0);
+});
+
+// ── 2026-12-19 合并前终审 ──
+test('失败率闸门也按请求算：成功与临时失败一个隔一个（40% 的人失败、67% 的请求失败）→ 最近 20 次请求里第 10 次失败时暂停', () => {
+  const { s, requests } = feed(big(), 'OT', 1000);
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.ok(requests <= 16, `暂停前发了 ${requests} 次请求`);
+});
+test('按请求算的闸门不误伤：每 7 人里 1 个反复出错（各试 3 次），2000 人跑完不暂停', () => {
+  const s = feed(big(), 'OOOOOOT', 1000).s;
+  assert.strictEqual(s.status, 'idle');
+  assert.strictEqual(s.pause, null);
+});
+test('清空、新一批入队后失败率窗口清零（不带上一批的旧账）', () => {
+  let s = feed(big(), 'FOFOFOFO', 1).s;                          // 窗口里已有 4 个失败的人
+  assert.strictEqual(s.status, 'running');
+  const c = Q.enqueue(Q.clearQueue(s), uids(5), 's', 9).state;
+  assert.strictEqual(Q.applyResult(c, '1', 'fail', 10).status, 'running');
+});
+test('账号不存在的保险：最近 10 个有结论的人里 8 个是 gone → 暂停（原因 gone，不自动重试）；用户点继续确认后本批不再拦', () => {
+  let s = reportN(big(), 2, 'ok');
+  s = reportN(s, 8, 'gone');
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'gone');
+  assert.strictEqual(s.pause.retryAt, undefined);
+  assert.strictEqual(Q.autoResumeDue(s, 1e15), s);
+  s = Q.resumeQueue(s);
+  s = reportN(s, 50, 'gone');
+  assert.strictEqual(s.status, 'running');                       // 用户确认过：这批确实很多注销账号，不再反复拦
+  const fresh = Q.enqueue(Q.clearQueue(s), uids(20), 's', 9).state;
+  assert.strictEqual(reportN(fresh, 10, 'gone').pause.code, 'gone');   // 新一批重新把关
+});
+test('零星的账号不存在不触发保险：每 3 人 1 个 gone，跑完不暂停', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(300), 's', 1).state; s.trial.passed = true;
+  for (let i = 0; i < 100 && s.status === 'running'; i++) { s = reportN(s, 2, 'ok'); s = reportN(s, 1, 'gone'); }
+  assert.strictEqual(s.status, 'idle');
+});
+test('用户点继续后每日自动重试上限重新计（人在场确认过）', () => {
+  let s = Q.pauseQueue(three(), 'ratelimited', 0);
+  s = Q.autoResumeDue(s, s.pause.retryAt);
+  assert.strictEqual(s.autoLog.length, 1);
+  s = Q.resumeQueue(Q.pauseQueue(s, 'ratelimited', s.autoLog[0] + 1));
+  assert.deepStrictEqual(s.autoLog, []);
+});
+test('防线：held 的暂停即使残留 retryAt 也不自动恢复', () => {
+  const s = Q.pauseQueue(three(), 'ratelimited', 0);
+  s.pause = { ...s.pause, held: true };
+  assert.strictEqual(Q.autoResumeDue(s, 1e15), s);
 });
