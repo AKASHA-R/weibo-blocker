@@ -874,3 +874,58 @@ test('resolveSweepStart：点「续抓」时重读记录，只用最新的；记
   assert.strictEqual(d.result.resume, null);
   assert.deepStrictEqual(d.gets, []);
 });
+
+// ── 2026-12-19 最终修复轮 I1：一键抓取入队后的暂停提示与 describeEnqueue 同一判据（core.queueRetryPending） ──
+const PENDING_NOTE = '到点自动重试时会一起开跑';
+const OLD_NOTE = '点右下角拉黑队列小条的「继续」后才会开跑';
+async function sweepWithState(state) {
+  return runSweep({
+    queueCall: async (op, args) => ({ added: args.entries.length, dupes: 0, state }),
+  });
+}
+
+test('一键抓取入队：暂停且待自动重试 → 说到点会一起开跑，不说「后才会开跑」', async () => {
+  const at = Date.now();
+  const log = await sweepWithState({ status: 'paused', pause: { code: 'ratelimited', at, retryAt: at + 600000 } });
+  assert.ok(log.last.includes(PENDING_NOTE), log.last);
+  assert.ok(!log.last.includes('后才会开跑'), log.last);
+  assert.ok(log.last.includes('（不想自动开跑请点小条的「停止自动重试」）'), log.last);
+});
+
+test('一键抓取入队：用户暂停 / 已停止自动重试（held）→ 仍说点「继续」后才会开跑', async () => {
+  const at = Date.now();
+  for (const pause of [{ code: 'user', at }, { code: 'ratelimited', at, retryAt: at + 600000, held: true }]) {
+    const log = await sweepWithState({ status: 'paused', pause });
+    assert.ok(log.last.includes(OLD_NOTE), `${JSON.stringify(pause)}\n${log.last}`);
+    assert.ok(!log.last.includes(PENDING_NOTE), log.last);
+  }
+});
+
+test('一键抓取入队：运行中 → 两句都不出现', async () => {
+  const log = await sweepWithState({ status: 'running', pause: null });
+  assert.match(log.last, /^已加入队列 /);
+  assert.ok(!log.last.includes('后才会开跑'), log.last);
+  assert.ok(!log.last.includes(PENDING_NOTE), log.last);
+  assert.ok(!log.last.includes('暂停'), log.last);
+});
+
+test('pausedEnqueueNote：不暂停 → 空；待自动重试 → 自动开跑句；其余暂停 → 点继续句；不改入参', () => {
+  const { pausedEnqueueNote } = ui;
+  assert.strictEqual(typeof pausedEnqueueNote, 'function');
+  const at = 1000;
+  assert.strictEqual(pausedEnqueueNote(null), '');
+  assert.strictEqual(pausedEnqueueNote(undefined), '');
+  assert.strictEqual(pausedEnqueueNote({ status: 'running', pause: { code: 'ratelimited', at, retryAt: at + 1 } }), '');
+  const pending = { status: 'paused', pause: { code: 'fails', at, retryAt: at + 600000 } };
+  const snap = JSON.stringify(pending);
+  assert.strictEqual(pausedEnqueueNote(pending), '；队列当前处于暂停，到点自动重试时会一起开跑（不想自动开跑请点小条的「停止自动重试」）');
+  assert.strictEqual(JSON.stringify(pending), snap);
+  const old = '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
+  assert.strictEqual(pausedEnqueueNote({ status: 'paused', pause: { code: 'user', at } }), old);
+  assert.strictEqual(pausedEnqueueNote({ status: 'paused', pause: { code: 'trial', at } }), old);
+  assert.strictEqual(pausedEnqueueNote({ status: 'paused', pause: { code: 'ratelimited', at, retryAt: at + 1, held: true } }), old);
+  assert.strictEqual(pausedEnqueueNote({ status: 'paused', pause: { code: 'ratelimited', at } }), old);   // 没有 retryAt（已用完）
+  assert.strictEqual(pausedEnqueueNote({ status: 'paused', pause: null }), old);
+  // describeEnqueue 用的是同一句
+  assert.strictEqual(ui.describeEnqueue({ added: 1, dupes: 0, state: pending }), '已加入队列 1 人（重复 0 人），后台每秒拉黑 1 个' + pausedEnqueueNote(pending));
+});
