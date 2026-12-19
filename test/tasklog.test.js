@@ -462,3 +462,31 @@ test('createTaskLog.removeTask：store.set 抛错时解析为 removed:false 与�
   assert.strictEqual(warns.length, 1);
   assert.ok(store.data[IDX].tasks.some((m) => m.id === A_ID), '写失败时索引不变');
 });
+
+test('removeTask：本任务还有失败的人（仍在队列失败列表里）时拒绝移除，提示先重新入队', () => {
+  let s = enq(T.emptyIndex(), {}, task, ent('1', '2'), [], 1);
+  let rep = T.recordReport(s.index, s.peopleByTask[A_ID], '1', 'fail', 2);
+  rep = T.recordReport(rep.index, rep.people, '2', 'ok', 3);
+  const r = T.removeTask(rep.index, A_ID, [], [' 1 ']);
+  assert.strictEqual(r.removed, false);
+  assert.match(r.reason, /失败/);
+  assert.match(r.reason, /重新入队/);
+  // 失败列表里已经没有他（例如被清空）时可以移除
+  assert.strictEqual(T.removeTask(rep.index, A_ID, [], []).removed, true);
+});
+
+test('createTaskLog.removeTask：用队列状态的 failed 判断失败者', async () => {
+  const data = {};
+  const store = { get: async (k) => { const o = {}; for (const x of [].concat(k)) if (x in data) o[x] = data[x]; return o; },
+    set: async (o) => { Object.assign(data, o); } };
+  const log = T.createTaskLog({ store, warn: () => {} });
+  let q = Q.emptyState();
+  const e = Q.enqueue(q, ent('1'), 's', 1);
+  log.onQueueCommit({ op: 'enqueue', myUid: '9', msg: { task, source: 's', entries: ent('1') }, before: q, after: e.state });
+  const after = Q.applyResult(e.state, '1', 'fail', 2);
+  log.onQueueCommit({ op: 'report', myUid: '9', msg: { uid: '1', result: 'fail' }, before: e.state, after });
+  await log.idle('9');
+  const r = await log.removeTask('9', A_ID, after);
+  assert.strictEqual(r.removed, false);
+  assert.match(r.reason, /失败/);
+});

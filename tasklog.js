@@ -186,7 +186,9 @@
 
   // 移除任务：只要本任务名下没有「仍在队列 items 里」的人即可移除。
   // 记录为 queued 却已不在队列里的人（待核对）不挡移除。
-  function removeTask(index, taskId, queueItemUids) {
+  // queueFailedUids：队列失败列表里的 uid。本任务名下还有失败者时拒绝移除——移除会删掉他们的 owner，
+  // 之后全局「失败的重新入队」把他们放回队列，就不再属于任何任务，看板数字与队列对不上（spec 反目标 2）。
+  function removeTask(index, taskId, queueItemUids, queueFailedUids) {
     if (!index || !(index.tasks || []).some((m) => m.id === taskId)) {
       return { index, removed: false, reason: '任务不存在或已被移除' };
     }
@@ -194,6 +196,9 @@
     const owner = index.owner || {};
     const pending = Object.keys(owner).filter((uid) => owner[uid] === taskId && inQ.has(uid)).length;
     if (pending) return { index, removed: false, reason: `该任务还有 ${pending} 人在队列里等待拉黑，处理完后才能移除` };
+    const inFailed = new Set((queueFailedUids || []).map(N));
+    const failed = Object.keys(owner).filter((uid) => owner[uid] === taskId && inFailed.has(uid)).length;
+    if (failed) return { index, removed: false, reason: `该任务还有 ${failed} 人拉黑失败，请先点「失败的重新入队」处理完再移除` };
     const idx = copyIndex(index);
     idx.tasks = idx.tasks.filter((m) => m.id !== taskId);
     for (const uid of Object.keys(idx.owner)) if (idx.owner[uid] === taskId) delete idx.owner[uid];
@@ -316,7 +321,8 @@
       return serial(u, async () => {
         const index = await loadIndex(u);
         const items = (queueState && Array.isArray(queueState.items)) ? queueState.items : [];
-        const r = removeTask(index, taskId, items.map((i) => i.uid));
+        const failed = (queueState && Array.isArray(queueState.failed)) ? queueState.failed : [];
+        const r = removeTask(index, taskId, items.map((i) => i.uid), failed.map((f) => f.uid));
         if (!r.removed) return { removed: false, reason: r.reason };
         await store.set({ [indexKey(u)]: r.index });
         // 人员键删除失败只留下孤立键（索引里已无此任务，看板不会显示；同来源再入队时也不会读它），只告警
