@@ -15,8 +15,9 @@
     user: '已暂停',
     trial: '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续',
     ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
-    fails: '连续失败 3 次，可能触发了风控或登录失效，已暂停',
+    fails: '失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停',
     whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
+    gone: '账号不存在的人太多（最近 10 人里 8 人），可能是判断出了问题，已暂停；确认无误后点继续，本批不再提醒',
   };
 
   const KIND_LABEL = { follows: '关注', likers: '点赞者', source: '来源' };
@@ -33,8 +34,10 @@
     ['cleared', '已清空未拉'], ['skipped', '跳过'], ['dup', '已在其他任务'],
   ];
 
-  // 实时流水 / 速度只看这几种结果；速度只算拉黑成功的两种
-  const EVENT_STATUS = new Set(['done', 'already', 'failed', 'skipped']);
+  // 实时流水 / 速度只看这几种结果；速度只算拉黑成功的两种。
+  // gone（账号不存在，2026-12-19 合入 main）照 main 的口径算「跳过」的一种：进流水，主视觉不发粒子（dashstage 只认 done/already/failed）
+  const EVENT_STATUS = new Set(['done', 'already', 'failed', 'skipped', 'gone']);
+  const SKIPPED_STATUS = new Set(['skipped', 'gone']);   // 跳过 = 我关注的 + 账号不存在（同 _taskRow 的 skipped、_matches 的「跳过」筛选）
   const BLOCKED_STATUS = new Set(['done', 'already']);
   const FEED_LIMIT = 8;
   const RATE_MINUTES = 30;
@@ -48,6 +51,7 @@
     done: '已拉黑',
     already: '已拉黑（此前已拉）',
     skipped: '跳过 · 我关注的',
+    gone: '跳过 · 账号不存在或已注销',
     failed: '失败',
     dup: '已在其他任务',
     cleared: '已清空',
@@ -57,7 +61,7 @@
   const FILTERS = ['all', 'pending', 'blocked', 'skipped', 'failed', 'cleared', 'dup', 'unverified'];
 
   // 能识别的人员状态（_effectiveStatus 之后）。其余状态在计数、名单、筛选里一律排除，三处口径一致
-  const KNOWN_STATUS = new Set(['queued', 'unverified', 'done', 'already', 'failed', 'skipped', 'cleared', 'dup']);
+  const KNOWN_STATUS = new Set(['queued', 'unverified', 'done', 'already', 'failed', 'skipped', 'gone', 'cleared', 'dup']);
 
   // ── 格式化 ───────────────────────────────────────────────
 
@@ -176,7 +180,7 @@
   }
 
   function _taskRow(meta, people, qv) {
-    const c = { pending: 0, unverified: 0, done: 0, already: 0, failed: 0, skipped: 0, cleared: 0, dup: 0 };
+    const c = { pending: 0, unverified: 0, done: 0, already: 0, failed: 0, skipped: 0, gone: 0, cleared: 0, dup: 0 };
     let ownsHead = false;
     for (const [uid, rec] of _peopleEntries(people)) {
       const st = _effectiveStatus(rec, uid, qv.inQueue);
@@ -220,7 +224,7 @@
       tone: hasOwn(STATE_TONE, state) ? STATE_TONE[state] : 'blue',
       blocked, reachable, percent, resumable,
       pending: c.pending, unverified: c.unverified, failed: c.failed,
-      skipped: c.skipped, cleared: c.cleared, dup: c.dup,
+      skipped: c.skipped + c.gone, cleared: c.cleared, dup: c.dup,   // 跳过 = 我关注的 + 账号不存在
       wallText: _wallText(meta),
       updatedAt: Number(meta.updatedAt) || 0,
     };
@@ -236,7 +240,8 @@
     let pauseText = '';
     if (qv.status === 'paused') {
       const code = qv.pause && qv.pause.code;
-      pauseText = hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user;
+      pauseText = (hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user)
+        + core.queueRetryNote(qv.pause, queue && queue.autoRetries);   // 与小条同源：几点自动重试 / 已停止 / 已用完
     }
 
     const live = metas.filter((m) => m && m.id);
@@ -275,6 +280,7 @@
     return {
       status: qv.status,
       pauseText,
+      autoRetryPending: qv.status === 'paused' && core.queueRetryPending(qv.pause),   // 看板据此显示「停止自动重试」
       remaining: qv.itemCount,
       untracked,
       todayBlocked: todayDone,
@@ -296,6 +302,7 @@
     if (filter === 'all') return true;
     if (filter === 'pending') return status === 'queued';
     if (filter === 'blocked') return status === 'done' || status === 'already';
+    if (filter === 'skipped') return status === 'skipped' || status === 'gone';
     return status === filter;
   }
 
@@ -363,7 +370,7 @@
     return out;
   }
 
-  // 实时流水：最近的 done/already/failed/skipped（at > 0），按 at 降序、同 at 保持遍历顺序，截到 limit 条。
+  // 实时流水：最近的 done/already/failed/skipped/gone（at > 0），按 at 降序、同 at 保持遍历顺序，截到 limit 条。
   // now 为有限数时排除 at > now 的记录（时钟回拨等造成的未来时间不能进流水：主视觉按见过的最大 at 判「新结果」，
   // 一条未来时间会让之后所有真实结果都不发粒子）；at === now 保留。不给 now 时不过滤。先过滤再排序截断。
   function recentEvents(peopleByTask, limit, now) {
@@ -382,13 +389,13 @@
     return out.slice(0, n);
   }
 
-  // 今天（本地零点起）被跳过（我关注的）的人数，按 uid 去重
+  // 今天（本地零点起）被跳过（我关注的 / 账号不存在）的人数，按 uid 去重
   function todaySkipped(peopleByTask, now) {
     const t0 = todayStart(_nowOf(now));
     const t1 = _tomorrowStart(t0);
     const seen = new Set();
     _eachPerson(peopleByTask, (taskId, uid, rec) => {
-      if (rec.status !== 'skipped') return;
+      if (!SKIPPED_STATUS.has(rec.status)) return;
       const at = _posNum(rec.at);
       if (at >= t0 && at < t1) seen.add(uid);
     });
@@ -439,7 +446,7 @@
     return rows.map(({ updatedAt, ...r }) => r);
   }
 
-  const api = { todayStart, formatCount, formatEta, summarize, personRows, filterCounts,
+  const api = { todayStart, formatCount, formatEta, summarize, personRows, filterCounts, PERSON_STATUS_TEXT,
     segments, rateSeries, recentEvents, todaySkipped, sweepRows };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);

@@ -8,23 +8,50 @@
   const N = core.normalizeUid;
 
   const TRIAL_LIMIT = 300;               // 首次试跑闸门：累计发出 300 个拉黑请求自动暂停
-  const FAIL_ABORT = 3;                  // 连续失败（fail/transient）3 次自动暂停，同 blocker.js
+  // 同一个人最多试 FAIL_ABORT 次（临时性失败留队头重试），仍不行就移入失败列表、队列继续；
+  // 连续 FAIL_ABORT 个不同的人都失败才自动暂停（按人计，不按次计——2026-12-19 用户反馈「每次失败都要手动点继续」）。
+  const FAIL_ABORT = 3;
+  // 整体性暂停的自动重试（2026-12-19 用户同意）：限流 / 连续 3 人失败 / 白名单核对失败 这三种暂停，
+  // 隔 10 分钟 → 30 分钟 → 1 小时自动恢复一次；连续 3 次自动恢复之间没有任何人拉黑成功，就不再自动恢复，等用户点继续。
+  // 用户自己点的暂停（user）和首次试跑闸门（trial）永不自动恢复。
+  // 失败率闸门（2026-12-19 对抗审查）：按人计之后，微博"部分拒绝"（成功与失败交替）时连续失败永远凑不够
+  // FAIL_ABORT 人，队列会无限打下去。最近 RATE_WINDOW 个有结论的人（成功 / 失败；白名单跳过不算）里失败 ≥ RATE_FAILS 就暂停。
+  const RATE_WINDOW = 10;
+  const RATE_FAILS = 5;
+  // 终审补充：闸门按人计而临时失败每人重试 3 次，"成功与失败一个隔一个"（40% 的人、67% 的请求失败）仍拦不住。
+  // 再按请求算一道：最近 REQ_WINDOW 次拉黑请求里失败 ≥ REQ_FAILS 就暂停。
+  const REQ_WINDOW = 20;
+  const REQ_FAILS = 10;
+  // 账号不存在（gone）的保险：最近 RATE_WINDOW 个有结论的人里 ≥ GONE_TRIP 个是 gone 就暂停（原因 gone，不自动重试）——
+  // 万一判断出了问题（登录失效时资料接口对谁都说不存在），不能让队列一声不响把所有人跳光。
+  // 用户点「继续」= 确认这批确实很多不存在的账号，本批不再拦（goneOk），新一批重新把关。
+  const GONE_TRIP = 8;
+  // 另有每日上限 AUTO_RETRY.dailyMax：只有"新拉黑成功"（ok）才清连续计数——重复拉黑（already）不走风控，说明不了问题；
+  // 即使每轮都成功 1 人，24 小时内自动恢复也不超过 dailyMax 次（对抗审查：否则全天每 20 分钟去碰一次风控）。
+  const AUTO_RETRY_DELAYS_MS = core.AUTO_RETRY.delaysMs;
+  const AUTO_RETRY_CODES = new Set(core.AUTO_RETRY.codes);
+  const AUTO_RETRY_DAY_MS = 24 * 3600 * 1000;
   const WHITELIST_MAX_AGE_MS = 3600000;  // 运行中白名单超过 1 小时在下一个人之前再刷新
   const LEASE_MS = 30000;                // 执行权租约 30 秒无续约即失效
 
   // 计入"发出的拉黑请求"（试跑闸门）的结果；skipped 没发请求，不算
-  const SENT_RESULTS = new Set(['ok', 'already', 'fail', 'transient']);
-  const KNOWN_RESULTS = new Set(['ok', 'already', 'fail', 'transient', 'skipped']);
+  const SENT_RESULTS = new Set(['ok', 'already', 'fail', 'transient', 'gone']);
+  const KNOWN_RESULTS = new Set(['ok', 'already', 'fail', 'transient', 'skipped', 'gone']);
 
   function emptyState() {
     return {
       items: [],
       status: 'idle',
       pause: null,
-      counts: { done: 0, already: 0, failed: 0, skipped: 0 },
+      counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 },   // gone：账号不存在 / 已注销，直接跳过
       failed: [],
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
+      recent: [],                                          // 最近 RATE_WINDOW 个有结论的人：0 成功 / 1 失败 / 2 账号不存在（继续后清空）
+      recentReq: [],                                       // 最近 REQ_WINDOW 次拉黑请求：0 成功 / 1 失败（继续后清空）
+      goneOk: false,                                       // 用户已确认"这批很多账号不存在"，本批不再触发 gone 保险
+      autoRetries: 0,                                      // 连续自动重试次数；有人新拉黑成功或用户点继续即清零
+      autoLog: [],                                         // 最近 24 小时内每次自动恢复的时间（每日上限用）
       lastError: null,                                     // 最近一次失败 { uid, message, at }；成功后清空
     };
   }
@@ -74,11 +101,53 @@
     if (taken.size) s.failed = s.failed.filter((f) => !taken.has(f.uid));
     bumpBatch(s, wasEmpty, added);
     // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
-    if (s.status === 'idle' && s.items.length) s.status = 'running';
+    if (s.status === 'idle' && s.items.length) {           // 新一批：各计数与窗口重新来，不带上一批的旧账
+      s.status = 'running'; s.autoRetries = 0; s.recent = []; s.recentReq = []; s.goneOk = false;
+    }
     return { state: s, added, dupes };
   }
 
   // detail（可选）：这次失败的原因文案（执行器从 blocker.getLastBlockError 取），记进 lastError 与失败条目的 reason。
+  // 暂停信息：可自动重试的原因且次数没用完时带 retryAt
+  function makePause(s, code, now) {
+    const p = { code, at: now };
+    if (!AUTO_RETRY_CODES.has(code)) return p;
+    // 首次试跑闸门已到点、等用户确认：不自动重试（否则自动恢复后不经确认又多发请求）
+    if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT) return p;
+    const n = s.autoRetries || 0;
+    const today = (Array.isArray(s.autoLog) ? s.autoLog : []).filter((t) => now - t < AUTO_RETRY_DAY_MS).length;
+    if (n < AUTO_RETRY_DELAYS_MS.length && today < core.AUTO_RETRY.dailyMax) p.retryAt = now + AUTO_RETRY_DELAYS_MS[n];
+    else p.exhausted = true;
+    return p;
+  }
+
+  // 到点的自动重试：恢复运行并记 1 次；没到点 / 不是可自动重试的暂停 → 原样返回同一个引用
+  function autoResumeDue(state, now) {
+    const p = state && state.pause;
+    if (!state || state.status !== 'paused' || !p || p.held || !AUTO_RETRY_CODES.has(p.code)
+      || !Number.isFinite(p.retryAt) || now < p.retryAt) return state;
+    const s = clone(state);
+    s.autoLog = (Array.isArray(s.autoLog) ? s.autoLog : []).filter((t) => now - t < AUTO_RETRY_DAY_MS).concat(now);
+    s.pause = null;
+    s.consecutiveFail = 0;
+    s.recent = []; s.recentReq = [];
+    s.autoRetries = (s.autoRetries || 0) + 1;
+    s.status = s.items.length ? 'running' : 'idle';
+    return s;
+  }
+
+  function pushRecent(s, v) {
+    const r = Array.isArray(s.recent) ? s.recent.slice(-(RATE_WINDOW - 1)) : [];   // 旧存储没有 recent
+    r.push(v);
+    s.recent = r;
+  }
+  function pushReq(s, v) {
+    const r = Array.isArray(s.recentReq) ? s.recentReq.slice(-(REQ_WINDOW - 1)) : [];
+    r.push(v);
+    s.recentReq = r;
+  }
+  const countOf = (arr, v) => (Array.isArray(arr) ? arr.filter((x) => x === v).length : 0);
+
   function toFailed(item, now, detail) {
     const { tries, ...rest } = item;                       // eslint-disable-line no-unused-vars
     const f = { ...rest, failedAt: now };
@@ -99,17 +168,26 @@
       s.counts.done++;                                     // done = 成功总数，already 是其子集
       if (result === 'already') s.counts.already++;
       s.consecutiveFail = 0;
+      if (result === 'ok') s.autoRetries = 0;              // 新拉黑成功才算恢复；already 不走风控，不清
       s.lastError = null;
+      pushRecent(s, 0); pushReq(s, 0);
     } else if (result === 'skipped') {
       s.items.shift();
       s.counts.skipped++;
+    } else if (result === 'gone') {
+      // 账号不存在 / 已注销（执行器在拉黑失败后查资料接口确认，A.6.9）：直接出队，
+      // 不进失败列表、不算连续失败、不算失败率——这是那个人的问题，不是风控信号（另有 gone 保险，见 GONE_TRIP）
+      s.items.shift();
+      s.counts.gone = (s.counts.gone || 0) + 1;
+      pushRecent(s, 2);
     } else if (result === 'fail') {
       s.items.shift();
       s.failed.push(toFailed(h, now, detail));
       s.counts.failed++;
       s.consecutiveFail++;
+      pushRecent(s, 1); pushReq(s, 1);
     } else if (result === 'transient') {
-      s.consecutiveFail++;
+      pushReq(s, 1);
       // 先留在队头重试；同一个人累计 FAIL_ABORT 次仍出错 → 移入失败列表。否则一个稳定出错的人
       // （账号异常、接口对他报错）会让整条队列永远卡在队头：每次点「继续」都对他再打 3 次再停（2026-12-19 真机）。
       const tries = (h.tries || 0) + 1;
@@ -117,6 +195,8 @@
         s.items.shift();
         s.failed.push(toFailed(h, now, detail));
         s.counts.failed++;
+        s.consecutiveFail++;                               // 这个人最终失败，才算进"连续失败人数"
+        pushRecent(s, 1);
       } else {
         s.items[0] = { ...s.items[0], tries };
       }
@@ -127,8 +207,10 @@
 
     // 自动暂停只在运行中触发：用户已暂停时不改写原因
     if (s.status === 'running') {
-      if (s.consecutiveFail >= FAIL_ABORT) {
-        s.status = 'paused'; s.pause = { code: 'fails', at: now };
+      if (s.consecutiveFail >= FAIL_ABORT || countOf(s.recent, 1) >= RATE_FAILS || countOf(s.recentReq, 1) >= REQ_FAILS) {
+        s.status = 'paused'; s.pause = makePause(s, 'fails', now);
+      } else if (!s.goneOk && countOf(s.recent, 2) >= GONE_TRIP) {
+        s.status = 'paused'; s.pause = { code: 'gone', at: now };   // 不自动重试：要人看一眼
       } else if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT && SENT_RESULTS.has(result)) {
         s.status = 'paused'; s.pause = { code: 'trial', at: now };
       } else if (!s.items.length) {
@@ -140,9 +222,16 @@
 
   function pauseQueue(state, code, now) {
     const s = clone(state);
-    if (s.status === 'paused') return s;                   // 已暂停：保留第一个原因（如 trial 不被 user 覆盖）
+    if (s.status === 'paused') {                           // 已暂停：保留第一个原因（如 trial 不被 user 覆盖）
+      // 但用户点了暂停就必须停住：去掉待执行的自动重试（对抗审查：否则到点照样自己开跑）
+      if (code === 'user' && s.pause && Number.isFinite(s.pause.retryAt)) {
+        const { retryAt, ...rest } = s.pause;              // eslint-disable-line no-unused-vars
+        s.pause = { ...rest, held: true };
+      }
+      return s;
+    }
     s.status = 'paused';
-    s.pause = { code, at: now };
+    s.pause = makePause(s, code, now);
     return s;
   }
 
@@ -150,7 +239,11 @@
     const s = clone(state);
     if (s.status !== 'paused') return s;
     if (s.pause && s.pause.code === 'trial') s.trial.passed = true;   // 试跑暂停后点继续 = 试跑通过
+    if (s.pause && s.pause.code === 'gone') s.goneOk = true;          // 用户确认：这批确实很多不存在的账号
     s.pause = null;
+    s.autoRetries = 0;                                     // 用户亲自点了继续：自动重试重新计数
+    s.autoLog = [];                                        // 人在场确认过：每日上限也重新计
+    s.recent = []; s.recentReq = [];
     s.consecutiveFail = 0;                                 // 用户确认后重新计数，避免继续后第一次失败就再停
     s.status = s.items.length ? 'running' : 'idle';
     return s;
@@ -163,6 +256,7 @@
     s.failed = [];
     s.counts = fresh.counts;
     s.consecutiveFail = 0;
+    s.recent = []; s.recentReq = []; s.goneOk = false;
     s.lastError = null;
     delete s.batch;
     // 暂停只有用户点「继续」能解除：暂停中清空只清名单与计数，status/pause 原样保留，
@@ -310,7 +404,7 @@
     }
 
     async function process(msg, myUid, tabId, ctx) {
-      const s = await load(myUid);
+      let s = await load(myUid);
       if (ctx) ctx.before = s;
       switch (msg.op) {
         case 'get':
@@ -329,6 +423,9 @@
         case 'requeueFailed':
           return { state: await commit(myUid, requeueFailed(s, now()), ctx) };
         case 'claim': {
+          // 自动重试到点：在这里恢复（各标签页每 10 秒 claim 一次；get 只读不触发）
+          const resumed = autoResumeDue(s, now());
+          if (resumed !== s) { await commit(myUid, resumed, ctx); s = resumed; }
           const h = holder(myUid);
           const ok = runnable(s) && (h === null || h === tabId) && tabId != null && !closedTabs.has(tabId);
           if (ok) {                                        // 新一次开跑：解除该标签页的吊销
@@ -418,6 +515,7 @@
 
   const api = {
     TRIAL_LIMIT, FAIL_ABORT, WHITELIST_MAX_AGE_MS, LEASE_MS,
+    AUTO_RETRY_DELAYS_MS, autoResumeDue,
     emptyState, head, enqueue, applyResult, pauseQueue, resumeQueue, clearQueue, requeueFailed,
     createQueueService,
   };

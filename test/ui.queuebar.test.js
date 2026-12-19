@@ -135,3 +135,40 @@ test('queueBarStyle：showArc 只在 percent ≥ 1 时为真；字号只有 100%
   assert.strictEqual(ui.queueBarStyle(view('blue', 100)).fontSize, 10);
   for (const p of [null, 0, 1, 99]) assert.strictEqual(ui.queueBarStyle(view('blue', p)).fontSize, 11, String(p));
 });
+
+// ── 2026-12-19 合入 main（auto-retry）：hold 按钮与 main 新增的暂停原因 ──
+test('合入 main：queueButtonKind(hold) 为 outline（停止自动重试是次要操作，不与「继续」抢主色）', () => {
+  assert.strictEqual(ui.queueButtonKind('hold'), 'outline');
+  assert.strictEqual(ui.queueButtonKind('resume'), 'primary');
+  assert.strictEqual(ui.queueButtonKind('clear'), 'muted');
+});
+
+test('合入 main：describeQueue 可能给出的每种按钮在 QUEUE_BTN_TEXT / QUEUE_BTN_OP 里都有；hold 文案「停止自动重试」、发 pause', () => {
+  assert.strictEqual(ui.QUEUE_BTN_TEXT.hold, '停止自动重试');
+  assert.strictEqual(ui.QUEUE_BTN_OP.hold, 'pause');
+  const at = Date.now();
+  const states = [
+    qstate({ status: 'running', items: items(2), failed: failedItems(1) }),
+    qstate({ status: 'paused', items: items(2), failed: failedItems(1), pause: { code: 'ratelimited', at, retryAt: at + 600000 } }),
+    qstate({ status: 'paused', items: items(2), pause: { code: 'gone', at } }),
+    qstate({ status: 'idle', items: [], failed: failedItems(2) }),
+  ];
+  const seen = new Set();
+  for (const s of states) for (const b of ui.describeQueue(s).buttons) seen.add(b);
+  assert.ok(seen.has('hold'));
+  for (const b of seen) {
+    assert.strictEqual(typeof ui.QUEUE_BTN_TEXT[b], 'string', b);
+    assert.strictEqual(typeof ui.QUEUE_BTN_OP[b], 'string', b);
+  }
+});
+
+test('合入 main：queueBarView 对 gone 暂停、待自动重试、已停止自动重试都给 amber + 「已暂停 · 剩 N 人」，进度环照 batch 算', () => {
+  const at = Date.now();
+  for (const pause of [{ code: 'gone', at }, { code: 'fails', at, retryAt: at + 600000 }, { code: 'ratelimited', at, held: true }, { code: 'whitelist', at, exhausted: true }]) {
+    const v = ui.queueBarView(qstate({ status: 'paused', pause, items: items(3), counts: { gone: 5 }, batch: { total: 10 } }));
+    assert.strictEqual(v.tone, 'amber', JSON.stringify(pause));
+    assert.strictEqual(v.title, '已暂停 · 剩 3 人', JSON.stringify(pause));
+    assert.strictEqual(v.percent, 70, JSON.stringify(pause));
+    assert.strictEqual(v.source, '');
+  }
+});

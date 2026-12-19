@@ -102,14 +102,18 @@
 
   const RESUME_HINT = '需要至少开着一个微博页面，约 10 秒内开始';
 
-  // 「继续这个任务」的后台回复 { added, dupes, status } → 提示文案（spec 2026-12-19-dashboard-v2-and-resume-design.md §5.4）
-  function resumeFlash(reply) {
+  // 「继续这个任务」的后台回复 { added, dupes, status } → 提示文案（spec 2026-12-19-dashboard-v2-and-resume-design.md §5.4）。
+  // opts.autoRetryPending：回复到达时顶栏那份 summarize 的 autoRetryPending。暂停且待自动重试时到点会自己开跑，
+  // 不能说「点继续后开跑」；不是布尔值（看板说不清）时只说处于暂停，不声称要点继续（Task 13 修复轮 1）
+  function resumeFlash(reply, opts) {
     const r = (reply && typeof reply === 'object') ? reply : {};
     const added = Number(r.added) || 0, dupes = Number(r.dupes) || 0;
     if (added > 0) {
-      return r.status === 'paused'
-        ? `已把 ${added} 人放回队列；队列处于暂停，点「继续」后开跑`
-        : `已把 ${added} 人放回队列；${RESUME_HINT}`;
+      if (r.status !== 'paused') return `已把 ${added} 人放回队列；${RESUME_HINT}`;
+      const pending = opts && typeof opts === 'object' ? opts.autoRetryPending : undefined;
+      if (pending === true) return `已把 ${added} 人放回队列；队列暂停中，到点自动重试时会一起开跑（不想自动开跑请点「停止自动重试」）`;
+      if (pending === false) return `已把 ${added} 人放回队列；队列处于暂停，点「继续」后开跑`;
+      return `已把 ${added} 人放回队列；队列处于暂停`;
     }
     return dupes > 0 ? `没有可放回的人（${dupes} 人已在队列里）` : '没有可放回的人';
   }
@@ -154,7 +158,7 @@
   const V = root;
 
   const TASK_PILL = { running: 'run', waiting: 'wait', paused: 'pause', failed: 'fail', unverified: 'pause', cleared: 'wait', done: 'done' };
-  const PERSON_PILL = { done: 'done', already: 'done', skipped: 'wait', failed: 'fail', dup: 'wait', cleared: 'wait', unverified: 'pause' };
+  const PERSON_PILL = { done: 'done', already: 'done', skipped: 'wait', gone: 'wait', failed: 'fail', dup: 'wait', cleared: 'wait', unverified: 'pause' };
   const STATUS_PILL = { running: ['run', '运行中'], paused: ['pause', '已暂停'], idle: ['wait', '空闲'] };
   const FILTER_LABEL = [
     ['all', '全部'], ['pending', '待拉'], ['blocked', '已拉'], ['skipped', '跳过'], ['failed', '失败'],
@@ -173,7 +177,7 @@
   // 分段条配色（顺序与文案由 dashview.segments 决定）
   const SEG_COLOR = { blocked: '#2F5BEA', pending: '#C9D4F8', failed: '#D64545', unverified: '#E8A93A',
     cleared: '#F1C46A', skipped: '#D8DBE2', dup: '#B9C0CC' };
-  const FEED_CLASS = { done: 'ok', already: 'ok', failed: 'bad', skipped: 'skip' };
+  const FEED_CLASS = { done: 'ok', already: 'ok', failed: 'bad', skipped: 'skip', gone: 'skip' };
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
@@ -323,6 +327,14 @@
   // 「继续这个任务」：在途期间（回复之前，以及回复之后存储还没追上时）这个任务重建出来的按钮保持禁用，
   // 免得旧人数的按钮被连点、第二次的「没有可放回的人」盖掉第一次的结果。
   // 解除：出错立即；没放回任何人立即；否则等该任务人员记录变化后的下一次读取（loadData），最长 RESUME_LOCK_MS
+  // 此刻顶栏显示的那份 summarize（renderBody 记在 shownSum）是否「暂停且待自动重试」。
+  // 顶栏没在显示这个账号、或显示的不是暂停（数据还没追上回复）→ null：说不清，交给 resumeFlash 用中性句
+  function shownRetryPending(uid) {
+    const s = shownSum;
+    if (!s || s.uid !== uid || s.status !== 'paused') return null;
+    return s.autoRetryPending === true;
+  }
+
   async function resumeTask(btn, uid, taskId) {
     const token = { uid, taskId, replyAt: 0, logChangedAt: 0 };
     ui.resuming = token;
@@ -333,7 +345,7 @@
       if (ok && Number(reply.added) > 0) token.replyAt = Date.now();
       else ui.resuming = null;
     }
-    if (ok && ui.uid === uid) setFlash(resumeFlash(reply), 15000);
+    if (ok && ui.uid === uid) setFlash(resumeFlash(reply, { autoRetryPending: shownRetryPending(uid) }), 15000);
     render();
   }
 
@@ -414,6 +426,12 @@
         b.dataset.fk = 'op:resume';
         b.addEventListener('click', () => dashAct(b, 'resume'));
         after(b);
+        if (sum.autoRetryPending) {                        // 到点会自己开跑：给用户一个停住它的入口（发 pause）
+          const h = el('button', 'btn', '停止自动重试');
+          h.dataset.fk = 'op:hold';
+          h.addEventListener('click', () => dashAct(h, 'pause'));
+          after(h);
+        }
       }
       if (sum.failedTotal > 0) {
         const b = el('button', 'btn', `失败的重新入队（全部 ${fmt(sum.failedTotal)} 人）`);
@@ -444,6 +462,7 @@
   const feedItems = new Map();     // `${uid}@${at}` → 流水行
   let feedFilled = false;          // 第一次填流水不播滑入（那是历史，不是新结果）
   let stage = null, stageShown = false, shownUid = null;
+  let shownSum = null;   // 顶栏当前显示的 summarize 摘要 { uid, status, autoRetryPending }（补拉回复时据此选提示句）
 
   function ensureFrame(app) {
     if (!F.stage) buildFrame();
@@ -780,7 +799,7 @@
       c.append(b, el('span', null, label));
       return c;
     };
-    mini.append(cell(row.blocked, '已拉黑'), cell(row.pending, '待拉'), cell(row.skipped, '跳过（我关注的）'),
+    mini.append(cell(row.blocked, '已拉黑'), cell(row.pending, '待拉'), cell(row.skipped, '跳过（我关注的 / 账号不存在）'),
       cell(row.failed, '失败', row.failed ? 'red' : null));
     box.appendChild(mini);
     const extra = [];
@@ -899,6 +918,7 @@
   }
 
   function renderBody(app, now, keepDetail) {
+    shownSum = null;   // 下面算出 sum 并交给顶栏时再记；读取中 / 空 / 出错时顶栏没有 summarize
     if (ui.error) { screen(app, ui.error); return; }
     // 首次读取未完成，或刚切了账号、新账号的数据还没读回来（ui.data 属于别的账号）
     if (ui.loading || (ui.uid && (!ui.data || ui.data.uid !== ui.uid))) { screen(app, '读取中…'); return; }
@@ -918,6 +938,7 @@
     // 下面第一次 stage.update 带的就是这个账号的真实数据，历史不会被当成新结果
     if (shownUid !== d.uid) { resetInPlace(); shownUid = d.uid; }
     renderTopbar(app, sum);
+    shownSum = { uid: d.uid, status: sum.status, autoRetryPending: sum.autoRetryPending };
     const sweeps = V.sweepRows(d.sweeps, now);
     if (!sum.tasks.length) {
       app.insertBefore(el('div', 'empty', '在微博个人主页或微博操作栏把名单加入队列后，这里会出现任务'), F.stage);

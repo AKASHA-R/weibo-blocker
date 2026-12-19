@@ -479,12 +479,12 @@ test('睡眠期间被清空又重新入队：旧执行器停下，新名单由�
 
 test('report 触发连续失败自动暂停：立即释放执行权，继续后旧执行器不能接着跑', async () => {
   const { svc } = setup();
-  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3, 4), source: 's' }, 1);
   await svc.handle({ op: 'claim', myUid: '9' }, 1);
   let last;
-  for (let i = 0; i < 3; i++) {
+  for (const uid of ['1', '2', '3']) {                       // 连续 3 个不同的人被微博拒绝 → 暂停
     await svc.handle({ op: 'next', myUid: '9' }, 1);
-    last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient' }, 1);
+    last = await svc.handle({ op: 'report', myUid: '9', uid, result: 'fail' }, 1);
   }
   assert.strictEqual(last.state.pause.code, 'fails');
   await svc.handle({ op: 'resume', myUid: '9' }, 2);
@@ -770,4 +770,56 @@ test('存储里不合法的 batch（负数 / 字符串 / NaN / Infinity）按剩
     const r = await svc.handle({ op: 'get', myUid: uid }, 1);
     assert.deepStrictEqual(r.state.batch, { total: n }, `wb_queue_${uid}`);
   }
+});
+
+test('claim：自动重试时间没到 → 不给执行权；到点 → 自动恢复并给执行权，状态落盘', async () => {
+  let t = 1000;
+  const store = memStore();
+  const svc = createQueueService({ store, now: () => t, sleep: async () => {} });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  t += 10 * 60 * 1000 - 1;
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.status, 'paused');   // get 不触发恢复
+  t += 1;
+  const c = await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(c.state.status, 'running');
+  assert.strictEqual(c.state.autoRetries, 1);
+  assert.strictEqual(store.db ? store.db.wb_queue_9.status : (await store.get('wb_queue_9')).wb_queue_9.status, 'running');
+});
+
+// ── 2026-12-19 合入 main（auto-retry）：服务层的 batch 与 main 的新字段 ──
+test('合入 main：main 形状的旧存储（有 autoRetries / recent / pause.retryAt，没有 batch）读出后补 batch，main 字段原样', async () => {
+  const { store, svc } = setup();
+  store.data.wb_queue_8 = {
+    items: [{ uid: '1', label: 'a', source: 's', addedAt: 1 }, { uid: '2', label: 'b', source: 's', addedAt: 1 }],
+    status: 'paused', pause: { code: 'ratelimited', at: 1, retryAt: 600001 },
+    counts: { done: 3, already: 0, failed: 0, skipped: 0, gone: 2 },
+    failed: [], consecutiveFail: 0, trial: { sent: 5, passed: false },
+    recent: [0, 2, 2], recentReq: [0], goneOk: false, autoRetries: 1, autoLog: [5], lastError: null,
+  };
+  const r = (await svc.handle({ op: 'get', myUid: '8' }, 1)).state;
+  assert.deepStrictEqual(r.batch, { total: 2 });
+  assert.deepStrictEqual(r.pause, { code: 'ratelimited', at: 1, retryAt: 600001 });
+  assert.deepStrictEqual([r.autoRetries, r.autoLog, r.recent, r.counts.gone], [1, [5], [0, 2, 2], 2]);
+});
+
+test('合入 main：claim 到点自动恢复时落盘的 batch 与剩余名单不变', async () => {
+  const { store, now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  const paused = store.data[KEY];
+  assert.strictEqual(paused.status, 'paused');
+  assert.deepStrictEqual(paused.batch, { total: 3 });
+  now.t = paused.pause.retryAt;
+  const c = await svc.handle({ op: 'claim', myUid: '9' }, 2);
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(store.data[KEY].status, 'running');
+  assert.deepStrictEqual(store.data[KEY].batch, { total: 3 });
+  assert.deepStrictEqual(store.data[KEY].items.map((i) => i.uid), ['2', '3']);
 });

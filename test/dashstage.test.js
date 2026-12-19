@@ -311,3 +311,11 @@ test('createStage：destroy 之后不再调用 raf，再 update 不抛', () => {
   });
   assert.strictEqual(env.rafCalls, before);
 });
+
+test('合入 main：newEvents 对 gone（账号不存在，跳过）不发粒子，但推进 seenAt', () => {
+  const S = require('../dashstage.js');
+  const first = S.newEvents([{ uid: '1', status: 'done', at: 10 }], null);
+  const r = S.newEvents([{ uid: '2', status: 'gone', at: 20 }, { uid: '3', status: 'skipped', at: 25 }, { uid: '4', status: 'failed', at: 30 }], first.seenAt);
+  assert.deepStrictEqual(r.fresh.map((e) => e.uid), ['4']);
+  assert.strictEqual(r.seenAt, 30);
+});
