@@ -224,17 +224,19 @@ test('blockOne 持续 ratelimited → 冷却用尽后暂停 ratelimited', async 
   assert.strictEqual(s.trial.sent, 0);                             // 限流不上报，不计数
 });
 
-test('transient 留在队头重试，连续 3 次后暂停 fails', async () => {
+test('transient 留在队头重试，同一人第 3 次后移入失败列表并暂停 fails（带错误原因），不再永远卡在队头', async () => {
   const h = setup({ blockResult: () => 'transient' });
   await h.enqueue([1, 2]);
-  const r = await R.runQueue(h.deps());
+  const r = await R.runQueue(h.deps(1, { lastError: () => '接口返回 HTTP 400' }));
   assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
   assert.strictEqual(r.stopReason, 'not-running');
   const s = await h.getState();
   assert.strictEqual(s.status, 'paused');
   assert.strictEqual(s.pause.code, 'fails');
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['1', '2']);
-  assert.deepStrictEqual(s.failed, []);
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2']);
+  assert.strictEqual(s.failed[0].uid, '1');
+  assert.strictEqual(s.failed[0].reason, '接口返回 HTTP 400');
+  assert.deepStrictEqual(s.lastError, { uid: '1', message: '接口返回 HTTP 400', at: s.lastError.at });
   assert.deepStrictEqual(h.saved, []);
 });
 
@@ -259,7 +261,7 @@ test('已拉黑缓存写入失败只告警，不影响队列前进', async () =>
   assert.strictEqual((await h.getState()).counts.done, 2);
 });
 
-test('blockOne 抛出意外错误按 transient 上报（留在队头）', async () => {
+test('blockOne 抛出意外错误按 transient 上报（同一人第 3 次后移入失败列表）', async () => {
   const h = setup();
   await h.enqueue([1]);
   const blockOne = async (uid) => { h.blocked.push(uid); throw new Error('意外'); };
@@ -267,7 +269,8 @@ test('blockOne 抛出意外错误按 transient 上报（留在队头）', async 
   assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
   const s = await h.getState();
   assert.strictEqual(s.pause.code, 'fails');
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['1']);
+  assert.deepStrictEqual(s.items, []);
+  assert.deepStrictEqual(s.failed.map((f) => f.uid), ['1']);
 });
 
 test('冷却中被暂停则停下且不改写暂停原因', async () => {
@@ -616,4 +619,14 @@ test('真实白名单模块：缓存新鲜时开跑零请求', async () => {
   await R.runQueue(h.deps(1, { buildWhitelist }));
   assert.strictEqual(pages, 0);
   assert.deepStrictEqual(h.blocked, ['1', '2']);   // 777 在白名单里被跳过
+});
+
+test('blockOne 抛意外错误时，上报的原因是这次错误自己的 message，不是上一个人的旧错误', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  const blockOne = async (uid) => { h.blocked.push(uid); throw new Error('这次的意外'); };
+  await R.runQueue(h.deps(1, { blockOne, lastError: () => '上一个人的旧错误' }));
+  const s = await h.getState();
+  assert.strictEqual(s.failed[0].reason, '这次的意外');
+  assert.strictEqual(s.lastError.message, '这次的意外');
 });

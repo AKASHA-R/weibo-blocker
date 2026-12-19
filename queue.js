@@ -25,6 +25,7 @@
       failed: [],
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
+      lastError: null,                                     // 最近一次失败 { uid, message, at }；成功后清空
     };
   }
 
@@ -65,7 +66,15 @@
     return { state: s, added, dupes };
   }
 
-  function applyResult(state, uid, result, now) {
+  // detail（可选）：这次失败的原因文案（执行器从 blocker.getLastBlockError 取），记进 lastError 与失败条目的 reason。
+  function toFailed(item, now, detail) {
+    const { tries, ...rest } = item;                       // eslint-disable-line no-unused-vars
+    const f = { ...rest, failedAt: now };
+    if (detail != null && String(detail)) f.reason = String(detail).slice(0, 120);
+    return f;
+  }
+
+  function applyResult(state, uid, result, now, detail) {
     const h = head(state);
     // 上报到达时队列已被清空 / 该人已不在队头（例如别的标签页点了清空）：忽略，不复活、不计数
     if (!h || h.uid !== N(uid) || !KNOWN_RESULTS.has(result)) return state;
@@ -78,16 +87,30 @@
       s.counts.done++;                                     // done = 成功总数，already 是其子集
       if (result === 'already') s.counts.already++;
       s.consecutiveFail = 0;
+      s.lastError = null;
     } else if (result === 'skipped') {
       s.items.shift();
       s.counts.skipped++;
     } else if (result === 'fail') {
       s.items.shift();
-      s.failed.push({ ...h, failedAt: now });
+      s.failed.push(toFailed(h, now, detail));
       s.counts.failed++;
       s.consecutiveFail++;
     } else if (result === 'transient') {
-      s.consecutiveFail++;                                 // 留在队头，不进失败列表
+      s.consecutiveFail++;
+      // 先留在队头重试；同一个人累计 FAIL_ABORT 次仍出错 → 移入失败列表。否则一个稳定出错的人
+      // （账号异常、接口对他报错）会让整条队列永远卡在队头：每次点「继续」都对他再打 3 次再停（2026-12-19 真机）。
+      const tries = (h.tries || 0) + 1;
+      if (tries >= FAIL_ABORT) {
+        s.items.shift();
+        s.failed.push(toFailed(h, now, detail));
+        s.counts.failed++;
+      } else {
+        s.items[0] = { ...s.items[0], tries };
+      }
+    }
+    if ((result === 'fail' || result === 'transient') && detail != null && String(detail)) {
+      s.lastError = { uid: h.uid, message: String(detail).slice(0, 120), at: now };
     }
 
     // 自动暂停只在运行中触发：用户已暂停时不改写原因
@@ -128,6 +151,7 @@
     s.failed = [];
     s.counts = fresh.counts;
     s.consecutiveFail = 0;
+    s.lastError = null;
     // 暂停只有用户点「继续」能解除：暂停中清空只清名单与计数，status/pause 原样保留，
     // 否则「清空 + 再入队」会绕过风控/连续失败/试跑暂停直接开跑
     if (s.status !== 'paused') { s.pause = null; s.status = 'idle'; }
@@ -141,7 +165,7 @@
     for (const f of s.failed) {
       if (inQueue.has(f.uid)) continue;
       inQueue.add(f.uid);
-      const { failedAt, ...item } = f;                     // eslint-disable-line no-unused-vars
+      const { failedAt, reason, tries, ...item } = f;      // eslint-disable-line no-unused-vars
       s.items.push({ ...item, addedAt: now });
     }
     s.failed = [];
@@ -299,7 +323,9 @@
           // 只拒绝"别的标签页正持有执行权"的情况；无人持有（后台重启、刚被暂停）时照收，
           // applyResult 自己会忽略不在队头的 uid，不会复活或重复计数
           if (h !== null && h !== tabId) return { stop: 'lock' };
-          const next = applyResult(s, msg.uid, msg.result, now());
+          const next = applyResult(s, msg.uid, msg.result, now(), msg.detail);
+          // 队头累计出错被移入失败列表：对旁路（任务看板 tasklog 读 msg.result）来说这就是一次 fail
+          if (msg.result === 'transient' && next.failed.length > s.failed.length) msg.result = 'fail';
           if (next !== s) await commit(myUid, next, ctx);
           // 本次上报让队列停下（自动暂停 fails/trial，或跑空转 idle）：本次运行到此结束，
           // 之后即使用户点继续/再入队，也要走新的 claim 开跑

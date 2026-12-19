@@ -708,3 +708,17 @@ test('onCommit：在串行链内按提交顺序调用（并发 enqueue）', asyn
   // 第二次的 before 就是第一次的 after
   assert.strictEqual(calls[1].before, calls[0].after);
 });
+
+test('report：队头第 3 次 transient 被移入失败列表时，onCommit 收到的结果是 fail（任务看板据此记失败），并带 detail', async () => {
+  const evts = [];
+  const store = memStore();
+  const svc = createQueueService({ store, now: () => 1000, sleep: async () => {}, onCommit: (e) => { evts.push(e); } });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  let last;
+  for (let i = 0; i < 3; i++) last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '接口返回 HTTP 400' }, 1);
+  assert.deepStrictEqual(last.state.items.map((i) => i.uid), ['2']);
+  assert.strictEqual(last.state.failed[0].reason, '接口返回 HTTP 400');
+  const reports = evts.filter((e) => e.op === 'report');
+  assert.deepStrictEqual(reports.map((e) => e.msg.result), ['transient', 'transient', 'fail']);
+});

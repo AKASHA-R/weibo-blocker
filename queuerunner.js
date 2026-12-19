@@ -64,6 +64,7 @@
     const buildWhitelist = deps.buildWhitelist || ((o) => whitelistMod.buildMyWhitelist({
       myUid, paginate: core.paginate, spec: core.API_SPEC.following, ...o,
     }));
+    const lastError = deps.lastError || (() => (blocker.getLastBlockError ? blocker.getLastBlockError() : ''));
     const saveBlocked = deps.saveBlocked || ((uids) => blockedcache.addToBlockedCache(myUid, uids));
     const now = deps.now || (() => Date.now());
     const createThrottle = deps.createThrottle || core.createThrottle;
@@ -157,6 +158,7 @@
         }
 
         let result;
+        let unexpected = '';
         try {
           result = await throttle.run(async () => {
             if (stopped) throw new core.StoppedError();
@@ -174,13 +176,20 @@
           }
           warn('队列执行：拉黑出现意外错误，按临时失败计', uid, e);
           result = 'transient';
+          unexpected = String((e && e.message) || e || '意外错误');   // 这次错误自己的原因，不读 blocker 的模块级旧值
         }
         if (!REPORTABLE.has(result)) {
           warn('队列执行：未知拉黑结果，按临时失败计', uid, result);
           result = 'transient';
         }
 
-        const rep = await call('report', { uid, result });
+        const args = { uid, result };
+        if (result === 'fail' || result === 'transient') {
+          let detail = unexpected;
+          if (!detail) { try { detail = String(lastError() || ''); } catch (_) { /* 取不到原因不影响上报 */ } }
+          if (detail) args.detail = detail;
+        }
+        const rep = await call('report', args);
         if (rep && rep.stop) return { stopReason: rep.stop };
         if (result === 'ok' || result === 'already') {
           try { await saveBlocked([uid]); } catch (e) { warn('写入已拉黑缓存失败（不影响队列）', uid, e && e.message); }

@@ -7,8 +7,15 @@
   // 'fail' = 确定性失败（接口有响应且明确拒绝）；'transient' = 临时性失败（HTTP 错误/非 JSON/网络错误/XSRF 失效），
   // 后台队列据此把人留在队头重试，两者都计入连续失败停机（docs/superpowers/specs/2026-12-18-background-block-queue-design.md §5.2）。
   // 判据：docs/observations.md A.6.5 实测——新拉黑与重复拉黑都是 ok:1，重复拉黑带 is_new:false。
+  // 最近一次 blockUid 没成功的原因（给队列小条显示；成功后清空）。2026-12-19 真机：队列卡在队头反复出错，
+  // 原因只打在控制台里，用户和我都看不到。
+  let lastError = '';
+  const getLastBlockError = () => lastError;
+  const clip = (m) => String(m == null ? '' : m).slice(0, 120);
+
   async function blockUid(uid, deps = {}) {
     const post = deps.weiboPost || core.weiboPost;
+    lastError = '';                                        // 开头先清：不把上一个人的错误带给这一个人
     let data;
     try {
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
@@ -16,14 +23,16 @@
       // 只有真 418（weiboPost 抛 RateLimitedError，code=RATE_LIMITED）才交给 throttle 冷却重试。
       // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按临时性失败 transient 计——连续 3 次即停，
       // 并把真实原因打到控制台，而不是冷却 7 分钟后以"限流"名义中止（2026-12-18 对抗审查）。
+      lastError = clip((e && e.message) || e);
       if (e && e.code === 'RATE_LIMITED') return 'ratelimited';
       (core.warn || console.warn)('拉黑请求失败（非限流，临时性）', N(uid), e && e.message);
       return 'transient';
     }
-    if (data && data.ok === 1) return data.is_new === false ? 'already' : 'ok';
+    if (data && data.ok === 1) { lastError = ''; return data.is_new === false ? 'already' : 'ok'; }
     // ok 非 1 的情况 A.6.5 未采样到，下面的文本判据仍是启发式兜底。
     // message 字段名从同站 A.2/A.4 的兄弟接口错误响应推断沿用；msg/error 作兜底。
     const msg = String((data && (data.message || data.msg || data.error)) || '');
+    lastError = clip(msg || `接口返回 ok:${data && data.ok}`);
     // 顺序很重要：先判风控/上限，再判"已拉黑"。旧版宽正则 /已/ 会把"已达到今日屏蔽上限""已被限制"
     // 这类失败判成 already → 计入成功、清零连续失败计数、还被写进 30 天的已拉黑缓存（2026-12-18 对抗审查）。
     // 真正的"已拉黑"实测是 ok:1 + is_new:false（A.6.5，上面已处理）；这里只留窄匹配作兜底。
@@ -34,7 +43,7 @@
 
   // 批量拉黑不再在页面里当场跑：审核确认后入后台队列（queue.js），由 queuerunner.js 逐个调用 blockUid，
   // 连续失败停机（queue.js FAIL_ABORT）、418 冷却（core.createThrottle）都在那里（2026-12-18 后台拉黑队列）。
-  const api = { blockUid };
+  const api = { blockUid, getLastBlockError };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

@@ -25,7 +25,7 @@ test('emptyState：空闲、无暂停、计数全 0、试跑未通过', () => {
   assert.deepStrictEqual(Q.emptyState(), {
     items: [], status: 'idle', pause: null,
     counts: { done: 0, already: 0, failed: 0, skipped: 0 },
-    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false },
+    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, lastError: null,
   });
   assert.strictEqual(Q.head(Q.emptyState()), null);
 });
@@ -103,7 +103,7 @@ test('applyResult：fail 出队进失败列表；transient 留在队头；两者
   assert.strictEqual(s.trial.sent, 1);
 
   const t = Q.applyResult(s, '2', 'transient', 6);
-  assert.deepStrictEqual(t.items, s.items);                     // 留在队头
+  assert.deepStrictEqual(t.items, [{ ...s.items[0], tries: 1 }]);   // 留在队头，记 1 次尝试（满 3 次才移入失败列表）
   assert.deepStrictEqual(t.failed, s.failed);                   // 不进失败列表
   assert.deepStrictEqual(t.counts, s.counts);                   // 不计 failed
   assert.strictEqual(t.consecutiveFail, 2);
@@ -339,4 +339,64 @@ test('纯函数：不修改入参', () => {
   const o = Q.applyResult(s, '2', 'ok', 5);
   o.counts.done = 999; o.trial.sent = 999; o.items.push('x'); o.failed.push('y');
   assert.deepStrictEqual(JSON.parse(JSON.stringify(s)), snap);
+});
+
+// ── 2026-12-19 真机：队头一个人的拉黑请求反复出错（transient 留在队头），队列永远卡在他身上，
+// 每次点「继续」都对同一个人再打 3 次再停。同一个人累计 3 次临时失败 → 移进失败列表，让后面的人继续。
+test('同一队头累计 3 次 transient → 移入失败列表（带原因），队列不再卡死', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1', 'a'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'transient', 2, '接口返回 HTTP 400');
+  s = Q.applyResult(s, '1', 'transient', 3, '接口返回 HTTP 400');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['1', '2']);       // 前两次仍留在队头
+  s = Q.applyResult(s, '1', 'transient', 4, '接口返回 HTTP 400');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2']);
+  assert.strictEqual(s.failed.length, 1);
+  assert.strictEqual(s.failed[0].uid, '1');
+  assert.strictEqual(s.failed[0].reason, '接口返回 HTTP 400');
+  assert.strictEqual(s.failed[0].tries, undefined);                       // 计数不带进失败列表
+  assert.strictEqual(s.counts.failed, 1);
+  assert.strictEqual(s.pause.code, 'fails');                              // 连续 3 次失败照样暂停
+  s = Q.resumeQueue(s);
+  assert.strictEqual(Q.head(s).uid, '2');                                 // 继续后轮到下一个人
+});
+test('transient 计数跨「继续」保留：暂停前 2 次 + 继续后 1 次 = 移入失败列表', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2);                                   // 1 进失败列表，连续失败 1
+  s = Q.applyResult(s, '2', 'transient', 3);
+  s = Q.applyResult(s, '2', 'transient', 4);                              // 连续失败 3 → 暂停，2 只试了 2 次
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.strictEqual(Q.head(s).uid, '2');
+  s = Q.applyResult(Q.resumeQueue(s), '2', 'transient', 5);
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['3']);
+});
+test('lastError：失败/临时失败记下最近错误，成功后清掉', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'transient', 2, '接口返回 HTTP 403');
+  assert.deepStrictEqual(s.lastError, { uid: '1', message: '接口返回 HTTP 403', at: 2 });
+  s = Q.applyResult(s, '1', 'ok', 3);
+  assert.strictEqual(s.lastError, null);
+});
+test('重新入队失败列表：不带 reason / failedAt / tries', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1')], 's', 1).state;
+  s = reportN(s, 3, 'transient');
+  s = Q.requeueFailed(Q.resumeQueue(s), 20);
+  assert.deepStrictEqual(Object.keys(s.items[0]).sort(), ['addedAt', 'label', 'source', 'uid']);
+});
+
+test('fail 上报带原因：失败条目记 reason、lastError 更新', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2, '用户不存在');
+  assert.strictEqual(s.failed[0].reason, '用户不存在');
+  assert.deepStrictEqual(s.lastError, { uid: '1', message: '用户不存在', at: 2 });
+});
+test('重新入队失败列表：带 reason 的失败条目重新入队后不带 reason', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2, '用户不存在');
+  s = Q.requeueFailed(s, 20);
+  assert.deepStrictEqual(Object.keys(s.items.find((i) => i.uid === '1')).sort(), ['addedAt', 'label', 'source', 'uid']);
+});
+test('clearQueue 清掉 lastError', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'transient', 2, 'Failed to fetch');
+  assert.strictEqual(Q.clearQueue(s).lastError, null);
 });

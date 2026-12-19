@@ -52,7 +52,9 @@
     } else if (s.status === 'paused') {
       const code = s.pause && s.pause.code;
       const why = hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user;
-      line2 = `⏸ ${why}（剩余 ${left} 人已保留）`;
+      // 连续失败暂停时带上最近一次的错误原因，不用开控制台就知道为什么停（2026-12-19 真机）
+      const le = (code === 'fails' && s.lastError && s.lastError.message) ? `；最近错误：${s.lastError.message}` : '';
+      line2 = `⏸ ${why}${le}（剩余 ${left} 人已保留）`;
       buttons.push('resume', 'clear');
     } else if (failedN) {
       line2 = `✅ 已跑完，失败 ${failedN} 人`;
