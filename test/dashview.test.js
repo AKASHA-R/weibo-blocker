@@ -745,3 +745,20 @@ test('sweepRows：没有昵称用 UID 兜底；given-up 的来源不进 total', 
     { done: 1, total: 2, followsText: '', postsDone: 1, postsTotal: 2, url: 'https://weibo.com/u/123' });
   assert.deepStrictEqual([rows[2].followsText, rows[2].postsDone, rows[2].postsTotal, rows[2].done, rows[2].total], ['关注没抓', 0, 0, 0, 1]);
 });
+
+test('recentEvents(now)：给了 now 时 at > now 的不进流水，at === now 保留；不给 now 时行为不变；先过滤再排序截断', () => {
+  const peopleByTask = {
+    A: { 1: P('done', NOW + 60000, '未来'), 2: P('done', NOW, '正好'), 3: P('failed', NOW - 1000, '早一秒'), 4: P('skipped', NOW - 2000, '早两秒') },
+    B: { 5: P('already', NOW + 1, '未来 1 毫秒') },
+  };
+  const snap = JSON.stringify(peopleByTask);
+  // 最新的两条都在未来：limit 2 返回的是不在未来的最新两条
+  assert.deepStrictEqual(V.recentEvents(peopleByTask, 2, NOW).map((e) => e.uid), ['2', '3']);
+  assert.deepStrictEqual(V.recentEvents(peopleByTask, 8, NOW).map((e) => e.uid), ['2', '3', '4']);
+  // 不给 now（或 undefined）：与原来一样，未来的照样在
+  assert.deepStrictEqual(V.recentEvents(peopleByTask, 2).map((e) => e.uid), ['1', '5']);
+  assert.deepStrictEqual(V.recentEvents(peopleByTask, 8, undefined).map((e) => e.uid), ['1', '5', '2', '3', '4']);
+  // now 不是有限数：当作没给
+  assert.deepStrictEqual(V.recentEvents(peopleByTask, 8, NaN).map((e) => e.uid), ['1', '5', '2', '3', '4']);
+  assert.strictEqual(JSON.stringify(peopleByTask), snap);
+});

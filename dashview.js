@@ -354,16 +354,19 @@
     return out;
   }
 
-  // 实时流水：最近的 done/already/failed/skipped（at > 0），按 at 降序、同 at 保持遍历顺序，截到 limit 条
-  function recentEvents(peopleByTask, limit) {
+  // 实时流水：最近的 done/already/failed/skipped（at > 0），按 at 降序、同 at 保持遍历顺序，截到 limit 条。
+  // now 为有限数时排除 at > now 的记录（时钟回拨等造成的未来时间不能进流水：主视觉按见过的最大 at 判「新结果」，
+  // 一条未来时间会让之后所有真实结果都不发粒子）；at === now 保留。不给 now 时不过滤。先过滤再排序截断。
+  function recentEvents(peopleByTask, limit, now) {
     const l = Math.trunc(Number(limit));
     const n = (limit != null && l >= 0) ? l : FEED_LIMIT;
+    const cap = (now != null && Number.isFinite(Number(now))) ? Number(now) : Infinity;
     const out = [];
     _eachPerson(peopleByTask, (taskId, uid, rec) => {
       const status = rec.status;
       if (!EVENT_STATUS.has(status)) return;
       const at = _posNum(rec.at);
-      if (!at) return;
+      if (!at || at > cap) return;
       out.push({ uid, label: String(rec.label || ''), status, statusText: PERSON_STATUS_TEXT[status], at, taskId });
     });
     out.sort((a, b) => b.at - a.at);   // 稳定排序
