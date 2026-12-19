@@ -64,6 +64,8 @@
     const buildWhitelist = deps.buildWhitelist || ((o) => whitelistMod.buildMyWhitelist({
       myUid, paginate: core.paginate, spec: core.API_SPEC.following, ...o,
     }));
+    const checkGone = deps.checkGone || ((uid) => (blocker.checkGone ? blocker.checkGone(uid) : ''));
+    const goneChecked = new Set();                         // 每人只查 1 次资料接口
     const lastError = deps.lastError || (() => (blocker.getLastBlockError ? blocker.getLastBlockError() : ''));
     const saveBlocked = deps.saveBlocked || ((uids) => blockedcache.addToBlockedCache(myUid, uids));
     const now = deps.now || (() => Date.now());
@@ -183,7 +185,16 @@
           result = 'transient';
         }
 
+        // 拉黑失败：先查一次这个人是不是账号不存在 / 已注销（A.6.9）——是就直接跳过，不重试、不计失败
+        let goneWhy = '';
+        if ((result === 'fail' || result === 'transient') && !goneChecked.has(uid)) {
+          goneChecked.add(uid);
+          try { goneWhy = String((await checkGone(uid)) || ''); } catch (e) { warn('队列执行：查询账号是否存在失败（按原失败流程处理）', uid, e && e.message); }
+          if (bgDown) return BG_UNAVAILABLE;
+          if (goneWhy) { (core.log || console.log)('队列执行：跳过（账号不存在）', uid, goneWhy); result = 'gone'; }
+        }
         const args = { uid, result };
+        if (goneWhy) args.detail = goneWhy;
         if (result === 'fail' || result === 'transient') {
           let detail = unexpected;
           if (!detail) { try { detail = String(lastError() || ''); } catch (_) { /* 取不到原因不影响上报 */ } }

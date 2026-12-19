@@ -43,7 +43,23 @@
 
   // 批量拉黑不再在页面里当场跑：审核确认后入后台队列（queue.js），由 queuerunner.js 逐个调用 blockUid，
   // 连续失败停机（queue.js FAIL_ABORT）、418 冷却（core.createThrottle）都在那里（2026-12-18 后台拉黑队列）。
-  const api = { blockUid, getLastBlockError };
+  // 账号是否已不存在 / 注销（docs/observations.md A.6.9）：profile/info 返回 {ok:1, abnormal:true, message:"用户不存在"}。
+  // 返回原因文案（是）或 ''（不是 / 判断不了）。只在某人拉黑失败后由队列执行器调用 1 次：是则直接跳过，不重试、不计失败。
+  // 其余异常文案（封禁、投诉等）未采样，不跳过；请求本身出错（418 等）也按"判断不了"处理，走原来的失败流程。
+  async function checkGone(uid, deps = {}) {
+    const u = N(uid);
+    if (!u) return '';
+    const get = deps.weiboGet || core.weiboGet;
+    try {
+      const resp = await get(`/ajax/profile/info?uid=${u}`);
+      const msg = String((resp && resp.message) || '');
+      return (resp && resp.abnormal === true && /不存在|注销/.test(msg)) ? msg.slice(0, 60) : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  const api = { blockUid, getLastBlockError, checkGone };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

@@ -24,7 +24,7 @@ test('常量与 Global Constraints 一致', () => {
 test('emptyState：空闲、无暂停、计数全 0、试跑未通过', () => {
   assert.deepStrictEqual(Q.emptyState(), {
     items: [], status: 'idle', pause: null,
-    counts: { done: 0, already: 0, failed: 0, skipped: 0 },
+    counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 },
     failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, recent: [], autoRetries: 0, autoLog: [], lastError: null,
   });
   assert.strictEqual(Q.head(Q.emptyState()), null);
@@ -238,7 +238,7 @@ test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清
   const cr = Q.clearQueue(s);
   assert.deepStrictEqual(cr.items, []);
   assert.deepStrictEqual(cr.failed, []);
-  assert.deepStrictEqual(cr.counts, { done: 0, already: 0, failed: 0, skipped: 0 });
+  assert.deepStrictEqual(cr.counts, { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 });
   assert.strictEqual(cr.pause, null);
   assert.strictEqual(cr.status, 'idle');
   assert.strictEqual(cr.consecutiveFail, 0);
@@ -248,7 +248,7 @@ test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清
   const c = Q.clearQueue(s);
   assert.deepStrictEqual(c.items, []);
   assert.deepStrictEqual(c.failed, []);
-  assert.deepStrictEqual(c.counts, { done: 0, already: 0, failed: 0, skipped: 0 });
+  assert.deepStrictEqual(c.counts, { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 });
   assert.deepStrictEqual(c.pause, { code: 'user', at: 5 });
   assert.strictEqual(c.status, 'paused');
   assert.deepStrictEqual(c.trial, { sent: 2, passed: false });
@@ -603,4 +603,20 @@ test('新一批入队把空闲队列拉起来时，自动重试计数清零（�
   s = Q.applyResult(s, '1', 'fail', 5);
   assert.strictEqual(s.status, 'idle');
   assert.strictEqual(Q.enqueue(s, [e('7')], 's', 9).state.autoRetries, 0);
+});
+
+test('gone（账号不存在）：直接出队记入 counts.gone，不进失败列表、不算连续失败、不进失败率窗口，但算一次已发请求', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(20), 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2);
+  s = Q.applyResult(s, '2', 'fail', 3);
+  const before = { cf: s.consecutiveFail, recent: s.recent.slice(), sent: s.trial.sent };
+  s = reportN(s, 10, 'gone');
+  assert.strictEqual(s.counts.gone, 10);
+  assert.strictEqual(s.failed.length, 2);
+  assert.strictEqual(s.consecutiveFail, before.cf);
+  assert.deepStrictEqual(s.recent, before.recent);
+  assert.strictEqual(s.trial.sent, before.sent + 10);
+  assert.strictEqual(s.status, 'running');
+  assert.strictEqual(Q.head(s).uid, '13');
+  assert.strictEqual(Q.clearQueue(s).counts.gone, 0);
 });

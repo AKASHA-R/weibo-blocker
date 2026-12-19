@@ -13,7 +13,7 @@ const Q = (uids, status, extra) => ({
   items: uids.map((uid) => ({ uid: String(uid), label: 'n' + uid, source: 's', addedAt: 1 })),
   status: status || (uids.length ? 'running' : 'idle'),
   pause: null,
-  counts: { done: 0, already: 0, failed: 0, skipped: 0 },
+  counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 },
   failed: [],
   consecutiveFail: 0,
   trial: { sent: 0, passed: false },
@@ -470,4 +470,18 @@ test('看板暂停说明带自动重试信息，并标出是否可「停止自�
   assert.strictEqual(sum.autoRetryPending, true);
   const held = V.summarize({ queue: { ...q, pause: { code: 'ratelimited', at: 0, held: true } }, index: { tasks: [], owner: {} }, peopleByTask: {}, now: at });
   assert.strictEqual(held.autoRetryPending, false);
+});
+
+test('看板：gone 的人算进「跳过」、不进可拉分母，名单里显示「跳过 · 账号不存在或已注销」，「跳过」筛选能筛出', () => {
+  const V = require('../dashview.js');
+  assert.strictEqual(V.PERSON_STATUS_TEXT.gone, '跳过 · 账号不存在或已注销');
+  const index = { tasks: [{ id: 'follows:9', kind: 'follows', title: 't', updatedAt: 1 }], owner: {} };
+  const people = { 'follows:9': { 1: { label: '', status: 'done', at: 1 }, 2: { label: '', status: 'gone', at: 1 }, 3: { label: '', status: 'skipped', at: 1 } } };
+  const sum = V.summarize({ queue: { items: [], status: 'idle', failed: [] }, index, peopleByTask: people, now: 5 });
+  const row = sum.tasks[0];
+  assert.strictEqual(row.skipped, 2);
+  assert.strictEqual(row.reachable, 1);
+  const rows = V.personRows(people['follows:9'], [], null, 'skipped');
+  assert.deepStrictEqual(rows.map((r) => r.uid).sort(), ['2', '3']);
+  assert.strictEqual(rows.find((r) => r.uid === '2').statusText, '跳过 · 账号不存在或已注销');
 });

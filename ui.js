@@ -43,7 +43,8 @@
     const left = Array.isArray(s.items) ? s.items.length : 0;
     const failedN = Array.isArray(s.failed) ? s.failed.length : 0;
     const done = (s.counts && s.counts.done) || 0;
-    const line1 = `拉黑队列  剩 ${left} · 已完成 ${done} · 失败 ${failedN}`;
+    const gone = (s.counts && s.counts.gone) || 0;
+    const line1 = `拉黑队列  剩 ${left} · 已完成 ${done} · 失败 ${failedN}` + (gone ? ` · 账号不存在 ${gone}` : '');
     let line2 = '';
     const buttons = [];
     if (s.status === 'running') {

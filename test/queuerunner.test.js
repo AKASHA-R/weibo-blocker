@@ -662,3 +662,33 @@ test('端到端：限流暂停 → 10 分钟内再开跑不发请求 → 到点�
   assert.strictEqual(s.counts.done, 2);
   assert.strictEqual(s.autoRetries, 0);                         // 有人成功后清零
 });
+
+test('拉黑失败的人若账号不存在：只查 1 次资料接口，直接跳过（不重试 3 次、不进失败列表），接着拉下一个', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'transient' : 'ok') });
+  await h.enqueue([1, 2]);
+  const checked = [];
+  const checkGone = async (uid) => { checked.push(uid); return uid === '1' ? '用户不存在' : ''; };
+  await R.runQueue(h.deps(1, { checkGone }));
+  assert.deepStrictEqual(h.blocked, ['1', '2']);                 // 1 只发了 1 次
+  assert.deepStrictEqual(checked, ['1']);
+  const s = await h.getState();
+  assert.strictEqual(s.counts.gone, 1);
+  assert.deepStrictEqual(s.failed, []);
+  assert.strictEqual(s.counts.done, 1);
+  assert.strictEqual(s.status, 'idle');
+});
+test('拉黑失败但账号存在：资料接口每人只查 1 次，照常重试 3 次后进失败列表', async () => {
+  const h = setup({ blockResult: () => 'transient' });
+  await h.enqueue([1]);
+  const checked = [];
+  await R.runQueue(h.deps(1, { checkGone: async (uid) => { checked.push(uid); return ''; }, lastError: () => 'HTTP 500' }));
+  assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
+  assert.deepStrictEqual(checked, ['1']);
+  assert.strictEqual((await h.getState()).failed[0].reason, 'HTTP 500');
+});
+test('资料接口本身出错：不影响队列，按原来的失败流程走', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue([1]);
+  await R.runQueue(h.deps(1, { checkGone: async () => { throw new Error('boom'); } }));
+  assert.strictEqual((await h.getState()).failed.length, 1);
+});

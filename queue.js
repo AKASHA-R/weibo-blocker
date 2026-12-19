@@ -27,15 +27,15 @@
   const LEASE_MS = 30000;                // 执行权租约 30 秒无续约即失效
 
   // 计入"发出的拉黑请求"（试跑闸门）的结果；skipped 没发请求，不算
-  const SENT_RESULTS = new Set(['ok', 'already', 'fail', 'transient']);
-  const KNOWN_RESULTS = new Set(['ok', 'already', 'fail', 'transient', 'skipped']);
+  const SENT_RESULTS = new Set(['ok', 'already', 'fail', 'transient', 'gone']);
+  const KNOWN_RESULTS = new Set(['ok', 'already', 'fail', 'transient', 'skipped', 'gone']);
 
   function emptyState() {
     return {
       items: [],
       status: 'idle',
       pause: null,
-      counts: { done: 0, already: 0, failed: 0, skipped: 0 },
+      counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 },   // gone：账号不存在 / 已注销，直接跳过
       failed: [],
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
@@ -144,6 +144,11 @@
     } else if (result === 'skipped') {
       s.items.shift();
       s.counts.skipped++;
+    } else if (result === 'gone') {
+      // 账号不存在 / 已注销（执行器在拉黑失败后查资料接口确认，A.6.9）：直接出队，
+      // 不进失败列表、不算连续失败、不进失败率窗口——这是那个人的问题，不是风控信号
+      s.items.shift();
+      s.counts.gone = (s.counts.gone || 0) + 1;
     } else if (result === 'fail') {
       s.items.shift();
       s.failed.push(toFailed(h, now, detail));

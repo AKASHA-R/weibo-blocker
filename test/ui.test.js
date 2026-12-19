@@ -566,3 +566,11 @@ test('自动重试文案与按钮：待重试时给「停止自动重试」；�
   // 升级前留下的旧暂停（没有 retryAt / held / exhausted）：不显示任何自动重试说明
   assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'fails', at: 0 } }).line2, /自动重试/);
 });
+
+test('describeQueue：有账号不存在被跳过的人时，第一行多显示「账号不存在 N」', () => {
+  const { describeQueue } = require('../ui.js');
+  const Q2 = require('../queue.js');
+  const s = { ...Q2.emptyState(), status: 'running', items: [{ uid: '3', label: '', source: 's', addedAt: 0 }] };
+  assert.strictEqual(describeQueue({ ...s, counts: { ...s.counts, done: 5, gone: 2 } }).line1, '拉黑队列  剩 1 · 已完成 5 · 失败 0 · 账号不存在 2');
+  assert.strictEqual(describeQueue(s).line1, '拉黑队列  剩 1 · 已完成 0 · 失败 0');
+});

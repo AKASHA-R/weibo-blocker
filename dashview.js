@@ -26,6 +26,7 @@
     done: '已拉黑',
     already: '已拉黑（此前已拉）',
     skipped: '跳过 · 我关注的',
+    gone: '跳过 · 账号不存在或已注销',
     failed: '失败',
     dup: '已在其他任务',
     cleared: '已清空',
@@ -35,7 +36,7 @@
   const FILTERS = ['all', 'pending', 'blocked', 'skipped', 'failed', 'cleared', 'dup', 'unverified'];
 
   // 能识别的人员状态（_effectiveStatus 之后）。其余状态在计数、名单、筛选里一律排除，三处口径一致
-  const KNOWN_STATUS = new Set(['queued', 'unverified', 'done', 'already', 'failed', 'skipped', 'cleared', 'dup']);
+  const KNOWN_STATUS = new Set(['queued', 'unverified', 'done', 'already', 'failed', 'skipped', 'gone', 'cleared', 'dup']);
 
   // ── 格式化 ───────────────────────────────────────────────
 
@@ -128,7 +129,7 @@
   }
 
   function _taskRow(meta, people, qv) {
-    const c = { pending: 0, unverified: 0, done: 0, already: 0, failed: 0, skipped: 0, cleared: 0, dup: 0 };
+    const c = { pending: 0, unverified: 0, done: 0, already: 0, failed: 0, skipped: 0, gone: 0, cleared: 0, dup: 0 };
     let ownsHead = false;
     for (const [uid, rec] of _peopleEntries(people)) {
       const st = _effectiveStatus(rec, uid, qv.inQueue);
@@ -167,7 +168,7 @@
       state, stateText,
       blocked, reachable,
       pending: c.pending, unverified: c.unverified, failed: c.failed,
-      skipped: c.skipped, cleared: c.cleared, dup: c.dup,
+      skipped: c.skipped + c.gone, cleared: c.cleared, dup: c.dup,   // 跳过 = 我关注的 + 账号不存在
       wallText: _wallText(meta),
       updatedAt: Number(meta.updatedAt) || 0,
     };
@@ -233,6 +234,7 @@
     if (filter === 'all') return true;
     if (filter === 'pending') return status === 'queued';
     if (filter === 'blocked') return status === 'done' || status === 'already';
+    if (filter === 'skipped') return status === 'skipped' || status === 'gone';
     return status === filter;
   }
 
@@ -267,7 +269,7 @@
     return out;
   }
 
-  const api = { todayStart, formatCount, formatEta, summarize, personRows, filterCounts };
+  const api = { todayStart, formatCount, formatEta, summarize, personRows, filterCounts, PERSON_STATUS_TEXT };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

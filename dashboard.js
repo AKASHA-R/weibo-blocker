@@ -107,7 +107,7 @@
   const V = root;   // dashview.js 已挂在 window.WB 上（dashboard.html 先加载 core.js、dashview.js）
 
   const TASK_PILL = { running: 'run', waiting: 'wait', paused: 'pause', failed: 'fail', unverified: 'pause', cleared: 'wait', done: 'done' };
-  const PERSON_PILL = { done: 'done', already: 'done', skipped: 'wait', failed: 'fail', dup: 'wait', cleared: 'wait', unverified: 'pause' };
+  const PERSON_PILL = { done: 'done', already: 'done', skipped: 'wait', gone: 'wait', failed: 'fail', dup: 'wait', cleared: 'wait', unverified: 'pause' };
   const STATUS_PILL = { running: ['run', '运行中'], paused: ['pause', '已暂停'], idle: ['wait', '空闲'] };
   const FILTER_LABEL = [
     ['all', '全部'], ['pending', '待拉'], ['blocked', '已拉'], ['skipped', '跳过'], ['failed', '失败'],
@@ -395,7 +395,7 @@
       c.append(b, el('span', null, label));
       return c;
     };
-    mini.append(cell(row.blocked, '已拉黑'), cell(row.pending, '待拉'), cell(row.skipped, '跳过（我关注的）'),
+    mini.append(cell(row.blocked, '已拉黑'), cell(row.pending, '待拉'), cell(row.skipped, '跳过（我关注的 / 账号不存在）'),
       cell(row.failed, '失败', row.failed ? 'red' : null));
     box.appendChild(mini);
     const extra = [];
