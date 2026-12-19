@@ -5,7 +5,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 ## 铁律
 
 - **接口事实只认 `docs/observations.md`，不得凭空假设或抄 spec 猜测值。** 任何改动 `core.js` 的 `API_SPEC` / 新增接口调用，先去这份文件核对端点、参数、分页机制、响应结构，跟真实情况不一致就先重新实测校准，再改代码。
-- **模块加载顺序即依赖顺序**，`manifest.json` 的 `content_scripts[0].js` 数组顺序必须是：`core.js, uid.js, whitelist.js, blocker.js, likers.js, ui.js, content.js`。新增模块要插在正确位置，浏览器环境下全部模块挂在全局 `window.WB` 上。
+- **模块加载顺序即依赖顺序**，`manifest.json` 的 `content_scripts[0].js` 数组顺序必须是：`core.js, uid.js, whitelist.js, blockedcache.js, blocker.js, likers.js, ui.js, content.js`。新增模块要插在正确位置，浏览器环境下全部模块挂在全局 `window.WB` 上。
 - **每个模块统一用双导出 shim**：Node 环境 `module.exports`，浏览器环境 `Object.assign(window.WB, api)`。新建文件照抄现有模块（如 `whitelist.js`）的写法。（`config-bridge.js` 是唯一例外——它是跑在页面主世界的独立注入脚本，不挂在 `window.WB` 上、不被任何模块 `require`，因此不需要这个 shim，不要误当成遗漏去补。）
 - **白名单逻辑只有 `whitelist.js` 的 `buildMyWhitelist` 一份**，供关注拉黑和点赞拉黑共用，不要另写一套。
 - **UID 比较前必须过 `normalizeUid()`**，禁止 number/string 混比；`myUid` 取不到时上层必须中止，不能在无白名单保护下继续拉黑。

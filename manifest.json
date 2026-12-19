@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Weibo Bulk Blocker",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "微博批量屏蔽：TA 的关注（跳过我已关注的人）/ 帖子点赞者",
   "permissions": ["cookies", "storage"],
   "host_permissions": [
@@ -17,7 +17,7 @@
     },
     {
       "matches": ["https://weibo.com/*", "https://*.weibo.com/*"],
-      "js": ["core.js", "uid.js", "whitelist.js", "blocker.js", "likers.js", "ui.js", "content.js"],
+      "js": ["core.js", "uid.js", "whitelist.js", "blockedcache.js", "blocker.js", "likers.js", "ui.js", "content.js"],
       "run_at": "document_idle"
     }
   ],
