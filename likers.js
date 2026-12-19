@@ -36,13 +36,24 @@
     return extractPostPermalink(node)?.mblogid ?? null;
   }
 
-  // base62短码 -> 数字mid：mymblog 接口返回的每条微博同时带 mblogid 与数字 id，按 mblogid 匹配
-  async function resolveNumericMid(uid, mblogid, opts = {}) {
+  // base62短码 -> 数字mid：docs/observations.md A.6.3 实测 GET /ajax/statuses/show?id={mblogid}
+  // 直接返回整条微博 {ok:1, idstr:数字mid, user:{idstr}}，与帖子在博主时间线的位置无关、只需一次请求。
+  // （旧实现只查博主 mymblog 第 1 页，帖子不在最新一页就解析失败。）
+  // 返回数字 mid 字符串；拿不到或不是纯数字返回 null。weiboGet 的异常（418、ok:0 等）向上抛。
+  async function resolveNumericMid(ownerUid, mblogid, opts = {}) {
     const get = opts.weiboGet || core.weiboGet;
-    const resp = await get(`/ajax/statuses/mymblog?uid=${uid}&page=1&feature=0`);
-    const list = (resp && resp.data && resp.data.list) || [];
-    const hit = list.find((s) => s.mblogid === mblogid);
-    return hit ? String(hit.id) : null;
+    const resp = await get(`/ajax/statuses/show?id=${encodeURIComponent(mblogid)}`);
+    if (!resp) return null;
+    const mid = String(resp.idstr || resp.id || '');
+    if (!/^\d+$/.test(mid)) return null;
+    const user = resp.user;
+    const postOwner = user ? core.normalizeUid(user.idstr || user.id) : '';
+    const expected = core.normalizeUid(ownerUid);
+    if (postOwner && expected && postOwner !== expected) {
+      // 转发卡片里 ownerUid 可能取的是转发者，mid 本身仍以接口为准。
+      core.warn(`resolveNumericMid: 帖子 ${mblogid} 的作者 ${postOwner} 与卡片解析的 ${expected} 不一致（可能是转发卡片），仍按接口返回的 mid ${mid} 处理`);
+    }
+    return mid;
   }
 
   async function fetchPostLikers(numericMid, opts = {}) {

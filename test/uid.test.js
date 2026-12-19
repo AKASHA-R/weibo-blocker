@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const { extractTargetUid, extractMyUid } = require('../uid.js');
+const { extractTargetUid, extractMyUid, parseProfilePath, resolveTargetUser } = require('../uid.js');
 
 function fakeDoc({ scripts = [], dataUid = null } = {}) {
   return {
@@ -14,8 +14,168 @@ test('extractTargetUid 优先从 URL /u/<uid> 取（迁移逻辑不变）', () =
   assert.strictEqual(extractTargetUid(fakeDoc(), { pathname: '/u/1234567890' }), '1234567890');
 });
 
-test('extractTargetUid 退回内联脚本 oid', () => {
-  assert.strictEqual(extractTargetUid(fakeDoc({ scripts: ['var x={"oid":"7778889990"}'] }), { pathname: '/n/somebody' }), '7778889990');
+// 原「退回内联脚本 oid」测试已删除：A.1 实测 $CONFIG.oid/page_id 恒 undefined，A.6.1 实测 /n/昵称 主页
+// 内联脚本无 "oid"、[data-uid] 0 个——这些猜测兜底在线上从未命中，且 [data-uid] 可能取到页面上别人的 uid
+// （拉黑错人的关注）。设计见 docs/superpowers/plans/2026-12-18-speed-completeness-namepage.md：
+// extractTargetUid 只认 parseProfilePath 判为 uid 的路径，其余主页交给 resolveTargetUser 走 profile/info。
+test('extractTargetUid：非 /u/ 路径即使内联脚本有 "oid" 也返回 null（不再猜测）', () => {
+  assert.strictEqual(extractTargetUid(fakeDoc({ scripts: ['var x={"oid":"7778889990"}'] }), { pathname: '/n/somebody' }), null);
+});
+
+test('extractTargetUid 回归：页面上存在 [data-uid="别人"] 也绝不被取到（防拉黑错人的关注）', () => {
+  const doc = fakeDoc({ dataUid: '2222222222' });
+  assert.strictEqual(extractTargetUid(doc, { pathname: '/n/%E7%A4%BA%E4%BE%8B%E5%8D%9A%E4%B8%BB%E7%94%B2' }), null);
+  assert.strictEqual(extractTargetUid(doc, { pathname: '/rmrb' }), null);
+  // /u/ 主页上即使有别人的 [data-uid]，也只取 URL 里的目标
+  assert.strictEqual(extractTargetUid(doc, { pathname: '/u/8100000002' }), '8100000002');
+});
+
+test('extractTargetUid：$CONFIG.oid 存在也不被使用（A.1：线上恒 undefined，留着只会引入误取）', () => {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const prev = globalThis.window;
+  globalThis.window = { $CONFIG: { oid: '7778889990', page_id: '1005057778889990' } };
+  try {
+    assert.strictEqual(extractTargetUid(fakeDoc(), { pathname: '/rmrb' }), null);
+  } finally {
+    if (had) globalThis.window = prev; else delete globalThis.window;
+  }
+});
+
+test('extractTargetUid：单段纯数字路径与 /u/page/follow/ 也按 uid 返回', () => {
+  assert.strictEqual(extractTargetUid(fakeDoc(), { pathname: '/1234567890' }), '1234567890');
+  assert.strictEqual(extractTargetUid(fakeDoc(), { pathname: '/u/page/follow/8100000014' }), '8100000014');
+});
+
+// ── parseProfilePath ──────────────────────────────────────────
+const PATH_CASES = [
+  ['/u/8100000002', { kind: 'uid', value: '8100000002' }],
+  ['/u/8100000002/', { kind: 'uid', value: '8100000002' }],
+  ['/u/page/follow/8100000014', { kind: 'uid', value: '8100000014' }],
+  ['/n/%E7%A4%BA%E4%BE%8B%E5%8D%9A%E4%B8%BB%E7%94%B2', { kind: 'name', value: '示例博主甲' }],
+  ['/n/abc_中文', { kind: 'name', value: 'abc_中文' }],
+  ['/n/%E0%A4%A', null],
+  ['/n/', null],
+  ['/rmrb', { kind: 'custom', value: 'rmrb' }],
+  ['/p/rmrb', { kind: 'custom', value: 'rmrb' }],
+  ['/p/1008080123456789abcdef0123456789abcdef', null],
+  ['/1234567890', { kind: 'uid', value: '1234567890' }],
+  ['/hot', null],
+  ['/search', null],
+  ['/set', null],
+  ['/', null],
+  ['/8100000001/Qrs0OwnP1', null],
+];
+for (const [path, expected] of PATH_CASES) {
+  test(`parseProfilePath(${JSON.stringify(path)}) → ${JSON.stringify(expected)}`, () => {
+    assert.deepStrictEqual(parseProfilePath(path), expected);
+  });
+}
+
+test('parseProfilePath：RESERVED 路由大小写不敏感（trendRank 等）且带尾斜杠同样排除', () => {
+  assert.strictEqual(parseProfilePath('/trendRank'), null);
+  assert.strictEqual(parseProfilePath('/hot/'), null);
+  assert.strictEqual(parseProfilePath('/u'), null);
+  assert.strictEqual(parseProfilePath('/n'), null);
+  assert.strictEqual(parseProfilePath('/p'), null);
+});
+
+test('parseProfilePath：非字符串/空串返回 null，不抛错', () => {
+  assert.strictEqual(parseProfilePath(undefined), null);
+  assert.strictEqual(parseProfilePath(''), null);
+  assert.strictEqual(parseProfilePath(null), null);
+});
+
+test('parseProfilePath：/u/ 后不是数字 → null；单段数字位数不在 7–12 → custom 不当 uid', () => {
+  assert.strictEqual(parseProfilePath('/u/abc'), null);
+  assert.deepStrictEqual(parseProfilePath('/123456'), { kind: 'custom', value: '123456' });
+});
+
+test('parseProfilePath：个性域名的百分号编码被解码；坏编码 → null', () => {
+  assert.deepStrictEqual(parseProfilePath('/%E4%BA%BA%E6%B0%91'), { kind: 'custom', value: '人民' });
+  assert.strictEqual(parseProfilePath('/%E0%A4%A'), null);
+});
+
+// ── resolveTargetUser ─────────────────────────────────────────
+function recordingGet(respOrFn) {
+  const calls = [];
+  const get = async (path) => {
+    calls.push(path);
+    return typeof respOrFn === 'function' ? respOrFn(path) : respOrFn;
+  };
+  return { calls, get };
+}
+
+test('resolveTargetUser：name 主页用 screen_name= 并对中文 encodeURIComponent（A.6.1 实测响应结构）', async () => {
+  const { calls, get } = recordingGet({ ok: 1, data: { user: { id: 8100000002, idstr: '8100000002', screen_name: '示例博主甲' } } });
+  const r = await resolveTargetUser({ weiboGet: get, pathname: '/n/%E7%A4%BA%E4%BE%8B%E5%8D%9A%E4%B8%BB%E7%94%B2' });
+  assert.deepStrictEqual(calls, ['/ajax/profile/info?screen_name=%E7%A4%BA%E4%BE%8B%E5%8D%9A%E4%B8%BB%E7%94%B2']);
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲' });
+});
+
+test('resolveTargetUser：custom 主页用 custom= 且编码', async () => {
+  const { calls, get } = recordingGet({ ok: 1, data: { user: { idstr: '2803301701', screen_name: '人民日报' } } });
+  const r = await resolveTargetUser({ weiboGet: get, pathname: '/p/a b&c' });
+  assert.deepStrictEqual(calls, ['/ajax/profile/info?custom=a%20b%26c']);
+  assert.deepStrictEqual(r, { uid: '2803301701', screenName: '人民日报' });
+});
+
+test('resolveTargetUser：uid 主页用 uid= 取显示名', async () => {
+  const { calls, get } = recordingGet({ ok: 1, data: { user: { idstr: '8100000002', screen_name: '示例博主甲' } } });
+  const r = await resolveTargetUser({ weiboGet: get, pathname: '/u/8100000002' });
+  assert.deepStrictEqual(calls, ['/ajax/profile/info?uid=8100000002']);
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲' });
+});
+
+test('resolveTargetUser：uid 主页 profile/info 失败仍返回 {uid, screenName:null}', async () => {
+  const get = async () => { throw new Error('接口返回 HTTP 418'); };
+  const r = await resolveTargetUser({ weiboGet: get, pathname: '/u/8100000002' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: null });
+});
+
+test('resolveTargetUser：uid 主页 profile/info 返回的用户与路径不一致时，不采用其显示名（防显示错人）', async () => {
+  const { get } = recordingGet({ ok: 1, data: { user: { idstr: '1111111111', screen_name: '别人' } } });
+  const r = await resolveTargetUser({ weiboGet: get, pathname: '/u/8100000002' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: null });
+});
+
+test('resolveTargetUser：abnormal 账号读 resp.user 而不是 resp.data.user', async () => {
+  const { get } = recordingGet({ ok: 1, abnormal: true, user: { idstr: '8100000002', screen_name: '异常号' }, data: { user: { idstr: '1111111111' } } });
+  const r = await resolveTargetUser({ weiboGet: get, pathname: '/n/x' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '异常号' });
+});
+
+test('resolveTargetUser：idstr 缺失时用 id（number 转 string）', async () => {
+  const { get } = recordingGet({ ok: 1, data: { user: { id: 8100000002, screen_name: '示例博主甲' } } });
+  const r = await resolveTargetUser({ weiboGet: get, pathname: '/n/x' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲' });
+});
+
+test('resolveTargetUser：返回的 uid 非法 / 用户对象缺失 → null', async () => {
+  for (const resp of [
+    { ok: 1, data: { user: { idstr: 'abc' } } },
+    { ok: 1, data: { user: { idstr: '1234' } } },
+    { ok: 1, data: { user: { idstr: '1234567890123' } } },
+    { ok: 1, data: {} },
+    { ok: 1 },
+    null,
+  ]) {
+    const { get } = recordingGet(resp);
+    assert.strictEqual(await resolveTargetUser({ weiboGet: get, pathname: '/n/x' }), null, JSON.stringify(resp));
+  }
+});
+
+test('resolveTargetUser：parseProfilePath 为 null 时不发请求、返回 null', async () => {
+  for (const pathname of ['/', '/hot', '/8100000001/Qrs0OwnP1', '/n/%E0%A4%A']) {
+    const { calls, get } = recordingGet({ ok: 1 });
+    assert.strictEqual(await resolveTargetUser({ weiboGet: get, pathname }), null);
+    assert.strictEqual(calls.length, 0, pathname);
+  }
+});
+
+test('resolveTargetUser：name/custom 下 weiboGet 抛错向上传播（UI 显示真实原因）', async () => {
+  const get = async () => { throw new Error('用户不存在'); };
+  await assert.rejects(resolveTargetUser({ weiboGet: get, pathname: '/n/x' }), /用户不存在/);
+  await assert.rejects(resolveTargetUser({ weiboGet: get, pathname: '/rmrb' }), /用户不存在/);
 });
 
 test('extractMyUid 主来源 $CONFIG.uid，且不等于目标 oid', () => {
