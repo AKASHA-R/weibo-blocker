@@ -12,16 +12,21 @@
 // 3. 任务看板（docs/superpowers/specs/2026-12-19-task-dashboard-design.md）：
 //    - 任务记录（tasklog.js）是队列的旁路：队列服务每次提交后经 onCommit 回调更新，写失败只告警。
 //    - 看板页面（本扩展的 dashboard.html）走独立的 {type:'wb-dash'} 消息，只能暂停/继续/失败重新入队/
-//      移除任务记录；它没有标签页执行权，不能 claim/next/report/sleep/clear/enqueue。
+//      移除任务记录/补拉一个任务剩下的人；它没有标签页执行权，不能 claim/next/report/sleep/clear。
+//      看板不能发入队名单（不能 enqueue）：只能发 resumeTask{taskId}，名单由后台从任务记录取。
 //    - wb-queue 消息必须来自微博页面（sender.url），看板即使在标签页里打开也不能冒充执行标签页。
 //    - 内容脚本发 {type:'wb-open-dashboard'} 请后台代开看板（内容脚本不能直接开扩展页面）。
+// 4. 续抓记录（sweeplog.js，spec 2026-12-19-dashboard-v2-and-resume §5.5）：主页一键抓取每个来源是否抓完整，
+//    记录归后台独占（wb_sweeps_${myUid}）。微博页面经 {type:'wb-sweep', op:'get'|'begin'|'mark'} 读写，
+//    后台只转这三种 op 与所需字段；看板只读存储键，「忽略」发 wb-dash 的 dismissSweep。
 // service worker 环境（无 module）用 importScripts 加载依赖，挂在 self.WB 上；Node 单测里改用 require。
-if (typeof importScripts === 'function' && typeof module === 'undefined') importScripts('core.js', 'queue.js', 'tasklog.js');
+if (typeof importScripts === 'function' && typeof module === 'undefined') importScripts('core.js', 'queue.js', 'tasklog.js', 'sweeplog.js');
 
 (function () {
   const IS_NODE = typeof module !== 'undefined' && module.exports;
   const Q = IS_NODE ? require('./queue.js') : self.WB;
   const TL = IS_NODE ? require('./tasklog.js') : self.WB;
+  const SL = IS_NODE ? require('./sweeplog.js') : self.WB;
   const N = (IS_NODE ? require('./core.js') : self.WB).normalizeUid;
   const M_ORIGIN = 'https://m.weibo.cn';
   // 查询串只允许常见安全字符；路径段必须紧接 '?'，杜绝 '/api/attitudes/show/../x'、'showx' 之类变体。
@@ -29,11 +34,13 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     /^\/api\/attitudes\/show\?[A-Za-z0-9_=&%.-]*$/,
     /^\/statuses\/show\?[A-Za-z0-9_=&%.-]*$/,
   ];
-  const HANDLED_TYPES = new Set(['wb-mget', 'wb-queue', 'wb-dash', 'wb-open-dashboard']);
+  const HANDLED_TYPES = new Set(['wb-mget', 'wb-queue', 'wb-dash', 'wb-open-dashboard', 'wb-sweep']);
   // 看板发给队列服务时用的哨兵标签页 id：Chrome 的标签页 id 都是非负整数，-1 不会与真实标签页冲突。
   // 队列服务只在 claim/next/report/sleep 里按 tabId 授予执行权，而看板永远发不出这几种操作。
   const DASHBOARD_TAB_ID = -1;
   const DASH_QUEUE_OPS = new Set(['pause', 'resume', 'requeueFailed']);
+  // wb-sweep 只放行的操作；sweeplog 的 dismiss 只能经看板的 dismissSweep 走到
+  const SWEEP_OPS = new Set(['get', 'begin', 'mark']);
   // 最近一次活跃账号（wb_last_uid）的内存记录，按 deps 区分（生产里只有一份 deps）
   const lastUidByDeps = new WeakMap();
 
@@ -92,12 +99,33 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     }
   }
 
+  // 续抓记录消息：只接受本扩展、来自微博页面的消息（同 wb-queue，但不要求标签页 id——记录不涉及执行权）。
+  // 只放行 get / begin / mark，且只转 sweeplog 需要的字段（不原样转发 msg）。任何失败都回 { error }：
+  // 内容脚本等回复有超时，处理函数抛错会让消息端口悬空。
+  async function handleSweepMessage(msg, sender, deps) {
+    try {
+      if (!fromSelf(sender, deps)) return { error: 'sender not allowed' };
+      if (!isWeiboSender(sender)) return { error: '续抓记录消息必须来自微博页面' };
+      const op = msg.op;
+      if (typeof op !== 'string' || !SWEEP_OPS.has(op)) return { error: `不允许的续抓记录操作：${op}` };
+      if (!deps.sweeplog || typeof deps.sweeplog.handle !== 'function') return { error: '续抓记录服务不可用' };
+      const r = await deps.sweeplog.handle({ op, myUid: msg.myUid, record: msg.record, targetUid: msg.targetUid, updates: msg.updates });
+      return (r && typeof r === 'object') ? r : { error: '续抓记录服务无回复' };
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
+    }
+  }
+
   // 看板消息：只接受本扩展的 dashboard.html。只放行 pause / resume / requeueFailed（以哨兵 tabId 转给队列服务，
-  // 只转 op 与 myUid，不夹带消息里的其他字段）与 removeTask（任务记录）。
+  // 只转 op 与 myUid，不夹带消息里的其他字段）、removeTask（任务记录）、resumeTask（补拉一个任务剩下的人）
+  // 与 dismissSweep（忽略一条未完成抓取的续抓记录）。
+  // 看板不能发入队名单（enqueue 不在放行之列）：resumeTask 只给 taskId，名单由后台从任务记录取。
   async function handleDashMessage(msg, sender, deps) {
     if (!isDashboardSender(sender, deps)) return { error: '看板消息必须来自本扩展的看板页面' };
     const op = msg.op;
     if (op === 'removeTask') return removeTaskFromDash(msg, deps);
+    if (op === 'resumeTask') return resumeTaskFromDash(msg, deps);
+    if (op === 'dismissSweep') return dismissSweepFromDash(msg, deps);
     if (!DASH_QUEUE_OPS.has(op)) return { error: `看板不允许的操作：${op}` };
     if (!deps.queue) return { error: '队列服务不可用' };
     try {
@@ -125,6 +153,51 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     }
   }
 
+  // 补拉这个任务剩下的人（spec 2026-12-19-dashboard-v2-and-resume §5.4）：只读 msg.taskId 与 msg.myUid，
+  // 消息里夹带的 entries / uids / source / task 一律不读。先经队列 get 取当前状态（只读），由任务记录挑出
+  // failed / cleared / 记为 queued 但已不在队列里的人，再以哨兵 tabId 入队（入队不解除暂停，记录由 onCommit 照常更新）。
+  // 回复只带 { added, dupes, status }，不把整个队列状态回给看板；任何失败回 { error }。
+  async function resumeTaskFromDash(msg, deps) {
+    try {
+      const taskId = msg.taskId;
+      if (typeof taskId !== 'string' || !taskId) return { error: '任务 id 为空' };
+      const myUid = N(msg.myUid);
+      if (!myUid) return { error: 'myUid 为空' };
+      if (!deps.queue) return { error: '队列服务不可用' };
+      if (!deps.tasklog || typeof deps.tasklog.resumeCandidates !== 'function') return { error: '任务记录服务不可用' };
+      const g = await deps.queue.handle({ op: 'get', myUid }, DASHBOARD_TAB_ID);
+      if (!g || g.error || !g.state) return { error: `读取队列失败：${(g && g.error) || '无状态'}` };
+      const c = await deps.tasklog.resumeCandidates(myUid, taskId, g.state);
+      if (!c || c.error) return { error: (c && c.error) || '读取任务记录失败' };
+      if (!Array.isArray(c.entries)) return { error: '读取任务记录失败：无名单' };
+      if (!c.entries.length) return { added: 0, dupes: 0, status: g.state.status };
+      const { source, task } = TL.resumeEnqueueArgs(c.meta);
+      const r = await deps.queue.handle({ op: 'enqueue', myUid, entries: c.entries, source, ...(task ? { task } : {}) }, DASHBOARD_TAB_ID);
+      if (!r || r.error) return { error: (r && r.error) || '入队失败' };
+      return { added: r.added, dupes: r.dupes, status: (r.state || g.state).status };
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
+    }
+  }
+
+  // 看板「忽略」一条未完成抓取（spec §5.5）：两个 uid 都归一化，targetUid 必须是纯数字；
+  // 交给 sweeplog 从 wb_sweeps_${myUid} 里删掉这一个目标。回 { ok: true } 或 { error }。
+  async function dismissSweepFromDash(msg, deps) {
+    try {
+      const myUid = N(msg.myUid);
+      const targetUid = N(msg.targetUid);
+      if (!myUid) return { error: 'myUid 为空' };
+      if (!targetUid) return { error: 'targetUid 为空' };
+      if (!/^\d+$/.test(targetUid)) return { error: 'targetUid 无效' };
+      if (!deps.sweeplog || typeof deps.sweeplog.dismiss !== 'function') return { error: '续抓记录服务不可用' };
+      const r = await deps.sweeplog.dismiss(myUid, targetUid);
+      if (r && r.ok) return { ok: true };
+      return { error: (r && r.error) || '忽略失败' };
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
+    }
+  }
+
   // 内容脚本请后台代开看板：只接受本扩展、来自微博页面的消息
   async function handleOpenDashboard(sender, deps) {
     if (!fromSelf(sender, deps) || !isWeiboSender(sender)) return { error: 'sender not allowed' };
@@ -138,9 +211,10 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
   }
 
   // 返回 undefined = 不是本模块的消息；否则返回 {status, text} 或 {error}（wb-mget），或队列回复（wb-queue），
-  // 或看板回复（wb-dash / wb-open-dashboard）。
+  // 或看板回复（wb-dash / wb-open-dashboard），或续抓记录回复（wb-sweep）。
   async function handleMessage(msg, sender, deps) {
     if (msg && msg.type === 'wb-queue') return handleQueueMessage(msg, sender, deps);
+    if (msg && msg.type === 'wb-sweep') return handleSweepMessage(msg, sender, deps);
     if (msg && msg.type === 'wb-dash') return handleDashMessage(msg, sender, deps);
     if (msg && msg.type === 'wb-open-dashboard') return handleOpenDashboard(sender, deps);
     if (!msg || msg.type !== 'wb-mget') return undefined;
@@ -172,6 +246,10 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     const tasklog = (TL && typeof TL.createTaskLog === 'function' && hasStorage)
       ? TL.createTaskLog({ store, warn: (...a) => console.warn('[WB]', ...a) })
       : null;
+    // 续抓记录：与队列、任务记录共用同一个 store
+    const sweeplog = (SL && typeof SL.createSweepLog === 'function' && hasStorage)
+      ? SL.createSweepLog({ store, now: () => Date.now(), warn: (...a) => console.warn('[WB]', ...a) })
+      : null;
     const queue = (Q && typeof Q.createQueueService === 'function' && hasStorage)
       ? Q.createQueueService({
         store, now: () => Date.now(), sleep,
@@ -185,7 +263,7 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
       : null;
     const deps = {
       fetch: (...a) => fetch(...a), selfId: chrome.runtime.id, queue,
-      tasklog, store, dashboardUrl, openDashboard,
+      tasklog, sweeplog, store, dashboardUrl, openDashboard,
     };
 
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

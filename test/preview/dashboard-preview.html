@@ -8,15 +8,39 @@
   <!--
     人工目检用：浏览器 file:// 直接打开。不进 manifest，不是扩展的一部分。
     在加载 dashboard.js 之前注入假的 chrome.storage.local / chrome.storage.onChanged / chrome.runtime，
-    内置示意数据（全部是虚构的 UID 与昵称）。chrome.runtime.sendMessage 只 console.log，不改数据。
-    页面右下角的小面板可切换场景（运行中 / 已暂停 / 空闲 / 无任务 / 无账号 / 读取失败），用来看各种状态。
-    URL 加 #paused / #idle / #empty / #none / #error 可直接以该场景打开（便于 headless 截图）。
+    内置示意数据（全部是虚构的 UID 与昵称），形状与后台真实写入的一致：
+      wb_queue_*  队列状态（含 batch.total、失败列表条目、lastError，以及 main 合入的自动重试字段 recent / recentReq /
+                  goneOk / autoRetries / autoLog / counts.gone，照 queue.js emptyState 补齐）；
+      wb_tasks_*  任务索引 { tasks, owner, today }；wb_task_*_<id> 人员 { people: { uid: { label, status, at } } }；
+      wb_sweeps_* 续抓记录 { [targetUid]: 记录 }，与 sweeplog.js 清洗后存下的一样（Node 里对照核过，见 Task 11 报告）。
+    账号 1 有 7 个任务（主视觉画 6 个节点 +「另有 1 个任务」）：进行中、排队中、有 4 人失败、待核对、
+    「拉 61、清空 120」（可补拉 120）、两个已拉完；还有一条「抓取未完成」（9 个来源完成 4 个）。
+    「进行中」与一个已拉完的任务里各有账号不存在（gone）的人（看板归到「跳过」）。
+    账号 2 的队列是限流暂停、10 分钟后自动重试（切到账号 2 看「停止自动重试」按钮）。
+
+    URL 锚点（也可用右下角面板切换）：
+      #live     运行中，每秒走一格（默认）
+      #still    同 #live 的数据，不走格（静态截图用）
+      #paused   队列暂停（试跑闸门）；不走格，点「继续」后开始走
+      #retry    队列暂停（失败太多）且 30 分钟后自动重试（第 2/3 次）；点「停止自动重试」后变成已停止；不走格
+      #idle     队列空闲（还有人但没在跑）；不走格
+      #empty    有账号、无任务；#none 无账号；#error 存储读取失败——这三个永不走格
+      #resume   同 #live，打开后自动选中「拉 61、清空 120」的任务（看「继续这个任务 · 补拉 120 人」）
+      #senderr  同 #live，但每个 sendMessage 都回 { error: '模拟失败' }（看报错提示与按钮恢复）
+    任一场景后加「,still」关掉走格，例如 #resume,still、#senderr,still。
+
+    走格：每秒把队头从 queued 改成 done（每 13 格一次改成 failed 并进队列失败列表），at 写当前时间，
+    同步改 wb_queue_* / wb_tasks_*（含 today.uids 与任务 updatedAt）/ wb_task_*，再以 chrome 的形状
+    { key: { oldValue, newValue } }、area 'local' 触发 onChanged。只在队列 running 时走；队列走空后补 60 个新人重来。
+    sendMessage（wb-dash）：resumeTask / dismissSweep / pause / resume / requeueFailed 按后台的规则改桩数据
+    （pause 在待自动重试时照 queue.js 去掉 retryAt、记 held）并
+    触发 onChanged，约 150ms 后回复；removeTask 不执行（回 removed:false）；其余只 console.log、回 {}。
   -->
   <link rel="stylesheet" href="../../dashboard.css" />
   <style>
     #preview-ctl { position: fixed; right: 12px; bottom: 12px; z-index: 10; background: #fff; border: 1px dashed #9CA3AF;
       border-radius: 8px; padding: 8px 10px; font-size: 12px; color: #4B5563; display: flex; gap: 6px; align-items: center;
-      flex-wrap: wrap; max-width: 520px; }
+      flex-wrap: wrap; max-width: 560px; }
     #preview-ctl button { font-size: 12px; border: 1px solid #E5E7EB; background: #fff; border-radius: 6px; padding: 3px 8px; cursor: pointer; }
   </style>
   <script>
@@ -25,11 +49,20 @@
     const ME = '1000000001';
     const ME2 = '1000000002';
     const DAY = 86400000;
+    const TICK_MS = 1000;
+    const FAIL_EVERY = 13;
+    const REFILL = 60;
+    const REPLY_MS = 150;
+    const RUN_TASK = 'follows:2000000001';
+    const RESUME_TASK = 'follows:2000000006';
+    const SWEEP_TARGET = '2000000008';
     const now = Date.now();
     // 「今天 h:m」按比例压进 [今天零点, 现在]，保证任何时刻打开都是今天且不晚于现在
-    const t0 = (() => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); })();
+    const dayStart = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
+    const t0 = dayStart(now);
     const today = (h, m) => t0 + Math.floor((now - t0) * (h * 60 + m) / 1440);
     const daysAgo = (n, h, m) => { const d = new Date(now - n * DAY); d.setHours(h, m, 0, 0); return d.getTime(); };
+    const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
     let seq = 0;
     const nextUid = () => String(5000000000 + (seq++) * 7919);
@@ -47,32 +80,51 @@
       return uids;
     }
 
-    function buildAccount1(status) {
+    // 当日已拉黑名单（tasklog.recordToday 的形状）：人员记录里今天 done / already 的人
+    function todayOf(peopleByTask) {
+      const uids = [];
+      for (const id of Object.keys(peopleByTask)) {
+        const p = peopleByTask[id];
+        for (const u of Object.keys(p)) {
+          const r = p[u];
+          if ((r.status === 'done' || r.status === 'already') && r.at >= t0 && !uids.includes(u)) uids.push(u);
+        }
+      }
+      return { day: t0, uids };
+    }
+
+    // main（auto-retry）给队列状态新增的字段，缺省值照 queue.js emptyState
+    const mainFields = () => ({ recent: [], recentReq: [], goneOk: false, autoRetries: 0, autoLog: [] });
+
+    function buildAccount1(status, scene) {
       const tasks = [];
-      const owner = {};
+      const owner = {};   // tasklog：owner 只登记 queued / failed 的人
       const peopleByTask = {};
       const queueItems = [];
       const queueFailed = [];
       const own = (taskId, uids) => uids.forEach((u) => { owner[u] = taskId; });
-      const enq = (people, uids) => uids.forEach((u) => queueItems.push({ uid: u, label: people[u].label, source: 'x', addedAt: people[u].at }));
+      // 队列条目 { uid, label, source, addedAt }；失败条目再加 failedAt / reason（queue.js toFailed）
+      const enq = (people, uids, source) => uids.forEach((u) => queueItems.push({ uid: u, label: people[u].label, source, addedAt: people[u].at }));
+      const fail = (people, uids, source) => uids.forEach((u) => queueFailed.push({ uid: u, label: people[u].label, source,
+        addedAt: people[u].at - 3600000, failedAt: people[u].at, reason: '模拟：拉黑接口返回失败' }));
 
-      // 1) 运行中（队头属于它），超过 200 人需要分页，带平台墙提示；含空昵称与 HTML 特殊字符昵称
+      // 1) 进行中（队头属于它），超过 200 人需要分页，带平台墙提示；含空昵称与 HTML 特殊字符昵称
       {
-        const id = 'follows:2000000001';
+        const id = RUN_TASK;
+        const title = '@示例博主癸 的关注';
         const p = {};
         const queued = addPeople(p, 96, 'queued', (i) => today(9, 0) - i * 1000);
-        // 队头放第一个（运行中显示「处理中」）
-        enq(p, queued); own(id, queued);
+        enq(p, queued, title); own(id, queued);   // 队头放第一个（运行中显示「处理中」）
         addPeople(p, 70, 'done', (i) => today(14, 59) - i * 61000);
         addPeople(p, 50, 'done', (i) => daysAgo(1, 22, 30) - i * 60000);
         addPeople(p, 3, 'already', (i) => today(10, 0) - i * 60000);
         addPeople(p, 5, 'skipped', (i) => today(10, 30) - i * 60000);
+        addPeople(p, 2, 'gone', (i) => today(10, 45) - i * 60000);   // 账号不存在 / 已注销（main 合入）
         const f = addPeople(p, 1, 'failed', () => today(11, 0));
-        own(id, f); f.forEach((u) => queueFailed.push({ uid: u, label: p[u].label, failedAt: p[u].at }));
+        own(id, f); fail(p, f, title);
         // 特殊昵称：放在最近，第一页就能看到（内联脚本里不能直接写闭合 script 标签，拆开拼）
-        const odd = addPeople(p, 3, 'done', (i) => today(15, 0) + i, (i) => ['', '<script>alert("xss")<' + '/script>', 'Tom & "Jerry" <b>粗体</b> \' 引号'][i]);
-        void odd;
-        tasks.push({ id, kind: 'follows', title: '@示例博主丁 的关注', targetUid: '2000000001', targetName: '示例博主丁', postId: null,
+        addPeople(p, 3, 'done', (i) => today(15, 0) + i, (i) => ['', '<script>alert("xss")<' + '/script>', 'Tom & "Jerry" <b>粗体</b> \' 引号'][i]);
+        tasks.push({ id, kind: 'follows', title, targetUid: '2000000001', targetName: '示例博主癸', postId: null,
           totalCount: 2840, fetchedCount: 232, excludedWhitelist: 4, excludedBlocked: 0,
           createdAt: daysAgo(1, 14, 2), updatedAt: now - 1000 });
         peopleByTask[id] = p;
@@ -80,11 +132,12 @@
       // 2) 点赞类，排队中，带平台墙；含 2 个「已在其他任务」
       {
         const id = 'likers:Qrs2DefGh';
+        const title = '@示例博主己 的一条微博';
         const p = {};
         const queued = addPeople(p, 40, 'queued', (i) => today(12, 0) - i * 1000);
-        enq(p, queued); own(id, queued);
+        enq(p, queued, title); own(id, queued);
         addPeople(p, 2, 'dup', () => today(12, 0));
-        tasks.push({ id, kind: 'likers', title: '@示例博主戊 的一条微博', targetUid: '2000000002', targetName: '示例博主戊', postId: 'Qrs2DefGh',
+        tasks.push({ id, kind: 'likers', title, targetUid: '2000000002', targetName: '示例博主己', postId: 'Qrs2DefGh',
           totalCount: 391, fetchedCount: 200, excludedWhitelist: 1, excludedBlocked: 3,
           createdAt: today(12, 0), updatedAt: today(12, 0) });
         peopleByTask[id] = p;
@@ -96,43 +149,45 @@
         addPeople(p, 188, 'done', (i) => daysAgo(2, 20, 0) - i * 60000);
         addPeople(p, 3, 'already', () => daysAgo(2, 19, 0));
         addPeople(p, 1, 'skipped', () => daysAgo(2, 19, 0));
-        tasks.push({ id, kind: 'follows', title: '@示例博主乙 的关注', targetUid: '2000000003', targetName: '示例博主乙', postId: null,
+        addPeople(p, 1, 'gone', () => daysAgo(2, 19, 30));
+        tasks.push({ id, kind: 'follows', title: '@示例很长的长昵称们 的关注', targetUid: '2000000003', targetName: '示例很长的长昵称们', postId: null,
           totalCount: 192, fetchedCount: 192, excludedWhitelist: 0, excludedBlocked: 0,
           createdAt: daysAgo(3, 9, 0), updatedAt: daysAgo(2, 20, 0) });
         peopleByTask[id] = p;
       }
-      // 4) 有失败（无待拉）
+      // 4) 有 4 人失败（无待拉）：都在队列失败列表里、owner 指向本任务（可补拉 4）
       {
         const id = 'follows:2000000004';
+        const title = 'UID 2000000004 的关注';
         const p = {};
         addPeople(p, 30, 'done', (i) => today(8, 0) - i * 60000);
-        const f = addPeople(p, 2, 'failed', () => today(8, 10));
-        own(id, f); f.forEach((u) => queueFailed.push({ uid: u, label: p[u].label, failedAt: p[u].at }));
-        tasks.push({ id, kind: 'follows', title: 'UID 2000000004 的关注', targetUid: '2000000004', targetName: '', postId: null,
-          totalCount: null, fetchedCount: 32, excludedWhitelist: 0, excludedBlocked: 0,
+        const f = addPeople(p, 4, 'failed', (i) => today(8, 10) + i * 1000);
+        own(id, f); fail(p, f, title);
+        tasks.push({ id, kind: 'follows', title, targetUid: '2000000004', targetName: '', postId: null,
+          totalCount: null, fetchedCount: 34, excludedWhitelist: 0, excludedBlocked: 0,
           createdAt: today(7, 0), updatedAt: today(8, 10) });
         peopleByTask[id] = p;
       }
-      // 5) 待核对：记录为 queued，但已不在队列里
+      // 5) 待核对：记录为 queued，但已不在队列里（可补拉 2）
       {
         const id = 'follows:2000000005';
         const p = {};
         addPeople(p, 12, 'done', (i) => daysAgo(1, 9, 0) - i * 60000);
         const q = addPeople(p, 2, 'queued', () => daysAgo(1, 9, 5));
         own(id, q);
-        tasks.push({ id, kind: 'follows', title: '@示例博主辛 的关注', targetUid: '2000000005', targetName: '示例博主辛', postId: null,
+        tasks.push({ id, kind: 'follows', title: '@示例博主壬 的关注', targetUid: '2000000005', targetName: '示例博主壬', postId: null,
           totalCount: 14, fetchedCount: 14, excludedWhitelist: 0, excludedBlocked: 0,
           createdAt: daysAgo(1, 8, 0), updatedAt: daysAgo(1, 9, 5) });
         peopleByTask[id] = p;
       }
-      // 6) 已清空
+      // 6) 拉了 61 人后被清空 120 人：可拉 181、进度 34%、可补拉 120（#resume 默认选中它）
       {
-        const id = 'likers:Qrs1DefGh';
+        const id = RESUME_TASK;
         const p = {};
-        addPeople(p, 20, 'done', (i) => daysAgo(4, 10, 0) - i * 60000);
-        addPeople(p, 33, 'cleared', () => daysAgo(4, 10, 30));
-        tasks.push({ id, kind: 'likers', title: '@某博主 的一条微博', targetUid: '2000000006', targetName: '某博主', postId: 'Qrs1DefGh',
-          totalCount: 53, fetchedCount: 53, excludedWhitelist: 0, excludedBlocked: 0,
+        addPeople(p, 61, 'done', (i) => daysAgo(4, 10, 0) - i * 60000);
+        addPeople(p, 120, 'cleared', () => daysAgo(4, 10, 30));
+        tasks.push({ id, kind: 'follows', title: '@某博主 的关注', targetUid: '2000000006', targetName: '某博主', postId: null,
+          totalCount: 181, fetchedCount: 181, excludedWhitelist: 0, excludedBlocked: 0,
           createdAt: daysAgo(4, 9, 0), updatedAt: daysAgo(4, 10, 30) });
         peopleByTask[id] = p;
       }
@@ -149,45 +204,99 @@
       // 队列里有 5 个不属于任何任务的人（看板上线前入队）
       for (let i = 0; i < 5; i++) queueItems.push({ uid: nextUid(), label: '旧队列' + i, source: '旧', addedAt: daysAgo(6, 9, 0) });
 
+      // retry：失败太多暂停、30 分钟后第 2 次自动重试（queue.js makePause：autoRetries 1 → 第 2 档 30 分钟）
+      const pause = scene === 'retry' ? { code: 'fails', at: now, retryAt: now + 30 * 60000 }
+        : status === 'paused' ? { code: 'trial', at: now } : null;
       const queue = {
         items: queueItems, status,
-        pause: status === 'paused' ? { code: 'trial', at: now } : null,
-        counts: { done: 0, already: 0, failed: 0, skipped: 0 }, failed: queueFailed, consecutiveFail: 0,
-        trial: { sent: 0, passed: true },
+        pause,
+        counts: { done: 1290, already: 41, failed: queueFailed.length + 3, skipped: 57, gone: 3 },
+        failed: queueFailed, consecutiveFail: 0,
+        trial: status === 'paused' && scene !== 'retry' ? { sent: 300, passed: false } : { sent: 812, passed: true },
+        ...mainFields(),
+        autoRetries: scene === 'retry' ? 1 : 0,
+        autoLog: scene === 'retry' ? [now - 40 * 60000] : [],
+        lastError: scene === 'retry' ? { uid: queueFailed[0].uid, message: '模拟：拉黑接口返回失败', at: now } : null,
+        batch: { total: queueItems.length + 80 },   // 本批已处理 80 人（队列小条进度环的分母，看板不读）
       };
-      const out = { [`wb_queue_${ME}`]: queue, [`wb_tasks_${ME}`]: { tasks, owner } };
+      const out = { [`wb_queue_${ME}`]: queue, [`wb_tasks_${ME}`]: { tasks, owner, today: todayOf(peopleByTask) } };
       for (const t of tasks) out[`wb_task_${ME}_${t.id}`] = { people: peopleByTask[t.id] };
+      out[`wb_sweeps_${ME}`] = buildSweeps();
       return out;
+    }
+
+    // 续抓记录：sweeplog.sanitizeRecord 清洗后、再经 markSources 标了 4 个 done、1 个 error 的样子。
+    // 键 = targetUid（纯数字）；createdAt / updatedAt 为数字；来源 { key, kind, mid, mblogid, likes, status, fails }。
+    function buildSweeps() {
+      const likers = [
+        ['5100000000000001', 'Px0AbCdE1', 812, 'done', 0],
+        ['5100000000000002', 'Px0AbCdE2', 640, 'done', 0],
+        ['5100000000000003', 'Px0AbCdE3', 377, 'done', 0],
+        ['5100000000000004', 'Px0AbCdE4', 205, 'pending', 1],
+        ['5100000000000005', 'Px0AbCdE5', 168, 'pending', 0],
+        ['5100000000000006', 'Px0AbCdE6', 96, 'pending', 0],
+        ['5100000000000007', 'Px0AbCdE7', 41, 'pending', 0],
+        ['5100000000000008', 'Px0AbCdE8', 12, 'pending', 0],
+      ];
+      const sources = [{ key: 'follows', kind: 'follows', mid: null, mblogid: null, likes: null, status: 'done', fails: 0 }];
+      for (const [mid, mblogid, likes, status, fails] of likers) {
+        sources.push({ key: 'likers:' + mid, kind: 'likers', mid, mblogid, likes, status, fails });
+      }
+      return {
+        [SWEEP_TARGET]: { v: 1, targetUid: SWEEP_TARGET, targetName: '示例博主子', friendsCount: 1830,
+          paths: ['/u/' + SWEEP_TARGET], createdAt: now - 40 * 60000, updatedAt: now, sources },
+      };
     }
 
     function buildAccount2() {
       const id = 'follows:3000000001';
+      const title = '@第二个账号的目标 的关注';
       const p = {};
       const queued = addPeople(p, 8, 'queued', (i) => today(6, 0) - i * 1000);
       const owner = {};
       queued.forEach((u) => { owner[u] = id; });
       return {
-        [`wb_queue_${ME2}`]: { items: queued.map((u) => ({ uid: u, label: p[u].label })), status: 'paused',
-          pause: { code: 'ratelimited', at: now }, counts: {}, failed: [], consecutiveFail: 0, trial: { sent: 0, passed: true } },
-        [`wb_tasks_${ME2}`]: { tasks: [{ id, kind: 'follows', title: '@第二个账号的目标 的关注', targetUid: '3000000001',
-          createdAt: today(5, 0), updatedAt: today(6, 0), totalCount: 8, fetchedCount: 8 }], owner },
+        [`wb_queue_${ME2}`]: { items: queued.map((u) => ({ uid: u, label: p[u].label, source: title, addedAt: p[u].at })), status: 'paused',
+          pause: { code: 'ratelimited', at: now, retryAt: now + 10 * 60000 },   // 待自动重试（第 1/3 次）
+          counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 }, failed: [], consecutiveFail: 0,
+          trial: { sent: 0, passed: false }, ...mainFields(), lastError: null, batch: { total: 8 } },
+        [`wb_tasks_${ME2}`]: { tasks: [{ id, kind: 'follows', title, targetUid: '3000000001', targetName: '第二个账号的目标', postId: null,
+          createdAt: today(5, 0), updatedAt: today(6, 0), totalCount: 8, fetchedCount: 8, excludedWhitelist: 0, excludedBlocked: 0 }],
+          owner, today: { day: t0, uids: [] } },
         [`wb_task_${ME2}_${id}`]: { people: p },
       };
+    }
+
+    // ── 场景 ──
+    const NO_TICK = new Set(['empty', 'none', 'error']);
+    function parseScene(text) {
+      const parts = String(text || '').replace(/^#/, '').split(',').map((s) => s.trim()).filter(Boolean);
+      let name = parts[0] || 'live';
+      let still = parts.includes('still');
+      if (name === 'still') { name = 'live'; still = true; }
+      if (name === 'running') name = 'live';   // 旧锚点
+      return { name, ticking: !still && !NO_TICK.has(name) };
     }
 
     function scenario(name) {
       seq = 0;
       if (name === 'none') return { wb_whitelist_x: { ids: [] } };
       if (name === 'empty') {
-        return { wb_last_uid: ME, [`wb_queue_${ME}`]: { items: [], status: 'idle', pause: null, counts: {}, failed: [] },
+        return { wb_last_uid: ME, [`wb_queue_${ME}`]: { items: [], status: 'idle', pause: null,
+          counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 }, failed: [], consecutiveFail: 0,
+          trial: { sent: 0, passed: false }, ...mainFields(), lastError: null },
           [`wb_tasks_${ME}`]: { tasks: [], owner: {} } };
       }
-      const status = name === 'paused' ? 'paused' : name === 'idle' ? 'idle' : 'running';
-      return { wb_last_uid: ME, wb_whitelist_x: { ids: [] }, ...buildAccount1(status), ...buildAccount2() };
+      const status = (name === 'paused' || name === 'retry') ? 'paused' : name === 'idle' ? 'idle' : 'running';
+      return { wb_last_uid: ME, wb_whitelist_x: { ids: [] }, ...buildAccount1(status, name), ...buildAccount2() };
     }
 
+    // ── 桩存储 ──
     let store = {};
     let failReads = false;
+    let sendErr = false;
+    let ticking = false;
+    let tickNo = 0;
     const listeners = [];
     const clone = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
 
@@ -195,8 +304,187 @@
       if (keys == null) return clone(store);
       const list = typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
       const out = {};
-      for (const k of list) if (Object.prototype.hasOwnProperty.call(store, k)) out[k] = clone(store[k]);
+      for (const k of list) if (hasOwn(store, k)) out[k] = clone(store[k]);
       return out;
+    }
+
+    // 写桩存储并按 chrome.storage.onChanged 的形状通知：{ key: { oldValue, newValue } }，area 'local'。
+    // patch 里值为 undefined 表示删除（chrome 此时不带 newValue）
+    function commit(patch) {
+      const changes = {};
+      for (const k of Object.keys(patch)) {
+        const c = {};
+        if (hasOwn(store, k)) c.oldValue = clone(store[k]);
+        if (patch[k] === undefined) delete store[k];
+        else { store[k] = clone(patch[k]); c.newValue = clone(patch[k]); }
+        changes[k] = c;
+      }
+      for (const fn of listeners) fn(changes, 'local');
+    }
+
+    const keysOf = (uid) => ({ qk: `wb_queue_${uid}`, ik: `wb_tasks_${uid}`, sk: `wb_sweeps_${uid}`, pk: (id) => `wb_task_${uid}_${id}` });
+    const touch = (idx, taskId, t) => { for (const m of idx.tasks) if (m.id === taskId) m.updatedAt = t; };
+    // queue.js bumpBatch：加人之前 items 为空则重置为本次加入数，否则累加
+    const bumpBatch = (q, wasEmpty, added) => { q.batch = { total: (!wasEmpty && q.batch ? q.batch.total : 0) + added }; };
+
+    // ── 走格：队头出结果（queue.js applyResult + tasklog recordReport / recordToday 的简化版）──
+    function step(uid) {
+      const K = keysOf(uid);
+      const q = clone(store[K.qk]), idx = clone(store[K.ik]);
+      if (!q || !idx || !Array.isArray(q.items)) return;
+      const t = Date.now();
+      if (!q.items.length) { if (q.status !== 'paused') refill(uid, q, idx, t); return; }
+      if (q.status !== 'running') return;
+      const h = q.items.shift();
+      const bad = (++tickNo) % FAIL_EVERY === 0;
+      q.trial.sent++;
+      if (bad) {
+        const reason = '模拟：拉黑接口返回失败';
+        q.failed.push({ uid: h.uid, label: h.label, source: h.source, addedAt: h.addedAt, failedAt: t, reason });
+        q.counts.failed++; q.consecutiveFail++;
+        q.lastError = { uid: h.uid, message: reason, at: t };
+      } else {
+        q.counts.done++; q.consecutiveFail = 0; q.lastError = null;
+        const day = dayStart(t);
+        if (!idx.today || idx.today.day !== day) idx.today = { day, uids: [] };
+        if (!idx.today.uids.includes(h.uid)) idx.today.uids.push(h.uid);
+      }
+      if (!q.items.length) q.status = 'idle';
+      const patch = { [K.qk]: q, [K.ik]: idx };
+      const taskId = idx.owner && hasOwn(idx.owner, h.uid) ? idx.owner[h.uid] : null;   // 不属于任何任务的人只动队列与 today
+      if (taskId && hasOwn(store, K.pk(taskId))) {
+        const rec = clone(store[K.pk(taskId)]);
+        const cur = rec.people[h.uid] || {};
+        rec.people[h.uid] = { label: cur.label || h.label || '', status: bad ? 'failed' : 'done', at: t };
+        if (!bad) delete idx.owner[h.uid];   // owner 只登记 queued / failed
+        touch(idx, taskId, t);
+        patch[K.pk(taskId)] = rec;
+      }
+      commit(patch);
+    }
+
+    // 队列走空：给「进行中」那个任务补 REFILL 个新人，重新开跑
+    function refill(uid, q, idx, t) {
+      const meta = idx.tasks.find((m) => m.id === RUN_TASK) || idx.tasks[0];
+      if (!meta) return;
+      const K = keysOf(uid);
+      const rec = clone(store[K.pk(meta.id)]) || { people: {} };
+      const wasEmpty = !q.items.length;
+      for (let i = 0; i < REFILL; i++) {
+        const u = nextUid();
+        const label = nameOf(seq);
+        rec.people[u] = { label, status: 'queued', at: t };
+        idx.owner[u] = meta.id;
+        q.items.push({ uid: u, label, source: meta.title, addedAt: t });
+      }
+      bumpBatch(q, wasEmpty, REFILL);
+      if (q.status === 'idle') q.status = 'running';
+      touch(idx, meta.id, t);
+      commit({ [K.qk]: q, [K.ik]: idx, [K.pk(meta.id)]: rec });
+    }
+
+    // ── 后台 wb-dash 的桩（规则照 background.js / queue.js / tasklog.js）──
+    function dash(msg) {
+      const uid = String(msg.myUid == null ? '' : msg.myUid).trim();
+      const K = keysOf(uid);
+      const q = clone(store[K.qk]), idx = clone(store[K.ik]);
+      const t = Date.now();
+      switch (msg.op) {
+        case 'pause': {
+          if (!q) return { error: '没有队列' };
+          if (q.status !== 'paused') { q.status = 'paused'; q.pause = { code: 'user', at: t }; commit({ [K.qk]: q }); }
+          else if (q.pause && Number.isFinite(q.pause.retryAt)) {   // queue.js pauseQueue：用户点暂停 = 停止自动重试
+            const { retryAt, ...rest } = q.pause;
+            q.pause = { ...rest, held: true };
+            commit({ [K.qk]: q });
+          }
+          return { state: q };
+        }
+        case 'resume': {
+          if (!q) return { error: '没有队列' };
+          if (q.status === 'paused') {
+            if (q.pause && q.pause.code === 'trial') q.trial.passed = true;
+            if (q.pause && q.pause.code === 'gone') q.goneOk = true;
+            q.pause = null; q.consecutiveFail = 0;
+            q.autoRetries = 0; q.autoLog = []; q.recent = []; q.recentReq = [];
+            q.status = q.items.length ? 'running' : 'idle';
+            commit({ [K.qk]: q });
+          }
+          return { state: q };
+        }
+        case 'requeueFailed': {
+          if (!q) return { error: '没有队列' };
+          if (!q.failed.length) return { state: q };
+          const wasEmpty = !q.items.length;
+          const inQ = new Set(q.items.map((i) => i.uid));
+          const back = [];
+          for (const f of q.failed) {
+            if (inQ.has(f.uid)) continue;
+            inQ.add(f.uid);
+            q.items.push({ uid: f.uid, label: f.label, source: f.source, addedAt: t });
+            back.push(f.uid);
+          }
+          q.failed = [];
+          bumpBatch(q, wasEmpty, back.length);
+          if (q.status === 'idle' && q.items.length) q.status = 'running';
+          const patch = { [K.qk]: q };
+          if (idx) {
+            for (const u of back) {   // tasklog.recordRequeue：failed → queued，owner 保留
+              const taskId = hasOwn(idx.owner, u) ? idx.owner[u] : null;
+              if (!taskId) continue;
+              const pk = K.pk(taskId);
+              const rec = patch[pk] || clone(store[pk]);
+              if (!rec || !rec.people[u] || rec.people[u].status !== 'failed') continue;
+              rec.people[u] = { ...rec.people[u], status: 'queued', at: t };
+              patch[pk] = rec;
+              touch(idx, taskId, t);
+            }
+            patch[K.ik] = idx;
+          }
+          commit(patch);
+          return { state: q };
+        }
+        case 'resumeTask': {
+          // 后台 resumeTaskFromDash：只认 taskId，名单取自任务记录（failed / cleared / 记为 queued 但不在队列里）
+          const taskId = msg.taskId;
+          if (typeof taskId !== 'string' || !taskId) return { error: '任务 id 为空' };
+          if (!q || !idx) return { error: '读取队列失败：无状态' };
+          const meta = idx.tasks.find((m) => m.id === taskId);
+          if (!meta) return { error: '任务不存在或已被移除' };
+          const rec = clone(store[K.pk(taskId)]) || { people: {} };
+          const inQ = new Set(q.items.map((i) => i.uid));
+          const entries = Object.keys(rec.people).filter((u) => {
+            const s = rec.people[u] && rec.people[u].status;
+            return s === 'failed' || s === 'cleared' || (s === 'queued' && !inQ.has(u));
+          });
+          if (!entries.length) return { added: 0, dupes: 0, status: q.status };
+          const wasEmpty = !q.items.length;
+          const taken = new Set(entries);
+          for (const u of entries) {
+            const label = rec.people[u].label || '';
+            q.items.push({ uid: u, label, source: meta.title, addedAt: t });
+            rec.people[u] = { label, status: 'queued', at: t };
+            idx.owner[u] = taskId;
+          }
+          q.failed = q.failed.filter((f) => !taken.has(f.uid));   // 入队把这些人从失败列表收回
+          bumpBatch(q, wasEmpty, entries.length);
+          if (q.status === 'idle') q.status = 'running';          // 入队不解除暂停
+          touch(idx, taskId, t);
+          commit({ [K.qk]: q, [K.ik]: idx, [K.pk(taskId)]: rec });
+          return { added: entries.length, dupes: 0, status: q.status };
+        }
+        case 'dismissSweep': {
+          const target = String(msg.targetUid == null ? '' : msg.targetUid).trim();
+          if (!/^\d+$/.test(target)) return { error: 'targetUid 无效' };
+          const m = clone(store[K.sk]);
+          if (m && hasOwn(m, target)) { delete m[target]; commit({ [K.sk]: m }); }
+          return { ok: true };
+        }
+        case 'removeTask':
+          return { removed: false, reason: '预览页不执行移除（示意）' };
+        default:
+          return { error: `看板不允许的操作：${msg.op}` };
+      }
     }
 
     window.chrome = {
@@ -204,11 +492,12 @@
         id: 'preview',
         lastError: undefined,
         getURL: (p) => p,
-        // 只打印，不改数据：看板的写操作都应经这里交给后台
         sendMessage: (msg, cb) => {
           console.log('[预览] chrome.runtime.sendMessage', JSON.stringify(msg));
-          if (typeof cb === 'function') setTimeout(() => cb(msg && msg.op === 'removeTask'
-            ? { removed: false, reason: '预览页不执行移除（示意）' } : { ok: true }), 50);
+          let reply = {};
+          if (sendErr) reply = { error: '模拟失败' };
+          else if (msg && msg.type === 'wb-dash') reply = dash(msg);
+          if (typeof cb === 'function') setTimeout(() => cb(reply), REPLY_MS);
         },
       },
       storage: {
@@ -226,34 +515,73 @@
       },
     };
 
+    // #resume：等任务列表画出来后点一下目标任务（等同用户点左侧列表）
+    function selectTask(id) {
+      let tries = 0;
+      const timer = setInterval(() => {
+        const node = [...document.querySelectorAll('.litem')].find((n) => n.dataset.id === id);
+        if (node) { clearInterval(timer); node.click(); }
+        else if (++tries > 50) clearInterval(timer);
+      }, 100);
+    }
+
+    function showTicking() {
+      const s = document.getElementById('preview-tick');
+      if (s) s.textContent = ticking ? '走格：开' : '走格：关';
+    }
+
+    function apply(sc) {
+      failReads = sc.name === 'error';
+      sendErr = sc.name === 'senderr';
+      ticking = sc.ticking;
+      tickNo = 0;
+      store = scenario(sc.name === 'error' ? 'live' : sc.name);
+    }
+
     window.__preview = {
-      load(name) {
+      load(text) {
+        const sc = parseScene(text);
         const old = store;
-        failReads = name === 'error';
-        store = scenario(name === 'error' ? 'running' : name);
+        apply(sc);
         const changes = {};
         for (const k of new Set([...Object.keys(old), ...Object.keys(store)])) changes[k] = { oldValue: old[k], newValue: store[k] };
         listeners.forEach((fn) => fn(changes, 'local'));
+        if (sc.name === 'resume') selectTask(RESUME_TASK);
+        if (window.history && history.replaceState) history.replaceState(null, '', '#' + text);
+        showTicking();
       },
+      toggleTick() { ticking = !ticking; showTicking(); },
+      _store: () => store,          // 仅供 Node 里核对桩数据
+      _step: () => step(ME),
     };
-    const initial = (location.hash || '#running').slice(1);
-    failReads = initial === 'error';
-    store = scenario(initial === 'error' ? 'running' : initial);
+
+    const initial = parseScene(location.hash);
+    apply(initial);
+    setInterval(() => { if (ticking) step(ME); }, TICK_MS);
+    const onReady = () => { showTicking(); if (initial.name === 'resume') selectTask(RESUME_TASK); };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onReady);
+    else onReady();
   })();
   </script>
 </head>
 <body>
   <div id="app" class="app"></div>
   <div id="preview-ctl">预览场景：
-    <button onclick="__preview.load('running')">运行中</button>
+    <button onclick="__preview.load('live')">运行中 · 走格</button>
+    <button onclick="__preview.load('still')">运行中 · 静止</button>
     <button onclick="__preview.load('paused')">已暂停</button>
+    <button onclick="__preview.load('retry')">待自动重试</button>
     <button onclick="__preview.load('idle')">空闲</button>
     <button onclick="__preview.load('empty')">无任务</button>
     <button onclick="__preview.load('none')">无账号</button>
     <button onclick="__preview.load('error')">读取失败</button>
+    <button onclick="__preview.load('resume')">可补拉</button>
+    <button onclick="__preview.load('senderr')">发送失败</button>
+    <button onclick="__preview.toggleTick()"><span id="preview-tick">走格：开</span></button>
   </div>
   <script src="../../core.js"></script>
   <script src="../../dashview.js"></script>
+  <script src="../../dashstage.js"></script>
   <script src="../../dashboard.js"></script>
 </body>
 </html>

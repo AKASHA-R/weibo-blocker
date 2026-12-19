@@ -58,7 +58,7 @@
 
   // 浅层逐级拷贝：Item / FailedItem 本身视为不可变（从不原地修改），只拷贝容器
   function clone(state) {
-    return {
+    const s = {
       ...state,
       items: state.items.slice(),
       pause: state.pause ? { ...state.pause } : null,
@@ -66,6 +66,16 @@
       failed: state.failed.slice(),
       trial: { ...state.trial },
     };
+    if (state.batch) s.batch = { ...state.batch };
+    return s;
+  }
+
+  // 本批总数（队列小条进度环的分母，spec 2026-12-19-dashboard-v2-and-resume §5.3）：可选字段 batch: { total }，
+  // 缺省等同 0。加人之前队列为空 → 从本次加入数重新计；非空 → 在旧值上累加。只算真正加入 items 的人。
+  function bumpBatch(s, wasEmpty, added) {
+    if (added <= 0) return;
+    const prev = (!wasEmpty && s.batch) ? s.batch.total : 0;
+    s.batch = { total: prev + added };
   }
 
   function head(state) {
@@ -74,6 +84,7 @@
 
   function enqueue(state, entries, source, now) {
     const s = clone(state);
+    const wasEmpty = s.items.length === 0;
     const inQueue = new Set(s.items.map((i) => i.uid));
     const taken = new Set();
     let added = 0, dupes = 0;
@@ -88,6 +99,7 @@
     }
     // 已在失败列表里的人重新入队：从失败列表收回，避免同一人同时出现在两处
     if (taken.size) s.failed = s.failed.filter((f) => !taken.has(f.uid));
+    bumpBatch(s, wasEmpty, added);
     // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
     if (s.status === 'idle' && s.items.length) {           // 新一批：各计数与窗口重新来，不带上一批的旧账
       s.status = 'running'; s.autoRetries = 0; s.recent = []; s.recentReq = []; s.goneOk = false;
@@ -246,6 +258,7 @@
     s.consecutiveFail = 0;
     s.recent = []; s.recentReq = []; s.goneOk = false;
     s.lastError = null;
+    delete s.batch;
     // 暂停只有用户点「继续」能解除：暂停中清空只清名单与计数，status/pause 原样保留，
     // 否则「清空 + 再入队」会绕过风控/连续失败/试跑暂停直接开跑
     if (s.status !== 'paused') { s.pause = null; s.status = 'idle'; }
@@ -255,14 +268,18 @@
   function requeueFailed(state, now) {
     const s = clone(state);
     if (!s.failed.length) return s;
+    const wasEmpty = s.items.length === 0;
     const inQueue = new Set(s.items.map((i) => i.uid));
+    let added = 0;
     for (const f of s.failed) {
       if (inQueue.has(f.uid)) continue;
       inQueue.add(f.uid);
       const { failedAt, reason, tries, ...item } = f;      // eslint-disable-line no-unused-vars
       s.items.push({ ...item, addedAt: now });
+      added++;
     }
     s.failed = [];
+    bumpBatch(s, wasEmpty, added);
     if (s.status === 'idle' && s.items.length) s.status = 'running';
     return s;
   }
@@ -282,13 +299,21 @@
   function reviveState(raw) {
     if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items)) return emptyState();
     const base = emptyState();
-    return {
+    const s = {
       ...base,
       ...raw,
       counts: { ...base.counts, ...(raw.counts || {}) },
       failed: Array.isArray(raw.failed) ? raw.failed : [],
       trial: { ...base.trial, ...(raw.trial || {}) },
     };
+    // 本批总数：旧数据没有 / 损坏时，非空队列补成当前剩余人数，空队列不带
+    const b = raw.batch;
+    const validBatch = b && typeof b === 'object' && typeof b.total === 'number'
+      && Number.isFinite(b.total) && b.total >= 0;
+    if (validBatch) s.batch = { total: b.total };
+    else if (s.items.length) s.batch = { total: s.items.length };
+    else delete s.batch;
+    return s;
   }
 
   function createQueueService(opts) {

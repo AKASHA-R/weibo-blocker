@@ -1,6 +1,8 @@
 'use strict';
 // 看板视图：由（队列状态、任务记录、当前时间）算出顶栏数字、任务列表行、人员名单。全部纯函数，不修改入参。
-// 设计见 docs/superpowers/specs/2026-12-19-task-dashboard-design.md（进度口径与任务状态以 §10.1 为准），
+// 设计见 docs/superpowers/specs/2026-12-19-task-dashboard-design.md（任务状态以 §10.1 为准），
+// 进度口径以 docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md §5.1 为准（可拉含已清空），
+// 看板改版新增的视图函数（分段条、速度、流水、抓取未完成条）见同一文件 §5.2 / §5.5；
 // 计划见 docs/superpowers/plans/2026-12-19-task-dashboard.md「Task 3」。
 // 数据形状来自 tasklog.js（TaskMeta、people），但本文件不 require 它：看板页面只读存储、只渲染。
 (function (root) {
@@ -22,6 +24,28 @@
 
   // 任务列表排序：进行中 → 排队中 → 已暂停 → 有失败 → 有待核对 → 已清空 → 可见部分已拉完
   const STATE_ORDER = { running: 0, waiting: 1, paused: 2, failed: 3, unverified: 4, cleared: 5, done: 6 };
+
+  // 进度环色调（spec 2026-12-19-dashboard-v2 §5.2 第 4 条）：失败红；已清空 / 待核对 / 已暂停琥珀；其余蓝
+  const STATE_TONE = { failed: 'red', cleared: 'amber', unverified: 'amber', paused: 'amber' };
+
+  // 分段条：顺序与文案固定（spec §5.2 第 5 条）
+  const SEGMENTS = [
+    ['blocked', '已拉黑'], ['pending', '待拉'], ['failed', '失败'], ['unverified', '待核对'],
+    ['cleared', '已清空未拉'], ['skipped', '跳过'], ['dup', '已在其他任务'],
+  ];
+
+  // 实时流水 / 速度只看这几种结果；速度只算拉黑成功的两种。
+  // gone（账号不存在，2026-12-19 合入 main）照 main 的口径算「跳过」的一种：进流水，主视觉不发粒子（dashstage 只认 done/already/failed）
+  const EVENT_STATUS = new Set(['done', 'already', 'failed', 'skipped', 'gone']);
+  const SKIPPED_STATUS = new Set(['skipped', 'gone']);   // 跳过 = 我关注的 + 账号不存在（同 _taskRow 的 skipped、_matches 的「跳过」筛选）
+  const BLOCKED_STATUS = new Set(['done', 'already']);
+  const FEED_LIMIT = 8;
+  const RATE_MINUTES = 30;
+  const RATE_MINUTES_MAX = 1440;
+  const MINUTE_MS = 60000;
+
+  // 续抓记录过期时间：与 sweeplog.js 的 SWEEP_TTL_MS 一致（7 天），两处要一起改
+  const SWEEP_TTL_MS = 7 * 86400000;
 
   const PERSON_STATUS_TEXT = {
     done: '已拉黑',
@@ -115,6 +139,32 @@
     return st;
   }
 
+  // 正数原样，其余（缺失、0、负数、非数字、Infinity）为 0
+  function _posNum(x) {
+    const n = Number(x);
+    return (Number.isFinite(n) && n > 0) ? n : 0;
+  }
+
+  // 百分比：分子为 0 才是 0%、分子到顶才是 100%，中间值钳到 1–99——还有人没拉完不显示 100%，拉过人不显示 0%
+  // （审查修正：裸 Math.round 会让 199/200 读成「已完成」）。调用方保证 den > 0
+  function _pct(num, den) {
+    if (num <= 0) return 0;
+    if (num >= den) return 100;
+    return Math.min(99, Math.max(1, Math.round(num / den * 100)));
+  }
+
+  function _nowOf(now) {
+    return (now != null && Number.isFinite(Number(now))) ? Number(now) : Date.now();
+  }
+
+  // 逐个任务、逐个人遍历 peopleByTask（存储读来的，任何一层坏数据都跳过不抛错）
+  function _eachPerson(peopleByTask, fn) {
+    if (!peopleByTask || typeof peopleByTask !== 'object') return;
+    for (const taskId of Object.keys(peopleByTask)) {
+      for (const [uid, rec] of _peopleEntries(peopleByTask[taskId])) fn(taskId, uid, rec);
+    }
+  }
+
   function _isNum(x) {
     if (x == null || x === '') return false;
     return Number.isFinite(Number(x));
@@ -143,8 +193,12 @@
       // 未知状态：不计入任何一类（宁可少算，也不把来路不明的人算进分母）
     }
     const blocked = c.done + c.already;
-    // 可拉 = queued(含待核对) + done + already + failed；skipped/cleared/dup 不进分母（spec §10.1）
-    const reachable = c.pending + c.unverified + blocked + c.failed;
+    // 可拉 = queued(含待核对) + done + already + failed + cleared；skipped/dup 不进分母。
+    // cleared 进分母：被清空的人能一键补拉，属于「没拉完」（spec 2026-12-19-dashboard-v2-and-resume-design.md §5.1，取代旧 §10.1）
+    const reachable = c.pending + c.unverified + blocked + c.failed + c.cleared;
+    // 可补拉（「继续这个任务」放回队列的人）= 失败 + 已清空 + 待核对，与 tasklog.resumeCandidates 同一判据
+    const resumable = c.failed + c.cleared + c.unverified;
+    const percent = reachable > 0 ? _pct(blocked, reachable) : 0;
 
     // 待核对的人没确定处理完：不能落到「可见部分已拉完」（spec §2「全部处理完」才写；反目标 2）
     let state, stateText;
@@ -167,7 +221,8 @@
       title: meta.title || meta.id || '',
       kindLabel: hasOwn(KIND_LABEL, meta.kind) ? KIND_LABEL[meta.kind] : '',
       state, stateText,
-      blocked, reachable,
+      tone: hasOwn(STATE_TONE, state) ? STATE_TONE[state] : 'blue',
+      blocked, reachable, percent, resumable,
       pending: c.pending, unverified: c.unverified, failed: c.failed,
       skipped: c.skipped + c.gone, cleared: c.cleared, dup: c.dup,   // 跳过 = 我关注的 + 账号不存在
       wallText: _wallText(meta),
@@ -193,7 +248,8 @@
     const peopleOf = (id) => (hasOwn(byTask, id) ? byTask[id] : null);
 
     // 今天已拉黑的人数：索引里各任务人员中 done/already 且 at 落在 [本地零点, 次日零点)，按 uid 去重
-    const t0 = todayStart(Number.isFinite(Number(now)) && now != null ? Number(now) : Date.now());
+    const nowMs = _nowOf(now);
+    const t0 = todayStart(nowMs);
     const t1 = _tomorrowStart(t0);
     const today = new Set();
     // 队列里有、但没有任何任务记为待拉的人（看板上线前入队的残留、记录写失败等）
@@ -214,13 +270,24 @@
     const tasks = live.map((m) => _taskRow(m, peopleOf(m.id), qv));
     tasks.sort((a, b) => (STATE_ORDER[a.state] - STATE_ORDER[b.state]) || (b.updatedAt - a.updatedAt));
 
+    // 速度与今天跳过：同 todayBlocked，只算索引里的任务（已移除任务的记录不计，spec §5.2）
+    const liveByTask = Object.create(null);   // 任务 id 是外部数据，不让 __proto__ 之类的键碰原型
+    for (const m of live) liveByTask[m.id] = peopleOf(m.id);
+    const rate = rateSeries(liveByTask, nowMs);
+    const todayDone = today.size;
+    const denom = todayDone + qv.itemCount;
+
     return {
       status: qv.status,
       pauseText,
       autoRetryPending: qv.status === 'paused' && core.queueRetryPending(qv.pause),   // 看板据此显示「停止自动重试」
       remaining: qv.itemCount,
       untracked,
-      todayBlocked: today.size,
+      todayBlocked: todayDone,
+      // 今天的进度：已拉 ÷（已拉 + 队列剩余）；今天没拉且队列空时没有可说的进度 → null
+      todayPercent: denom > 0 ? _pct(todayDone, denom) : null,
+      todaySkipped: todaySkipped(liveByTask, nowMs),
+      rateNow: rate[rate.length - 1],
       etaText: qv.status === 'running' ? formatEta(qv.itemCount) : '',   // 每秒 1 个
       failedTotal: qv.failedCount,
       // 传给 personRows 的 headUid：只有队列在跑时队头才是「处理中」，暂停/空闲为 null
@@ -270,7 +337,117 @@
     return out;
   }
 
-  const api = { todayStart, formatCount, formatEta, summarize, personRows, filterCounts, PERSON_STATUS_TEXT };
+  // ── 看板改版（spec 2026-12-19-dashboard-v2-and-resume-design.md §5.2 / §5.5）──
+
+  // 分段条：row 为 summarize(...).tasks 的一行；人数为 0（或坏值）的段不返回
+  function segments(row) {
+    const r = (row && typeof row === 'object') ? row : {};
+    const out = [];
+    for (const [key, label] of SEGMENTS) {
+      const count = Number(r[key]);
+      if (Number.isFinite(count) && count > 0) out.push({ key, label, count });
+    }
+    return out;
+  }
+
+  // 最近 minutes 分钟每分钟拉黑成功（done/already）的人数，最旧在前。
+  // 第 i 格 = at 落在 [now - (minutes - i) 分钟, now - (minutes - i - 1) 分钟) 的人；at 缺失 / 非正数 / 不早于 now 的不计。
+  // 同一 uid 出现在多个任务里只算一次（取最晚的那条）。只读记录里的 status，不需要队列。
+  function rateSeries(peopleByTask, now, minutes) {
+    const m = Math.trunc(Number(minutes));
+    const len = (m >= 1 && m <= RATE_MINUTES_MAX) ? m : RATE_MINUTES;   // 非有限数 / 越界 → 30
+    const t = _nowOf(now);
+    const start = t - len * MINUTE_MS;
+    const latest = new Map();
+    _eachPerson(peopleByTask, (taskId, uid, rec) => {
+      if (!BLOCKED_STATUS.has(rec.status)) return;
+      const at = _posNum(rec.at);
+      if (!(at >= start && at < t)) return;
+      if (!(latest.get(uid) >= at)) latest.set(uid, at);
+    });
+    const out = new Array(len).fill(0);
+    for (const at of latest.values()) out[Math.floor((at - start) / MINUTE_MS)]++;
+    return out;
+  }
+
+  // 实时流水：最近的 done/already/failed/skipped/gone（at > 0），按 at 降序、同 at 保持遍历顺序，截到 limit 条。
+  // now 为有限数时排除 at > now 的记录（时钟回拨等造成的未来时间不能进流水：主视觉按见过的最大 at 判「新结果」，
+  // 一条未来时间会让之后所有真实结果都不发粒子）；at === now 保留。不给 now 时不过滤。先过滤再排序截断。
+  function recentEvents(peopleByTask, limit, now) {
+    const l = Math.trunc(Number(limit));
+    const n = (limit != null && l >= 0) ? l : FEED_LIMIT;
+    const cap = (now != null && Number.isFinite(Number(now))) ? Number(now) : Infinity;
+    const out = [];
+    _eachPerson(peopleByTask, (taskId, uid, rec) => {
+      const status = rec.status;
+      if (!EVENT_STATUS.has(status)) return;
+      const at = _posNum(rec.at);
+      if (!at || at > cap) return;
+      out.push({ uid, label: String(rec.label || ''), status, statusText: PERSON_STATUS_TEXT[status], at, taskId });
+    });
+    out.sort((a, b) => b.at - a.at);   // 稳定排序
+    return out.slice(0, n);
+  }
+
+  // 今天（本地零点起）被跳过（我关注的 / 账号不存在）的人数，按 uid 去重
+  function todaySkipped(peopleByTask, now) {
+    const t0 = todayStart(_nowOf(now));
+    const t1 = _tomorrowStart(t0);
+    const seen = new Set();
+    _eachPerson(peopleByTask, (taskId, uid, rec) => {
+      if (!SKIPPED_STATUS.has(rec.status)) return;
+      const at = _posNum(rec.at);
+      if (at >= t0 && at < t1) seen.add(uid);
+    });
+    return seen.size;
+  }
+
+  // 抓取未完成条：sweeps 为存储里 wb_sweeps_${myUid} 的原值（不可信）。
+  // 只给未过期（扫描时间 createdAt 起 7 天内，刚好 7 天还算；与 sweeplog.js 同一判据）且还有 pending 来源的目标，
+  // 按 updatedAt 降序（缺省用 createdAt）。没有 createdAt 的记录判不了是否过期，不返回。
+  // 来源只认 kind follows/likers、status pending/done；given-up 与不认识的状态不进 done/total。
+  function sweepRows(sweeps, now) {
+    if (!sweeps || typeof sweeps !== 'object' || Array.isArray(sweeps)) return [];
+    const t = _nowOf(now);
+    const rows = [];
+    for (const key of Object.keys(sweeps)) {
+      const rec = sweeps[key];
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec) || !Array.isArray(rec.sources)) continue;
+      // 判活与 sweeplog.js 一致：键是数字 uid（拼进链接）且等于归一化后的 targetUid、createdAt 是有限正数。
+      // 键对不上的记录后台与面板都当不存在，「忽略」（按 targetUid 删）也删不掉，不能显示
+      const uid = N(rec.targetUid);
+      if (!/^\d+$/.test(key) || uid !== key) continue;
+      if (typeof rec.createdAt !== 'number') continue;
+      const createdAt = _posNum(rec.createdAt);
+      if (!createdAt || t - createdAt > SWEEP_TTL_MS) continue;
+      const updatedAt = _posNum(rec.updatedAt) || createdAt;
+      let pending = 0, done = 0, fTotal = 0, fDone = 0, pTotal = 0, pDone = 0;
+      for (const s of rec.sources) {
+        if (!s || typeof s !== 'object') continue;
+        if (s.kind !== 'follows' && s.kind !== 'likers') continue;
+        if (s.status !== 'pending' && s.status !== 'done') continue;
+        const isDone = s.status === 'done';
+        if (isDone) done++; else pending++;
+        if (s.kind === 'follows') { fTotal++; if (isDone) fDone++; } else { pTotal++; if (isDone) pDone++; }
+      }
+      if (pending === 0) continue;
+      const name = typeof rec.targetName === 'string' ? rec.targetName.trim() : '';
+      rows.push({
+        targetUid: uid,
+        title: name ? `@${name} 的受众` : `UID ${uid} 的受众`,
+        done, total: done + pending,
+        followsText: fTotal === 0 ? '' : (fDone === fTotal ? '关注已抓 ✓' : '关注没抓'),
+        postsDone: pDone, postsTotal: pTotal,
+        url: `https://weibo.com/u/${uid}`,
+        updatedAt,
+      });
+    }
+    rows.sort((a, b) => b.updatedAt - a.updatedAt);
+    return rows.map(({ updatedAt, ...r }) => r);
+  }
+
+  const api = { todayStart, formatCount, formatEta, summarize, personRows, filterCounts, PERSON_STATUS_TEXT,
+    segments, rateSeries, recentEvents, todaySkipped, sweepRows };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

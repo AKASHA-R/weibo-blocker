@@ -404,6 +404,55 @@ test('clearQueue 清掉 lastError', () => {
   assert.strictEqual(Q.clearQueue(s).lastError, null);
 });
 
+// ── 2026-12-19 本批总数（小条进度环的分母，spec §5.3）──
+const total = (s) => (s.batch ? s.batch.total : 0);
+
+test('batch：emptyState 不带 batch；空队列入队时 total = 本次加入数', () => {
+  assert.strictEqual('batch' in Q.emptyState(), false);
+  const { state } = Q.enqueue(Q.emptyState(), uids(3), 's', 1);
+  assert.deepStrictEqual(state.batch, { total: 3 });
+});
+
+test('batch：非空时再入队累加，只算真正加入的人（重复的不算）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  s = Q.enqueue(s, [e('3'), e('4'), e('5')], 's', 2).state;       // 3 已在队列
+  assert.strictEqual(total(s), 5);
+});
+
+test('batch：跑空后再入队重新计数（累计 counts 不影响）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(2), 's', 1).state;
+  s = reportN(s, 2, 'ok');
+  assert.strictEqual(s.items.length, 0);
+  assert.strictEqual(s.counts.done, 2);
+  s = Q.enqueue(s, uids(4, 10), 's', 9).state;
+  assert.strictEqual(total(s), 4);
+});
+
+test('batch：失败的重新入队——队列空时重置为收回人数，非空时累加', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(2), 's', 1).state;
+  s = reportN(s, 2, 'fail');                                       // 两人进失败列表，队列空
+  const a = Q.requeueFailed({ ...s, status: 'idle', pause: null }, 5);
+  assert.strictEqual(total(a), 2);
+  let b = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  b = Q.applyResult(b, '1', 'fail', 2);                            // 剩 2 人 + 1 失败
+  assert.strictEqual(total(Q.requeueFailed(b, 3)), 4);
+});
+
+test('batch：清空后不再带 batch；不修改入参', () => {
+  const s = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  const before = JSON.stringify(s);
+  assert.strictEqual('batch' in Q.clearQueue(s), false);
+  assert.strictEqual(JSON.stringify(s), before);
+});
+
+test('batch：applyResult / pause / resume 原样带着 batch，且不与入参共用对象', () => {
+  const s = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  const n = Q.applyResult(s, '1', 'ok', 2);
+  assert.deepStrictEqual(n.batch, { total: 3 });
+  assert.notStrictEqual(n.batch, s.batch);
+  assert.deepStrictEqual(Q.resumeQueue(Q.pauseQueue(s, 'user', 3)).batch, { total: 3 });
+});
+
 // ── 2026-12-19 用户反馈「每次失败都要手动点继续」：连续失败按"人"计，不按"次"计。
 // 一个人试 3 次不行 → 自动进失败列表、队列接着跑；连续 3 个不同的人都失败才暂停。
 test('单个人连错 3 次：移入失败列表但不暂停，队列继续跑下一个人', () => {
@@ -672,4 +721,100 @@ test('防线：held 的暂停即使残留 retryAt 也不自动恢复', () => {
   const s = Q.pauseQueue(three(), 'ratelimited', 0);
   s.pause = { ...s.pause, held: true };
   assert.strictEqual(Q.autoResumeDue(s, 1e15), s);
+});
+
+// ── 2026-12-19 合入 main（auto-retry）：batch.total 在 main 新增 / 改动的状态路径上保持一致 ──
+const batchOk = (s) => !s.batch || s.batch.total >= s.items.length;
+
+test('合入 main：emptyState 带 main 的新字段（recent / recentReq / goneOk / autoRetries / autoLog / counts.gone），仍不带 batch', () => {
+  const s = Q.emptyState();
+  assert.strictEqual('batch' in s, false);
+  assert.deepStrictEqual([s.recent, s.recentReq, s.goneOk, s.autoRetries, s.autoLog, s.counts.gone], [[], [], false, 0, [], 0]);
+});
+
+test('合入 main：gone 出队不改 batch.total（算已处理），total 始终不小于剩余人数；不与入参共用对象', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(4), 's', 1).state;
+  const before = s;
+  s = Q.applyResult(s, '1', 'gone', 2, '用户不存在');
+  assert.deepStrictEqual(s.batch, { total: 4 });
+  assert.notStrictEqual(s.batch, before.batch);
+  assert.deepStrictEqual(before.batch, { total: 4 });
+  assert.strictEqual(s.items.length, 3);
+  assert.strictEqual(s.counts.gone, 1);
+  assert.ok(batchOk(s));
+});
+
+test('合入 main：gone 保险暂停（8/10）→ 继续（goneOk）全程 batch 不变；清空删掉 batch 并清 goneOk', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(12), 's', 1).state;
+  s = reportN(s, 8, 'gone');
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'gone');
+  assert.deepStrictEqual(s.batch, { total: 12 });
+  s = Q.resumeQueue(s);
+  assert.strictEqual(s.goneOk, true);
+  assert.deepStrictEqual(s.batch, { total: 12 });
+  const c = Q.clearQueue(s);
+  assert.strictEqual('batch' in c, false);
+  assert.strictEqual(c.goneOk, false);
+});
+
+test('合入 main：整体性暂停带 retryAt，autoResumeDue 到点恢复运行时 batch 与 items 原样（拷贝，不共用对象）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(5), 's', 1).state;
+  s = Q.applyResult(s, '1', 'ok', 2);
+  s = Q.pauseQueue(s, 'ratelimited', 100);
+  assert.ok(Number.isFinite(s.pause.retryAt));
+  const r = Q.autoResumeDue(s, s.pause.retryAt);
+  assert.strictEqual(r.status, 'running');
+  assert.deepStrictEqual(r.batch, { total: 5 });
+  assert.notStrictEqual(r.batch, s.batch);
+  assert.deepStrictEqual(r.items, s.items);
+  // 没到点：原样返回同一引用，batch 当然也不动
+  assert.strictEqual(Q.autoResumeDue(s, s.pause.retryAt - 1), s);
+});
+
+test('合入 main：待自动重试时用户点暂停 → held、去掉 retryAt，batch 不变；之后补人入队仍累加 batch、不解除暂停、不恢复 retryAt', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
+  s = Q.pauseQueue(s, 'fails', 10);
+  s = Q.pauseQueue(s, 'user', 11);
+  assert.strictEqual(s.pause.held, true);
+  assert.strictEqual('retryAt' in s.pause, false);
+  assert.deepStrictEqual(s.batch, { total: 3 });
+  const r = Q.enqueue(s, uids(2, 10), 's2', 12).state;
+  assert.strictEqual(r.status, 'paused');
+  assert.deepStrictEqual(r.pause, s.pause);
+  assert.deepStrictEqual(r.batch, { total: 5 });
+  assert.strictEqual(Q.autoResumeDue(r, 1e15), r);
+});
+
+test('合入 main：idle 入队开新一批时 batch 从本次加入数重新计，main 的窗口与自动重试计数同时清零', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(2), 's', 1).state;
+  s = Q.applyResult(s, '1', 'gone', 2);
+  s = Q.applyResult(s, '2', 'fail', 3);
+  assert.strictEqual(s.status, 'idle');
+  s = { ...s, autoRetries: 2 };
+  const n = Q.enqueue(s, uids(3, 20), 's', 4).state;
+  assert.strictEqual(n.status, 'running');
+  assert.deepStrictEqual(n.batch, { total: 3 });
+  assert.deepStrictEqual([n.autoRetries, n.recent, n.recentReq, n.goneOk], [0, [], [], false]);
+});
+
+test('合入 main：随机混合 ok/already/fail/transient/gone/skipped 与暂停/继续/自动恢复/补人，任何时候 batch.total 都不小于剩余人数', () => {
+  let seed = 7;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const results = ['ok', 'already', 'fail', 'transient', 'gone', 'skipped'];
+  let s = Q.enqueue(Q.emptyState(), uids(30), 's', 1).state;
+  let t = 10, next = 100;
+  for (let i = 0; i < 2000; i++) {
+    t += 1000;
+    const r = rnd();
+    if (s.status === 'running' && Q.head(s)) s = Q.applyResult(s, Q.head(s).uid, results[Math.floor(rnd() * results.length)], t, 'x');
+    else if (r < 0.3) s = Q.autoResumeDue(s, s.pause && s.pause.retryAt ? s.pause.retryAt : t);
+    else if (r < 0.5) s = Q.resumeQueue(s);
+    else if (r < 0.6) s = Q.requeueFailed(s, t);
+    else if (r < 0.7) s = Q.pauseQueue(s, 'user', t);
+    else if (r < 0.75) s = Q.clearQueue(s);
+    else { s = Q.enqueue(s, uids(5, next), 's', t).state; next += 5; }
+    assert.ok(batchOk(s), `第 ${i} 步：total ${s.batch && s.batch.total} < 剩余 ${s.items.length}`);
+    if (s.items.length) assert.ok(s.batch, `第 ${i} 步：队列非空却没有 batch`);
+  }
 });

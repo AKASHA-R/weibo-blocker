@@ -18,9 +18,16 @@ function fakeQueue(reply = { state: { status: 'running', items: [], failed: [] }
     tabRemoved: () => {},
   };
 }
-function fakeTasklog(result = { removed: true }) {
+// resume：resumeCandidates 的回复（对象或 (...args) => 回复）；调用记在 resumeCalls
+function fakeTasklog(result = { removed: true }, resume = { error: '未配置' }) {
   const calls = [];
-  return { calls, removeTask: async (...a) => { calls.push(a); return result; }, onQueueCommit: () => {} };
+  const resumeCalls = [];
+  return {
+    calls, resumeCalls,
+    removeTask: async (...a) => { calls.push(a); return result; },
+    resumeCandidates: async (...a) => { resumeCalls.push(a); return typeof resume === 'function' ? resume(...a) : resume; },
+    onQueueCommit: () => {},
+  };
 }
 function fakeStore() {
   const sets = [];
@@ -345,9 +352,9 @@ function loadServiceWorker() {
   return { sandbox, mem, removed, created, listeners, imported, send, settle };
 }
 
-test('service worker：importScripts 顺序 core.js, queue.js, tasklog.js；入队与上报写入任务记录', async () => {
+test('service worker：importScripts 顺序 core.js, queue.js, tasklog.js, sweeplog.js；入队与上报写入任务记录', async () => {
   const sw = loadServiceWorker();
-  assert.deepStrictEqual(sw.imported, ['core.js', 'queue.js', 'tasklog.js']);
+  assert.deepStrictEqual(sw.imported, ['core.js', 'queue.js', 'tasklog.js', 'sweeplog.js']);
   assert.strictEqual(typeof sw.sandbox.WB.createTaskLog, 'function');
   const tab = weiboSender('https://weibo.com/u/7', 5);
   const task = { kind: 'follows', targetUid: '7', targetName: 'T', title: '@T 的关注', fetchedCount: 2 };
@@ -430,4 +437,498 @@ test('service worker：wb-open-dashboard 用 runtime.getURL 打开 dashboard.htm
   assert.deepStrictEqual(sw.created, [{ url: DASH_URL }]);
   assert.ok((await sw.send({ type: 'wb-open-dashboard' }, dashSender())).error);
   assert.strictEqual(sw.created.length, 1);
+});
+
+// ── wb-dash resumeTask（spec 2026-12-19-dashboard-v2-and-resume §5.4）─────────────
+// 看板只给 taskId；名单由后台从任务记录取。消息里夹带的名单一律不读。
+
+const resumeMsg = (extra = {}) => ({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7', ...extra });
+const META_7 = { id: 'follows:7', kind: 'follows', title: '@T 的关注', targetUid: '7', targetName: 'T', postId: null };
+
+test('resumeTask：先 get 再 enqueue，入队的只有任务记录里的人；消息里夹带的 entries / uids / source / task 一律不读', async () => {
+  const getState = { status: 'paused', items: [{ uid: '9' }], failed: [] };
+  const queue = fakeQueue((m) => (m.op === 'get'
+    ? { state: getState }
+    : { state: { status: 'paused', items: [] }, added: 2, dupes: 0 }));
+  const meta = { id: 'follows:77', kind: 'follows', title: '@X 的关注', targetUid: '77', targetName: 'X', postId: null };
+  const resumeArgs = [];
+  const tasklog = { ...fakeTasklog(), resumeCandidates: async (...a) => { resumeArgs.push(a); return { meta, entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }] }; } };
+  const r = await bg.handleMessage({ type: 'wb-dash', op: 'resumeTask', myUid: ' 100 ', taskId: 'follows:77',
+    entries: [{ uid: '666' }], uids: ['666'], source: 'evil', task: { kind: 'follows', targetUid: '666' } }, dashSender(), makeDeps({ queue, tasklog }));
+  assert.deepStrictEqual(r, { added: 2, dupes: 0, status: 'paused' });
+  assert.deepStrictEqual(queue.calls.map(([m]) => m.op), ['get', 'enqueue']);
+  assert.deepStrictEqual(queue.calls[0], [{ op: 'get', myUid: '100' }, bg.DASHBOARD_TAB_ID]);
+  // 交给任务记录的是 normalize 后的账号、看板给的 taskId 与 get 到的完整队列状态
+  assert.deepStrictEqual(resumeArgs, [['100', 'follows:77', getState]]);
+  const [enq, tabId] = queue.calls[1];
+  assert.strictEqual(tabId, bg.DASHBOARD_TAB_ID);
+  assert.deepStrictEqual(enq, { op: 'enqueue', myUid: '100', entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }],
+    source: '@X 的关注', task: { kind: 'follows', targetUid: '77', targetName: 'X', postId: null, title: '@X 的关注' } });
+});
+
+test('resumeTask：kind 为 source 的任务入队时不带 task，source 取 taskId 去掉前缀', async () => {
+  const queue = fakeQueue((m) => (m.op === 'get'
+    ? { state: { status: 'idle', items: [], failed: [] } }
+    : { state: { status: 'idle', items: [{ uid: '1' }] }, added: 1, dupes: 0 }));
+  const meta = { id: 'source:手动名单', kind: 'source', title: '手动名单' };
+  const tasklog = fakeTasklog(undefined, { meta, entries: [{ uid: '1', label: 'a' }] });
+  const r = await bg.handleMessage(resumeMsg({ taskId: 'source:手动名单' }), dashSender(), makeDeps({ queue, tasklog }));
+  assert.deepStrictEqual(r, { added: 1, dupes: 0, status: 'idle' });
+  assert.deepStrictEqual(queue.calls[1][0], { op: 'enqueue', myUid: '9', entries: [{ uid: '1', label: 'a' }], source: '手动名单' });
+  assert.ok(!('task' in queue.calls[1][0]));
+});
+
+test('resumeTask：没有可放回的人 → 不调 enqueue，回 added 0', async () => {
+  const queue = fakeQueue({ state: { status: 'running', items: [{ uid: '3' }], failed: [] } });
+  const tasklog = fakeTasklog(undefined, { meta: META_7, entries: [] });
+  const r = await bg.handleMessage(resumeMsg(), dashSender(), makeDeps({ queue, tasklog }));
+  assert.deepStrictEqual(r, { added: 0, dupes: 0, status: 'running' });
+  assert.deepStrictEqual(queue.calls.map(([m]) => m.op), ['get']);
+  assert.strictEqual(tasklog.resumeCalls.length, 1);
+});
+
+test('resumeTask：taskId 为空 / 非字符串 → error，不碰队列', async () => {
+  for (const taskId of [undefined, null, '', 42, {}, ['follows:7']]) {
+    const deps = makeDeps({ tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+    const r = await bg.handleMessage(resumeMsg({ taskId }), dashSender(), deps);
+    assert.ok(r && typeof r.error === 'string' && r.error, `taskId=${JSON.stringify(taskId)}`);
+    assert.deepStrictEqual(Object.keys(r), ['error']);
+    assert.strictEqual(deps.queue.calls.length, 0);
+    assert.strictEqual(deps.tasklog.resumeCalls.length, 0);
+  }
+  // myUid 为空同样不碰队列
+  for (const myUid of [undefined, '', '  ']) {
+    const deps = makeDeps({ tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+    const r = await bg.handleMessage(resumeMsg({ myUid }), dashSender(), deps);
+    assert.ok(r && r.error, `myUid=${JSON.stringify(myUid)}`);
+    assert.strictEqual(deps.queue.calls.length, 0);
+    assert.strictEqual(deps.tasklog.resumeCalls.length, 0);
+  }
+});
+
+test('resumeTask：任务不存在 → 把 tasklog 的 error 原样回给看板', async () => {
+  const deps = makeDeps({ tasklog: fakeTasklog(undefined, { error: '任务不存在或已被移除' }) });
+  const r = await bg.handleMessage(resumeMsg({ taskId: 'follows:404' }), dashSender(), deps);
+  assert.deepStrictEqual(r, { error: '任务不存在或已被移除' });
+  assert.deepStrictEqual(deps.queue.calls.map(([m]) => m.op), ['get']);
+  assert.strictEqual(deps.tasklog.resumeCalls[0][1], 'follows:404');
+});
+
+test('resumeTask：队列 get 失败或 enqueue 回 error → 回 { error }，不抛', async () => {
+  const cands = { meta: META_7, entries: [{ uid: '1', label: 'a' }] };
+  // get 回 error：不取候选、不入队
+  const d1 = makeDeps({ queue: fakeQueue({ error: '存储读不出' }), tasklog: fakeTasklog(undefined, cands) });
+  const r1 = await bg.handleMessage(resumeMsg(), dashSender(), d1);
+  assert.deepStrictEqual(Object.keys(r1), ['error']);
+  assert.match(r1.error, /存储读不出/);
+  assert.strictEqual(d1.tasklog.resumeCalls.length, 0);
+  assert.deepStrictEqual(d1.queue.calls.map(([m]) => m.op), ['get']);
+  // get 没有 state
+  const d2 = makeDeps({ queue: fakeQueue({}), tasklog: fakeTasklog(undefined, cands) });
+  const r2 = await bg.handleMessage(resumeMsg(), dashSender(), d2);
+  assert.ok(r2.error);
+  assert.strictEqual(d2.tasklog.resumeCalls.length, 0);
+  // get 抛错
+  const d3 = makeDeps({ queue: { handle: async () => { throw new Error('队列炸了'); } }, tasklog: fakeTasklog(undefined, cands) });
+  const r3 = await bg.handleMessage(resumeMsg(), dashSender(), d3);
+  assert.match(r3.error, /队列炸了/);
+  // enqueue 回 error：原样回 { error }，不带队列状态
+  const d4 = makeDeps({
+    queue: fakeQueue((m) => (m.op === 'get' ? { state: { status: 'idle', items: [], failed: [] } } : { error: '写入失败：quota' })),
+    tasklog: fakeTasklog(undefined, cands),
+  });
+  const r4 = await bg.handleMessage(resumeMsg(), dashSender(), d4);
+  assert.deepStrictEqual(r4, { error: '写入失败：quota' });
+  // enqueue 抛错
+  const d5 = makeDeps({
+    queue: fakeQueue((m) => { if (m.op === 'get') return { state: { status: 'idle', items: [], failed: [] } }; throw new Error('enqueue 坏了'); }),
+    tasklog: fakeTasklog(undefined, cands),
+  });
+  const r5 = await bg.handleMessage(resumeMsg(), dashSender(), d5);
+  assert.match(r5.error, /enqueue 坏了/);
+  // resumeCandidates 抛错 / 回空值：回 error，不入队
+  for (const tl of [{ resumeCandidates: async () => { throw new Error('记录坏了'); } }, fakeTasklog(undefined, null), fakeTasklog(undefined, { meta: META_7 })]) {
+    const d = makeDeps({ tasklog: tl });
+    const r = await bg.handleMessage(resumeMsg(), dashSender(), d);
+    assert.ok(r && typeof r.error === 'string' && r.error);
+    assert.deepStrictEqual(d.queue.calls.map(([m]) => m.op), ['get']);
+  }
+});
+
+test('resumeTask：微博页面 / 别的扩展发来 → 拒绝，队列与任务记录都没被调用', async () => {
+  const senders = [
+    weiboSender(),
+    weiboSender('https://www.weibo.com/u/1'),
+    { id: 'other', url: DASH_URL },
+    { id: SELF, url: `chrome-extension://${SELF}/popup.html` },
+    { url: DASH_URL },
+    undefined,
+  ];
+  for (const s of senders) {
+    const deps = makeDeps({ tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+    const r = await bg.handleMessage(resumeMsg(), s, deps);
+    assert.ok(r && r.error, JSON.stringify(s));
+    assert.strictEqual(deps.queue.calls.length, 0);
+    assert.strictEqual(deps.tasklog.resumeCalls.length, 0);
+  }
+  // 看板自己也仍然不能直接 enqueue
+  const deps = makeDeps();
+  const r = await bg.handleMessage({ type: 'wb-dash', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }], source: 's' }, dashSender(), deps);
+  assert.ok(r.error);
+  assert.strictEqual(deps.queue.calls.length, 0);
+});
+
+test('resumeTask：tasklog 服务不可用 → error', async () => {
+  for (const tasklog of [null, undefined, { removeTask: async () => ({ removed: true }) }]) {
+    const deps = makeDeps({ tasklog });
+    const r = await bg.handleMessage(resumeMsg(), dashSender(), deps);
+    assert.ok(r && typeof r.error === 'string' && r.error);
+    assert.strictEqual(deps.queue.calls.length, 0);
+  }
+  // 队列服务不可用同样回 error
+  const noQ = makeDeps({ queue: null, tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+  const r = await bg.handleMessage(resumeMsg(), dashSender(), noQ);
+  assert.ok(r.error);
+  assert.strictEqual(noQ.tasklog.resumeCalls.length, 0);
+});
+
+test('集成：入队 3 人 → 暂停 → 清空 → resumeTask → 队列又有 3 人且仍是暂停，任务人员回到 queued；再点一次 added 0 / dupes 3', async () => {
+  const sw = loadServiceWorker();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const dash = dashSender();
+  const task = { kind: 'follows', targetUid: '7', targetName: 'T', title: '@T 的关注' };
+  const entries = [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }, { uid: '3', label: 'c' }];
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries, source: '长说明', task }, tab)).added, 3);
+  assert.strictEqual((await sw.send({ type: 'wb-dash', op: 'pause', myUid: '9' }, dash)).state.status, 'paused');
+  await sw.send({ type: 'wb-queue', op: 'clear', myUid: '9' }, tab);
+  await sw.settle();
+  assert.deepStrictEqual(sw.mem.wb_queue_9.items, []);
+  const peopleKey = 'wb_task_9_follows:7';
+  assert.deepStrictEqual(['1', '2', '3'].map((u) => sw.mem[peopleKey].people[u].status), ['cleared', 'cleared', 'cleared']);
+
+  const r = await sw.send({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7',
+    entries: [{ uid: '666' }], uids: ['666'] }, dash);
+  assert.deepStrictEqual(r, { added: 3, dupes: 0, status: 'paused' });
+  assert.deepStrictEqual(sw.mem.wb_queue_9.items.map((i) => i.uid), ['1', '2', '3']);
+  assert.strictEqual(sw.mem.wb_queue_9.status, 'paused');                 // 补拉不解除暂停
+  await sw.settle();
+  assert.deepStrictEqual(['1', '2', '3'].map((u) => sw.mem[peopleKey].people[u].status), ['queued', 'queued', 'queued']);
+  assert.deepStrictEqual({ ...sw.mem.wb_tasks_9.owner }, { 1: 'follows:7', 2: 'follows:7', 3: 'follows:7' });
+  assert.deepStrictEqual(sw.mem.wb_tasks_9.tasks.map((t) => t.id), ['follows:7']);   // 落回同一个任务，没另开
+
+  // 第二次 resumeTask：待核对与 cleared 都没有了 → entries 为空 → { added: 0, dupes: 0 }
+  // （若 tasklog 链还没写完就取候选，会拿到旧的 cleared → 走 enqueue → dupes 3；两种回复都接受，
+  //   但队列 items 必须恰好 3 人、无重复 uid——这是这条测试真正要钉住的）
+  const r2 = await sw.send({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7' }, dash);
+  assert.strictEqual(r2.added, 0);
+  assert.ok(r2.dupes === 0 || r2.dupes === 3, JSON.stringify(r2));
+  assert.strictEqual(r2.status, 'paused');
+  const uids = sw.mem.wb_queue_9.items.map((i) => i.uid);
+  assert.deepStrictEqual(uids, ['1', '2', '3']);
+  assert.strictEqual(new Set(uids).size, 3);
+});
+
+test('集成：被清空的人已被另一个任务重新入队 → resumeTask 不重复入队，本任务把他记成 dup', async () => {
+  const sw = loadServiceWorker();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const dash = dashSender();
+  const taskA = { kind: 'follows', targetUid: '7', targetName: 'T', title: '@T 的关注' };
+  const taskB = { kind: 'follows', targetUid: '8', targetName: 'U', title: '@U 的关注' };
+  await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }], source: 's', task: taskA }, tab);
+  await sw.send({ type: 'wb-queue', op: 'clear', myUid: '9' }, tab);
+  await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1', label: 'a' }], source: 's', task: taskB }, tab);
+  await sw.settle();
+  assert.strictEqual(sw.mem.wb_tasks_9.owner['1'], 'follows:8');
+
+  const r = await sw.send({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7' }, dash);
+  assert.deepStrictEqual(r, { added: 1, dupes: 1, status: sw.mem.wb_queue_9.status });
+  const uids = sw.mem.wb_queue_9.items.map((i) => i.uid);
+  assert.deepStrictEqual(uids, ['1', '2']);                               // 1 只出现一次
+  await sw.settle();
+  const peopleA = sw.mem['wb_task_9_follows:7'].people;
+  assert.strictEqual(peopleA['1'].status, 'dup');
+  assert.strictEqual(peopleA['2'].status, 'queued');
+  assert.strictEqual(sw.mem['wb_task_9_follows:8'].people['1'].status, 'queued');
+  assert.deepStrictEqual({ ...sw.mem.wb_tasks_9.owner }, { 1: 'follows:8', 2: 'follows:7' });
+});
+
+// ── wb-sweep 与 wb-dash dismissSweep（spec 2026-12-19-dashboard-v2-and-resume §5.5）─────────────
+
+// reply：handle 的回复（对象或 (msg) => 回复 / 抛错）；dismissReply 同理。调用分别记在 calls / dismissCalls
+function fakeSweeplog(reply = { ok: true }, dismissReply = { ok: true }) {
+  const calls = [];
+  const dismissCalls = [];
+  return {
+    calls, dismissCalls,
+    handle: (msg) => { calls.push(msg); return Promise.resolve(typeof reply === 'function' ? reply(msg) : reply); },
+    dismiss: (...a) => { dismissCalls.push(a); return Promise.resolve(typeof dismissReply === 'function' ? dismissReply(...a) : dismissReply); },
+  };
+}
+
+test('wb-sweep：微博页面发来 → 交给 sweeplog.handle；看板页面、别的扩展、http 页面发来 → 拒绝', async () => {
+  const record = { targetUid: '628', sources: [{ key: 'follows', kind: 'follows' }] };
+  const updates = [{ key: 'follows', result: 'done' }];
+  // 接受：https 的微博页面；不要求标签页 id
+  for (const s of [weiboSender('https://weibo.com/u/628', 5), weiboSender('https://www.weibo.com/x'), { id: SELF, url: 'https://weibo.com/u/1' }]) {
+    const sweeplog = fakeSweeplog({ records: { 628: { v: 1 } } });
+    const deps = makeDeps({ sweeplog });
+    const r = await bg.handleMessage({ type: 'wb-sweep', op: 'get', myUid: '9' }, s, deps);
+    assert.deepStrictEqual(r, { records: { 628: { v: 1 } } }, JSON.stringify(s));
+    assert.strictEqual(sweeplog.calls.length, 1);
+    assert.strictEqual(deps.queue.calls.length, 0);
+  }
+  // 只转 op / myUid / record / targetUid / updates，不夹带消息里的其他字段，也不原样转发 msg
+  for (const op of ['get', 'begin', 'mark']) {
+    const sweeplog = fakeSweeplog({ ok: true });
+    const msg = { type: 'wb-sweep', op, myUid: ' 9 ', record, targetUid: '628', updates, tabId: 3, entries: [{ uid: '1' }], key: 'x' };
+    const r = await bg.handleMessage(msg, weiboSender(), makeDeps({ sweeplog }));
+    assert.deepStrictEqual(r, { ok: true });
+    assert.strictEqual(sweeplog.calls.length, 1);
+    assert.notStrictEqual(sweeplog.calls[0], msg);
+    assert.deepStrictEqual(sweeplog.calls[0], { op, myUid: ' 9 ', record, targetUid: '628', updates });
+  }
+  // 拒绝：看板页面、别的扩展、http 页面、仿冒域名、无发送者
+  const bad = [
+    dashSender(),
+    { id: 'other', url: 'https://weibo.com/u/1', tab: { id: 5 } },
+    weiboSender('http://weibo.com/u/1'),
+    weiboSender('https://weibo.com.evil.cn/'),
+    { url: 'https://weibo.com/u/1', tab: { id: 5 } },
+    undefined,
+  ];
+  for (const s of bad) {
+    const sweeplog = fakeSweeplog();
+    for (const op of ['get', 'begin', 'mark']) {
+      const r = await bg.handleMessage({ type: 'wb-sweep', op, myUid: '9', record, targetUid: '628', updates }, s, makeDeps({ sweeplog }));
+      assert.ok(r && typeof r.error === 'string' && r.error, `${JSON.stringify(s)} ${op}`);
+    }
+    assert.strictEqual(sweeplog.calls.length, 0, JSON.stringify(s));
+    assert.strictEqual(sweeplog.dismissCalls.length, 0, JSON.stringify(s));
+  }
+});
+
+test('wb-sweep：只放行 get / begin / mark，别的 op（含 dismiss）不碰 sweeplog', async () => {
+  for (const op of ['dismiss', 'dismissSweep', 'clear', 'remove', 'set', 'GET', '', undefined, null, 1, ['get'], { toString: () => 'get' }]) {
+    const sweeplog = fakeSweeplog();
+    const r = await bg.handleMessage({ type: 'wb-sweep', op, myUid: '9', targetUid: '628' }, weiboSender(), makeDeps({ sweeplog }));
+    assert.ok(r && typeof r.error === 'string' && r.error, `op=${String(op)}`);
+    assert.strictEqual(sweeplog.calls.length, 0, `op=${String(op)}`);
+    assert.strictEqual(sweeplog.dismissCalls.length, 0, `op=${String(op)}`);
+  }
+});
+
+test('wb-sweep：sweeplog 不可用 → error；sweeplog.handle 抛错 → { error }，不抛', async () => {
+  const msg = { type: 'wb-sweep', op: 'get', myUid: '9' };
+  for (const sweeplog of [null, undefined, {}, { handle: 'x' }]) {
+    const r = await bg.handleMessage(msg, weiboSender(), makeDeps({ sweeplog }));
+    assert.ok(r && typeof r.error === 'string' && r.error, JSON.stringify(sweeplog));
+  }
+  // 同步抛错
+  const r1 = await bg.handleMessage(msg, weiboSender(), makeDeps({ sweeplog: { handle: () => { throw new Error('同步坏了'); }, dismiss: () => {} } }));
+  assert.match(r1.error, /同步坏了/);
+  // 返回 rejected Promise
+  const r2 = await bg.handleMessage(msg, weiboSender(), makeDeps({ sweeplog: { handle: () => Promise.reject(new Error('存储坏了')), dismiss: () => {} } }));
+  assert.match(r2.error, /存储坏了/);
+  // async 函数里抛错
+  const r3 = await bg.handleMessage(msg, weiboSender(), makeDeps({ sweeplog: { handle: async () => { throw new Error('异步坏了'); }, dismiss: () => {} } }));
+  assert.match(r3.error, /异步坏了/);
+  // 回复不是对象 → 也给 { error }，内容脚本不会拿到 undefined
+  for (const reply of [undefined, null, 'ok', 1]) {
+    const r = await bg.handleMessage(msg, weiboSender(), makeDeps({ sweeplog: fakeSweeplog(() => reply) }));
+    assert.ok(r && typeof r.error === 'string' && r.error, String(reply));
+  }
+  // sweeplog 自己回的 { error } 原样给内容脚本
+  const r4 = await bg.handleMessage(msg, weiboSender(), makeDeps({ sweeplog: fakeSweeplog({ error: 'myUid 为空' }) }));
+  assert.deepStrictEqual(r4, { error: 'myUid 为空' });
+});
+
+test('dismissSweep：只接受看板页面；两个 uid 都归一化后传给 sweeplog.dismiss；任一为空 → error 且不调用', async () => {
+  // msg: { myUid: ' 100 ', targetUid: '628 ' } → dismiss 被调用参数为 ['100', '628']
+  {
+    const sweeplog = fakeSweeplog();
+    const r = await bg.handleMessage({ type: 'wb-dash', op: 'dismissSweep', myUid: ' 100 ', targetUid: '628 ', record: { x: 1 } }, dashSender(), makeDeps({ sweeplog }));
+    assert.deepStrictEqual(r, { ok: true });
+    assert.deepStrictEqual(sweeplog.dismissCalls, [['100', '628']]);
+    assert.strictEqual(sweeplog.calls.length, 0);
+  }
+  // 数字 uid 也归一化成字符串
+  {
+    const sweeplog = fakeSweeplog();
+    await bg.handleMessage({ type: 'wb-dash', op: 'dismissSweep', myUid: 100, targetUid: 628 }, dashSender(), makeDeps({ sweeplog }));
+    assert.deepStrictEqual(sweeplog.dismissCalls, [['100', '628']]);
+  }
+  // msg: { myUid: '100', targetUid: 'abc' } → { error }，dismiss 未被调用；任一为空同样
+  for (const [myUid, targetUid] of [['100', 'abc'], ['100', '62a8'], ['100', '-628'], ['100', '6 28'], ['', '628'], ['  ', '628'], [undefined, '628'], [null, '628'],
+    ['100', ''], ['100', '  '], ['100', undefined], ['100', null]]) {
+    const sweeplog = fakeSweeplog();
+    const deps = makeDeps({ sweeplog });
+    const r = await bg.handleMessage({ type: 'wb-dash', op: 'dismissSweep', myUid, targetUid }, dashSender(), deps);
+    assert.ok(r && typeof r.error === 'string' && r.error, `${myUid} ${targetUid}`);
+    assert.strictEqual(sweeplog.dismissCalls.length, 0, `${myUid} ${targetUid}`);
+    assert.strictEqual(deps.queue.calls.length, 0);
+  }
+  // 微博页面 / 别的扩展 / 本扩展的其他页面发来 → 拒绝，不调用
+  for (const s of [weiboSender(), weiboSender('https://www.weibo.com/u/628'), { id: 'other', url: DASH_URL, tab: { id: 1 } },
+    { id: SELF, url: `chrome-extension://${SELF}/popup.html` }, { url: DASH_URL }, undefined]) {
+    const sweeplog = fakeSweeplog();
+    const r = await bg.handleMessage({ type: 'wb-dash', op: 'dismissSweep', myUid: '100', targetUid: '628' }, s, makeDeps({ sweeplog }));
+    assert.ok(r && r.error, JSON.stringify(s));
+    assert.strictEqual(sweeplog.dismissCalls.length, 0, JSON.stringify(s));
+  }
+});
+
+test('dismissSweep：sweeplog 不可用、dismiss 抛错或回 error → { error }，不抛', async () => {
+  const msg = { type: 'wb-dash', op: 'dismissSweep', myUid: '100', targetUid: '628' };
+  for (const sweeplog of [null, undefined, {}, { dismiss: 'x' }]) {
+    const r = await bg.handleMessage(msg, dashSender(), makeDeps({ sweeplog }));
+    assert.ok(r && typeof r.error === 'string' && r.error, JSON.stringify(sweeplog));
+  }
+  const r1 = await bg.handleMessage(msg, dashSender(), makeDeps({ sweeplog: { handle: () => {}, dismiss: () => { throw new Error('同步坏了'); } } }));
+  assert.match(r1.error, /同步坏了/);
+  const r2 = await bg.handleMessage(msg, dashSender(), makeDeps({ sweeplog: { handle: () => {}, dismiss: () => Promise.reject(new Error('存储坏了')) } }));
+  assert.match(r2.error, /存储坏了/);
+  const r3 = await bg.handleMessage(msg, dashSender(), makeDeps({ sweeplog: fakeSweeplog({ ok: true }, { error: '写不进去' }) }));
+  assert.deepStrictEqual(r3, { error: '写不进去' });
+  for (const reply of [undefined, null, {}, { ok: false }]) {
+    const r = await bg.handleMessage(msg, dashSender(), makeDeps({ sweeplog: fakeSweeplog({ ok: true }, () => reply) }));
+    assert.ok(r && typeof r.error === 'string' && r.error, JSON.stringify(reply));
+  }
+});
+
+test('wb-dash 仍然不放行 enqueue / clear / claim / next / report / sleep（回归）', async () => {
+  // 也不放行 wb-sweep 的 get / begin / mark：看板只读存储，不能经 wb-dash 写续抓记录
+  for (const op of ['enqueue', 'clear', 'claim', 'next', 'report', 'sleep', 'get', 'begin', 'mark', 'dismiss']) {
+    const sweeplog = fakeSweeplog();
+    const deps = makeDeps({ sweeplog });
+    const r = await bg.handleMessage({ type: 'wb-dash', op, myUid: '9', uid: '1', result: 'ok', targetUid: '628',
+      entries: [{ uid: '1' }], record: { targetUid: '628', sources: [] }, updates: [] }, dashSender(), deps);
+    assert.ok(r && typeof r.error === 'string' && r.error, `op=${op}`);
+    assert.strictEqual(deps.queue.calls.length, 0, `op=${op}`);
+    assert.strictEqual(deps.tasklog.calls.length, 0, `op=${op}`);
+    assert.strictEqual(deps.tasklog.resumeCalls.length, 0, `op=${op}`);
+    assert.strictEqual(sweeplog.calls.length, 0, `op=${op}`);
+    assert.strictEqual(sweeplog.dismissCalls.length, 0, `op=${op}`);
+  }
+});
+
+test('service worker：importScripts 加载 sweeplog.js；wb-sweep begin/get/mark 写读 wb_sweeps_*，看板 dismissSweep 删掉该目标', async () => {
+  const sw = loadServiceWorker();
+  assert.deepStrictEqual(sw.imported, ['core.js', 'queue.js', 'tasklog.js', 'sweeplog.js']);
+  assert.strictEqual(typeof sw.sandbox.WB.createSweepLog, 'function');
+  const tab = weiboSender('https://weibo.com/u/628', 5);
+  const dash = dashSender();
+  const mkRecord = (targetUid) => ({ targetUid, targetName: 'T', friendsCount: 10, paths: [`/u/${targetUid}`],
+    sources: [{ key: 'follows', kind: 'follows' }, { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'Abc1', likes: 30 }] });
+
+  assert.deepStrictEqual(await sw.send({ type: 'wb-sweep', op: 'begin', myUid: '9', record: mkRecord('628') }, tab), { ok: true });
+  assert.deepStrictEqual(await sw.send({ type: 'wb-sweep', op: 'begin', myUid: '9', record: mkRecord('700') }, { id: SELF, url: 'https://weibo.com/u/700' }), { ok: true });
+  assert.deepStrictEqual(Object.keys(sw.mem.wb_sweeps_9).sort(), ['628', '700']);
+  assert.deepStrictEqual(sw.mem.wb_sweeps_9['628'].sources.map((s) => s.status), ['pending', 'pending']);
+
+  const g = await sw.send({ type: 'wb-sweep', op: 'get', myUid: '9' }, tab);
+  assert.deepStrictEqual(Object.keys(g.records).sort(), ['628', '700']);
+
+  const m = await sw.send({ type: 'wb-sweep', op: 'mark', myUid: '9', targetUid: '628', updates: [{ key: 'follows', result: 'done' }] }, tab);
+  assert.deepStrictEqual(m, { ok: true, finished: false });
+  assert.deepStrictEqual(sw.mem.wb_sweeps_9['628'].sources.map((s) => s.status), ['done', 'pending']);
+
+  // 看板不能经 wb-sweep 写；微博页面不能经 wb-sweep 走 dismiss
+  assert.ok((await sw.send({ type: 'wb-sweep', op: 'begin', myUid: '9', record: mkRecord('800') }, dash)).error);
+  assert.ok((await sw.send({ type: 'wb-sweep', op: 'dismiss', myUid: '9', targetUid: '628' }, tab)).error);
+  assert.ok((await sw.send({ type: 'wb-dash', op: 'dismissSweep', myUid: '9', targetUid: '628' }, tab)).error);
+  assert.deepStrictEqual(Object.keys(sw.mem.wb_sweeps_9).sort(), ['628', '700']);
+
+  assert.deepStrictEqual(await sw.send({ type: 'wb-dash', op: 'dismissSweep', myUid: ' 9', targetUid: '628 ' }, dash), { ok: true });
+  assert.deepStrictEqual(Object.keys(sw.mem.wb_sweeps_9), ['700']);
+  // 被忽略的记录不会被 mark 复活
+  await sw.send({ type: 'wb-sweep', op: 'mark', myUid: '9', targetUid: '628', updates: [{ key: 'likers:5001', result: 'error' }] }, tab);
+  assert.deepStrictEqual(Object.keys(sw.mem.wb_sweeps_9), ['700']);
+});
+
+// ── 2026-12-19 合入 main（auto-retry）：看板补拉 / 停止自动重试 在「暂停且待自动重试」时（真实队列服务 + 任务记录）──
+function realDeps() {
+  const Q = require('../queue.js');
+  const TL = require('../tasklog.js');
+  const data = {};
+  const store = {
+    data,
+    get: async (k) => {
+      const keys = Array.isArray(k) ? k : [k];
+      const o = {};
+      for (const key of keys) if (key in data) o[key] = JSON.parse(JSON.stringify(data[key]));
+      return o;
+    },
+    set: async (o) => { for (const [k, v] of Object.entries(o)) data[k] = JSON.parse(JSON.stringify(v)); },
+    remove: async (k) => { for (const key of (Array.isArray(k) ? k : [k])) delete data[key]; },
+  };
+  const clock = { t: 1000000 };
+  const tasklog = TL.createTaskLog({ store, now: () => clock.t, warn: () => {} });
+  const queue = Q.createQueueService({ store, now: () => clock.t, sleep: async () => {}, onCommit: (evt) => tasklog.onQueueCommit(evt) });
+  return { deps: makeDeps({ queue, tasklog, store }), store, clock, tasklog };
+}
+
+test('合入 main：队列「暂停且待自动重试」时补拉——人进队列、不解除暂停、retryAt 不变；回复 status 为入队后的 paused；到点照常自动恢复', async () => {
+  const { deps, store, clock, tasklog } = realDeps();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const task = { kind: 'follows', targetUid: '7', targetName: 'T', title: '@T 的关注' };
+  const q = (op, extra) => bg.handleMessage({ type: 'wb-queue', op, myUid: '9', ...(extra || {}) }, tab, deps);
+  await q('enqueue', { entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }, { uid: '3', label: 'c' }], source: 's', task });
+  assert.strictEqual((await q('claim')).ok, true);
+  await q('next');
+  await q('report', { uid: '1', result: 'fail', detail: '接口返回 HTTP 500' });
+  await q('report', { uid: '2', result: 'gone', detail: '用户不存在' });
+  await q('autoPause', { code: 'ratelimited' });
+  await tasklog.idle('9');
+  const before = JSON.parse(JSON.stringify(store.data.wb_queue_9));
+  assert.strictEqual(before.status, 'paused');
+  assert.ok(Number.isFinite(before.pause.retryAt));
+  assert.deepStrictEqual(before.items.map((i) => i.uid), ['3']);
+
+  const r = await bg.handleMessage({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7' }, dashSender(), deps);
+  assert.deepStrictEqual(r, { added: 1, dupes: 0, status: 'paused' });   // 只放回失败的 1；gone 的 2 不放回
+  const after = store.data.wb_queue_9;
+  assert.deepStrictEqual(after.items.map((i) => i.uid), ['3', '1']);
+  assert.strictEqual(after.status, 'paused');
+  assert.deepStrictEqual(after.pause, before.pause);                     // retryAt 原样，没被解除、没被 held
+  assert.deepStrictEqual([after.autoRetries, after.autoLog], [before.autoRetries, before.autoLog]);
+  assert.deepStrictEqual(after.failed, []);                              // 1 从失败列表收回，不两处都在
+  assert.deepStrictEqual(after.batch, { total: 4 });
+  assert.strictEqual(new Set(after.items.map((i) => i.uid)).size, after.items.length);
+
+  // 没到点：claim 不给执行权；到点：自动重试照常恢复，补回来的人在队列里
+  clock.t = before.pause.retryAt - 1;
+  assert.strictEqual((await q('claim')).ok, false);
+  clock.t = before.pause.retryAt;
+  const c = await q('claim');
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(c.state.status, 'running');
+  assert.deepStrictEqual(c.state.items.map((i) => i.uid), ['3', '1']);
+});
+
+test('合入 main：看板「停止自动重试」（wb-dash pause）在待自动重试时 → held、去掉 retryAt，到点 claim 不恢复；只有「继续」能解除', async () => {
+  const { deps, store, clock } = realDeps();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const q = (op, extra) => bg.handleMessage({ type: 'wb-queue', op, myUid: '9', ...(extra || {}) }, tab, deps);
+  const dash = (op) => bg.handleMessage({ type: 'wb-dash', op, myUid: '9' }, dashSender(), deps);
+  await q('enqueue', { entries: [{ uid: '1' }, { uid: '2' }], source: 's' });
+  await q('claim');
+  await q('autoPause', { code: 'whitelist' });
+  const retryAt = store.data.wb_queue_9.pause.retryAt;
+  assert.ok(Number.isFinite(retryAt));
+
+  const h = await dash('pause');
+  assert.strictEqual(h.state.status, 'paused');
+  assert.strictEqual(h.state.pause.code, 'whitelist');                   // 保留第一个原因
+  assert.strictEqual(h.state.pause.held, true);
+  assert.strictEqual('retryAt' in store.data.wb_queue_9.pause, false);
+
+  const V = require('../dashview.js');
+  const sum = V.summarize({ queue: store.data.wb_queue_9, index: { tasks: [], owner: {} }, peopleByTask: {}, now: clock.t });
+  assert.strictEqual(sum.autoRetryPending, false);                       // 看板不再显示「停止自动重试」
+  assert.match(sum.pauseText, /已停止自动重试，点继续才会恢复$/);
+
+  clock.t = retryAt + 3600000;
+  assert.strictEqual((await q('claim')).ok, false);
+  assert.strictEqual(store.data.wb_queue_9.status, 'paused');
+  assert.strictEqual((await dash('resume')).state.status, 'running');
 });

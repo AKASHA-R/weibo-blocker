@@ -723,6 +723,55 @@ test('report：队头第 3 次 transient 被移入失败列表时，onCommit 收
   assert.deepStrictEqual(reports.map((e) => e.msg.result), ['transient', 'transient', 'fail']);
 });
 
+test('旧数据没有 batch：读出后补成当前剩余人数；空队列不补', async () => {
+  const { store, svc } = setup();
+  store.data.wb_queue_8 = {
+    items: [
+      { uid: '1', label: 'a', source: 's', addedAt: 1 },
+      { uid: '2', label: 'b', source: 's', addedAt: 1 },
+      { uid: '3', label: 'c', source: 's', addedAt: 1 },
+    ],
+    status: 'paused', pause: { code: 'user', at: 1 },
+  };
+  store.data.wb_queue_9 = { items: [] };
+  const r8 = await svc.handle({ op: 'get', myUid: '8' }, 1);
+  assert.deepStrictEqual(r8.state.batch, { total: 3 });
+  assert.strictEqual(r8.state.items.length, 3);
+  assert.strictEqual(r8.state.status, 'paused');
+  const r9 = await svc.handle({ op: 'get', myUid: '9' }, 1);
+  assert.strictEqual('batch' in r9.state, false);
+});
+
+test('存储里合法的 batch 原样读回（后台重启不把分母缩成剩余人数）', async () => {
+  const { store, svc } = setup();
+  store.data.wb_queue_8 = {
+    items: [
+      { uid: '1', label: 'a', source: 's', addedAt: 1 },
+      { uid: '2', label: 'b', source: 's', addedAt: 1 },
+    ],
+    status: 'running', pause: null, batch: { total: 5 },
+  };
+  const r = await svc.handle({ op: 'get', myUid: '8' }, 1);
+  assert.deepStrictEqual(r.state.batch, { total: 5 });
+});
+
+test('存储里不合法的 batch（负数 / 字符串 / NaN / Infinity）按剩余人数补', async () => {
+  // 不经 JSON 往返的 store：NaN / Infinity 原样交给 reviveState（JSON 往返会把它们变成 null）
+  const data = {
+    wb_queue_1: { items: ents(1, 2), batch: { total: -1 } },
+    wb_queue_2: { items: ents(1, 2, 3), batch: { total: '3' } },
+    wb_queue_3: { items: ents(1), batch: { total: NaN } },
+    wb_queue_4: { items: ents(1, 2), batch: { total: Infinity } },
+  };
+  const store = { get: async (k) => (k in data ? { [k]: data[k] } : {}), set: async () => {} };
+  const svc = createQueueService({ store, now: () => 1, sleep: async () => {} });
+  const expected = { 1: 2, 2: 3, 3: 1, 4: 2 };
+  for (const [uid, n] of Object.entries(expected)) {
+    const r = await svc.handle({ op: 'get', myUid: uid }, 1);
+    assert.deepStrictEqual(r.state.batch, { total: n }, `wb_queue_${uid}`);
+  }
+});
+
 test('claim：自动重试时间没到 → 不给执行权；到点 → 自动恢复并给执行权，状态落盘', async () => {
   let t = 1000;
   const store = memStore();
@@ -739,4 +788,38 @@ test('claim：自动重试时间没到 → 不给执行权；到点 → 自动�
   assert.strictEqual(c.state.status, 'running');
   assert.strictEqual(c.state.autoRetries, 1);
   assert.strictEqual(store.db ? store.db.wb_queue_9.status : (await store.get('wb_queue_9')).wb_queue_9.status, 'running');
+});
+
+// ── 2026-12-19 合入 main（auto-retry）：服务层的 batch 与 main 的新字段 ──
+test('合入 main：main 形状的旧存储（有 autoRetries / recent / pause.retryAt，没有 batch）读出后补 batch，main 字段原样', async () => {
+  const { store, svc } = setup();
+  store.data.wb_queue_8 = {
+    items: [{ uid: '1', label: 'a', source: 's', addedAt: 1 }, { uid: '2', label: 'b', source: 's', addedAt: 1 }],
+    status: 'paused', pause: { code: 'ratelimited', at: 1, retryAt: 600001 },
+    counts: { done: 3, already: 0, failed: 0, skipped: 0, gone: 2 },
+    failed: [], consecutiveFail: 0, trial: { sent: 5, passed: false },
+    recent: [0, 2, 2], recentReq: [0], goneOk: false, autoRetries: 1, autoLog: [5], lastError: null,
+  };
+  const r = (await svc.handle({ op: 'get', myUid: '8' }, 1)).state;
+  assert.deepStrictEqual(r.batch, { total: 2 });
+  assert.deepStrictEqual(r.pause, { code: 'ratelimited', at: 1, retryAt: 600001 });
+  assert.deepStrictEqual([r.autoRetries, r.autoLog, r.recent, r.counts.gone], [1, [5], [0, 2, 2], 2]);
+});
+
+test('合入 main：claim 到点自动恢复时落盘的 batch 与剩余名单不变', async () => {
+  const { store, now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  const paused = store.data[KEY];
+  assert.strictEqual(paused.status, 'paused');
+  assert.deepStrictEqual(paused.batch, { total: 3 });
+  now.t = paused.pause.retryAt;
+  const c = await svc.handle({ op: 'claim', myUid: '9' }, 2);
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(store.data[KEY].status, 'running');
+  assert.deepStrictEqual(store.data[KEY].batch, { total: 3 });
+  assert.deepStrictEqual(store.data[KEY].items.map((i) => i.uid), ['2', '3']);
 });
