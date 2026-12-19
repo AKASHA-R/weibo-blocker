@@ -64,6 +64,7 @@
     const buildWhitelist = deps.buildWhitelist || ((o) => whitelistMod.buildMyWhitelist({
       myUid, paginate: core.paginate, spec: core.API_SPEC.following, ...o,
     }));
+    const lastError = deps.lastError || (() => (blocker.getLastBlockError ? blocker.getLastBlockError() : ''));
     const saveBlocked = deps.saveBlocked || ((uids) => blockedcache.addToBlockedCache(myUid, uids));
     const now = deps.now || (() => Date.now());
     const createThrottle = deps.createThrottle || core.createThrottle;
@@ -180,7 +181,13 @@
           result = 'transient';
         }
 
-        const rep = await call('report', { uid, result });
+        const args = { uid, result };
+        if (result === 'fail' || result === 'transient') {
+          let detail = '';
+          try { detail = String(lastError() || ''); } catch (_) { /* 取不到原因不影响上报 */ }
+          if (detail) args.detail = detail;
+        }
+        const rep = await call('report', args);
         if (rep && rep.stop) return { stopReason: rep.stop };
         if (result === 'ok' || result === 'already') {
           try { await saveBlocked([uid]); } catch (e) { warn('写入已拉黑缓存失败（不影响队列）', uid, e && e.message); }

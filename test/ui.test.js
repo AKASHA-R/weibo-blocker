@@ -501,3 +501,14 @@ test('whitelistSourceNote：告诉用户白名单这次花了几次请求', () =
   assert.match(whitelistSourceNote({ source: 'full', size: 300 }), /全量/);
   assert.strictEqual(whitelistSourceNote(null), '');
 });
+
+test('describeQueue：连续失败暂停时带上最近一次的错误原因（不用开控制台就知道为什么停）', () => {
+  const { describeQueue } = require('../ui.js');
+  const Q2 = require('../queue.js');
+  const s = { ...Q2.emptyState(), status: 'paused', pause: { code: 'fails', at: 0 },
+    items: [{ uid: '2', label: '', source: 's', addedAt: 0 }], lastError: { uid: '1', message: '接口返回 HTTP 400', at: 0 } };
+  assert.strictEqual(describeQueue(s).line2,
+    '⏸ 连续失败 3 次，可能触发了风控或登录失效，已暂停；最近错误：接口返回 HTTP 400（剩余 1 人已保留）');
+  assert.strictEqual(describeQueue({ ...s, lastError: null }).line2,
+    '⏸ 连续失败 3 次，可能触发了风控或登录失效，已暂停（剩余 1 人已保留）');
+});

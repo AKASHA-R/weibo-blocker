@@ -5,9 +5,10 @@ const { blockUid } = require('../blocker.js');
 
 // 2026-12-18 后台队列（Task 5）：当场拉黑路径 blockWithWhitelist 已删除，统一走 queue.js + queuerunner.js；
 // 连续失败停机、418 冷却、执行时白名单跳过的语义由 test/queue.state.test.js 与 test/queuerunner.test.js 覆盖。
-test('blocker.js 只导出 blockUid：当场拉黑路径 blockWithWhitelist 已删除', () => {
+test('blocker.js 只导出 blockUid 与 getLastBlockError：当场拉黑路径 blockWithWhitelist 已删除', () => {
   const api = require('../blocker.js');
-  assert.deepStrictEqual(Object.keys(api), ['blockUid']);
+  assert.deepStrictEqual(Object.keys(api), ['blockUid', 'getLastBlockError']);
+  assert.strictEqual(api.blockWithWhitelist, undefined);
 });
 
 
@@ -58,4 +59,14 @@ test('blockUid：ok:0 + 含"已"但与拉黑无关的未知错误 → fail，不
 test('blockUid：ok:0 + 明确"已拉黑/已屏蔽" → already', async () => {
   assert.strictEqual(await blockUid2('1', { weiboPost: async () => ({ ok: 0, msg: '你已经拉黑了该用户' }) }), 'already');
   assert.strictEqual(await blockUid2('1', { weiboPost: async () => ({ ok: 0, message: '已屏蔽' }) }), 'already');
+});
+
+test('getLastBlockError：记下最近一次失败的原因（抛错取 message，ok 非 1 取服务端文案），成功后清空', async () => {
+  const B = require('../blocker.js');
+  await B.blockUid('1', { weiboPost: async () => { throw new Error('接口返回 HTTP 400'); } });
+  assert.strictEqual(B.getLastBlockError(), '接口返回 HTTP 400');
+  await B.blockUid('1', { weiboPost: async () => ({ ok: 0, message: '用户不存在' }) });
+  assert.strictEqual(B.getLastBlockError(), '用户不存在');
+  await B.blockUid('1', { weiboPost: async () => ({ ok: 1 }) });
+  assert.strictEqual(B.getLastBlockError(), '');
 });
