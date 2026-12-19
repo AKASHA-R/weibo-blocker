@@ -93,7 +93,7 @@ test('执行时白名单里的人被跳过且不发拉黑请求', async () => {
   assert.strictEqual(s.status, 'idle');
 });
 
-test('开跑强制刷新白名单；运行超 1 小时前再刷新一次', async () => {
+test('开跑与运行超 1 小时前各取一次白名单，都走增量校验、不强制全量（关注 3180 人时全量约 159 次请求，开跑即 418）', async () => {
   const h = setup();
   // 第一个人拉黑时时钟推进 1 小时多一点
   const blockOne = async (uid) => { h.blocked.push(uid); if (uid === '1') h.now.advance(3600001); return 'ok'; };
@@ -102,8 +102,10 @@ test('开跑强制刷新白名单；运行超 1 小时前再刷新一次', async
   await h.enqueue([1, 2, 3]);
   await R.runQueue(h.deps(1, { blockOne, buildWhitelist }));
   assert.strictEqual(h.wlCalls.length, 2);
-  assert.strictEqual(h.wlCalls[0].forceRefresh, true);
-  assert.strictEqual(h.wlCalls[1].forceRefresh, true);      // 运行中刷新同样不能吃 24 小时缓存
+  assert.ok(!h.wlCalls[0].forceRefresh);
+  assert.ok(!h.wlCalls[1].forceRefresh);
+  assert.strictEqual(h.wlCalls[0].strict, true);   // 执行器无人工审核兜底：校验失败即停、全量最长 24 小时
+  assert.strictEqual(h.wlCalls[1].strict, true);
   assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
   // 开跑时一个都没拉；刷新发生在第二个人之前
   assert.deepStrictEqual(blockedAtRefresh, [0, 1]);
@@ -595,4 +597,23 @@ test('白名单刷新期间后台失联：返回 bg-unavailable，不暂停、�
   assert.strictEqual(r.stopReason, 'bg-unavailable');
   assert.deepStrictEqual(h.blocked, []);
   assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+});
+
+// 2026-12-19 真机：用户关注 3180 人，执行器开跑强制全量重拉白名单（约 159 次 GET）叠加刚做完的抓取，开跑即 418。
+// 用真实 buildMyWhitelist + 10 分钟内校验过的缓存：开跑不应发出任何关注列表请求。
+test('真实白名单模块：缓存新鲜时开跑零请求', async () => {
+  const h = setup();
+  const WL = require('../whitelist.js');
+  const mem = {};
+  const store = { get: async (k) => ({ [k]: mem[k] }), set: async (o) => { Object.assign(mem, o); } };
+  const t = Date.now();
+  mem[`wb_whitelist_${MY}`] = { ts: t, checkedAt: t, total: 3180, ids: [MY, '777'] };
+  let pages = 0;
+  const paginate = async () => { pages++; return { ids: [], endReason: 'exhausted' }; };
+  const fetchJson = async () => { pages++; return { users: [], total_number: 3180 }; };
+  const buildWhitelist = (o) => WL.buildMyWhitelist({ myUid: MY, paginate, spec: core.API_SPEC.following, store, fetchJson, ...o });
+  await h.enqueue([1, '777', 2]);
+  await R.runQueue(h.deps(1, { buildWhitelist }));
+  assert.strictEqual(pages, 0);
+  assert.deepStrictEqual(h.blocked, ['1', '2']);   // 777 在白名单里被跳过
 });
