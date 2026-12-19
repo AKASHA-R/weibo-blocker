@@ -621,4 +621,5 @@
     weiboGet, weiboPost, mGet, _setTransport, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
-})(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
+  // 根对象：内容脚本挂 window.WB；后台 service worker 没有 window，经 importScripts 加载时挂 self.WB（供 queue.js 取用）
+})(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : (typeof self !== 'undefined' ? (self.WB = self.WB || {}) : {}));
