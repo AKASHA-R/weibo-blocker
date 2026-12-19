@@ -184,7 +184,7 @@ test('待核对的人不计入待拉也不计入已拉', () => {
 });
 
 
-test('进度口径：skipped/cleared/dup 不进 reachable', () => {
+test('进度口径：skipped/dup 不进 reachable，cleared 进（spec 2026-12-19-dashboard-v2 §5.1）', () => {
   const index = IDX(meta('follows:A'));
   const people = {
     1: P('queued'), 2: P('done'), 3: P('already'), 4: P('failed'),
@@ -194,7 +194,7 @@ test('进度口径：skipped/cleared/dup 不进 reachable', () => {
   const r = row(s, 'follows:A');
   assert.deepStrictEqual(
     { blocked: r.blocked, reachable: r.reachable, pending: r.pending, unverified: r.unverified, failed: r.failed, skipped: r.skipped, cleared: r.cleared, dup: r.dup },
-    { blocked: 2, reachable: 5, pending: 1, unverified: 1, failed: 1, skipped: 1, cleared: 1, dup: 1 });
+    { blocked: 2, reachable: 6, pending: 1, unverified: 1, failed: 1, skipped: 1, cleared: 1, dup: 1 });
 });
 
 test('UID 比较归一化：人员键与队列 uid 带空格/数字也能对上', () => {
@@ -459,4 +459,287 @@ test('todayBlocked：索引的当日名单与人员记录取并集；任务被�
 test('类型标签：关注类为「关注」', () => {
   const sum = V.summarize({ queue: Q([], 'idle'), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': {} }, now: NOW });
   assert.strictEqual(row(sum, 'follows:A').kindLabel, '关注');
+});
+
+// ── 2026-12-19 看板改版（spec 2026-12-19-dashboard-v2-and-resume-design.md §5.1 / §5.2 / §5.5）──
+const many = (n, status, at, from) => {
+  const out = {};
+  for (let i = 0; i < n; i++) out[String((from || 0) + i + 1)] = P(status, at);
+  return out;
+};
+
+test('口径 §5.1：被清空的人进分母——拉 61 清 120 显示 61/181，percent 34，resumable 120', () => {
+  const index = IDX(meta('follows:A'));
+  const people = { ...many(61, 'done'), ...many(120, 'cleared', NOW, 1000) };
+  const r = row(V.summarize({ queue: Q([]), index, peopleByTask: { 'follows:A': people }, now: NOW }), 'follows:A');
+  assert.strictEqual(r.blocked, 61);
+  assert.strictEqual(r.reachable, 181);
+  assert.strictEqual(r.percent, 34);
+  assert.strictEqual(r.resumable, 120);
+  // 任务状态判定不变
+  assert.strictEqual(r.state, 'cleared');
+  assert.strictEqual(r.stateText, '已清空，120 人未拉');
+});
+
+test('resumable = 失败 + 已清空 + 待核对；待拉、已拉、跳过、dup 不算', () => {
+  const index = IDX(meta('follows:A'));
+  const people = {
+    ...many(2, 'failed', NOW, 0),       // 1-2
+    ...many(3, 'cleared', NOW, 10),     // 11-13
+    ...many(4, 'queued', NOW, 20),      // 21-24：不在队列 → 待核对
+    ...many(5, 'queued', NOW, 30),      // 31-35：在队列 → 待拉
+    ...many(6, 'done', NOW, 40), ...many(1, 'already', NOW, 50),
+    ...many(7, 'skipped', NOW, 60), ...many(8, 'dup', NOW, 70),
+    99: P('weird-status'),
+  };
+  const queue = Q(['31', '32', '33', '34', '35'], 'paused', { pause: { code: 'user', at: 1 } });
+  const r = row(V.summarize({ queue, index, peopleByTask: { 'follows:A': people }, now: NOW }), 'follows:A');
+  assert.deepStrictEqual({ failed: r.failed, cleared: r.cleared, unverified: r.unverified, pending: r.pending },
+    { failed: 2, cleared: 3, unverified: 4, pending: 5 });
+  assert.strictEqual(r.resumable, 9);
+  // 没有可补拉的人 → 0
+  const r0 = row(V.summarize({ queue: Q([]), index, peopleByTask: { 'follows:A': many(3, 'done') }, now: NOW }), 'follows:A');
+  assert.strictEqual(r0.resumable, 0);
+});
+
+test('percent / tone：可拉为 0 时 percent 0 不是 NaN；failed→red，cleared / unverified / paused→amber，其余 blue', () => {
+  // 全被跳过 / 全是 dup / 没有人员：可拉为 0
+  const idx0 = IDX(meta('follows:S'), meta('follows:D'), meta('follows:E'));
+  const s0 = V.summarize({ queue: Q([]), index: idx0, peopleByTask: { 'follows:S': many(4, 'skipped'), 'follows:D': many(2, 'dup') }, now: NOW });
+  for (const id of ['follows:S', 'follows:D', 'follows:E']) {
+    const r = row(s0, id);
+    assert.strictEqual(r.reachable, 0, id);
+    assert.strictEqual(r.percent, 0, id);
+    assert.strictEqual(r.tone, 'blue', id);   // 状态 done
+  }
+  // 四舍五入：1/3 → 33，2/3 → 67，全拉完 → 100
+  const idxP = IDX(meta('follows:A'), meta('follows:B'), meta('follows:C'));
+  const sP = V.summarize({ queue: Q([]), index: idxP, peopleByTask: {
+    'follows:A': { 1: P('done'), 2: P('failed'), 3: P('failed') },
+    'follows:B': { 1: P('done'), 2: P('already'), 3: P('cleared') },
+    'follows:C': { 1: P('done'), 2: P('already'), 3: P('skipped') },
+  }, now: NOW });
+  assert.strictEqual(row(sP, 'follows:A').percent, 33);
+  assert.strictEqual(row(sP, 'follows:B').percent, 67);
+  assert.strictEqual(row(sP, 'follows:C').percent, 100);
+
+  // 各状态的色调
+  const index = IDX(meta('follows:R'), meta('follows:W'), meta('follows:F'), meta('follows:U'), meta('follows:C'), meta('follows:D'));
+  const peopleByTask = {
+    'follows:R': { 1: P('queued') }, 'follows:W': { 2: P('queued') },
+    'follows:F': { 3: P('failed') }, 'follows:U': { 4: P('queued') },   // 4 不在队列 → 待核对
+    'follows:C': { 5: P('cleared') }, 'follows:D': { 6: P('done') },
+  };
+  const tone = (sum) => Object.fromEntries(sum.tasks.map((t) => [t.state, t.tone]));
+  assert.deepStrictEqual(tone(V.summarize({ queue: Q(['1', '2'], 'running'), index, peopleByTask, now: NOW })),
+    { running: 'blue', waiting: 'blue', failed: 'red', unverified: 'amber', cleared: 'amber', done: 'blue' });
+  const paused = V.summarize({ queue: Q(['1', '2'], 'paused', { pause: { code: 'user', at: 1 } }), index, peopleByTask, now: NOW });
+  assert.strictEqual(row(paused, 'follows:R').state, 'paused');
+  assert.strictEqual(row(paused, 'follows:R').tone, 'amber');
+  assert.strictEqual(row(paused, 'follows:W').tone, 'amber');
+  for (const t of paused.tasks.concat(s0.tasks, sP.tasks)) assert.ok(Number.isFinite(t.percent), t.id);
+});
+
+test('segments：顺序与文案固定，0 人的段不出现；全空任务返回 []', () => {
+  const index = IDX(meta('follows:A'), meta('follows:B'), meta('follows:E'));
+  const people = {
+    1: P('done'), 2: P('already'), 3: P('queued'), 4: P('queued'), 5: P('failed'),
+    6: P('queued'), 7: P('cleared'), 8: P('cleared'), 9: P('skipped'), 10: P('dup'), 11: P('dup'), 12: P('dup'),
+  };
+  const sum = V.summarize({ queue: Q(['3', '4'], 'running'), index, peopleByTask: {
+    'follows:A': people,
+    'follows:B': { 1: P('done'), 2: P('skipped') },
+  }, now: NOW });
+  assert.deepStrictEqual(V.segments(row(sum, 'follows:A')), [
+    { key: 'blocked', label: '已拉黑', count: 2 },
+    { key: 'pending', label: '待拉', count: 2 },
+    { key: 'failed', label: '失败', count: 1 },
+    { key: 'unverified', label: '待核对', count: 1 },
+    { key: 'cleared', label: '已清空未拉', count: 2 },
+    { key: 'skipped', label: '跳过', count: 1 },
+    { key: 'dup', label: '已在其他任务', count: 3 },
+  ]);
+  assert.deepStrictEqual(V.segments(row(sum, 'follows:B')), [
+    { key: 'blocked', label: '已拉黑', count: 1 },
+    { key: 'skipped', label: '跳过', count: 1 },
+  ]);
+  assert.deepStrictEqual(V.segments(row(sum, 'follows:E')), []);
+  // 行缺字段 / 坏值 / null 不抛错，坏值的段不出现
+  assert.deepStrictEqual(V.segments(null), []);
+  assert.deepStrictEqual(V.segments({}), []);
+  assert.deepStrictEqual(V.segments({ blocked: NaN, pending: -2, failed: 'x', dup: 1 }), [{ key: 'dup', label: '已在其他任务', count: 1 }]);
+});
+
+test('rateSeries：按分钟分桶、最旧在前、长度固定；同一 uid 在两个任务里只算一次', () => {
+  // NOW 前 30 秒 2 人、前 90 秒 1 人、前 31 分钟 1 人（落在窗口外）
+  // → 最后一格 2、倒数第二格 1、其余 0、总和 3
+  const peopleByTask = {
+    'follows:A': { 1: P('done', NOW - 30000), 2: P('already', NOW - 30000), 4: P('done', NOW - 31 * 60000) },
+    'likers:B': { 1: P('done', NOW - 30000), 3: P('done', NOW - 90000) },   // 1 与 A 重复
+  };
+  const snap = JSON.stringify(peopleByTask);
+  const s = V.rateSeries(peopleByTask, NOW);
+  assert.strictEqual(s.length, 30);
+  assert.strictEqual(s[29], 2);
+  assert.strictEqual(s[28], 1);
+  assert.strictEqual(s.slice(0, 28).every((x) => x === 0), true);
+  assert.strictEqual(s.reduce((a, b) => a + b, 0), 3);
+  assert.strictEqual(JSON.stringify(peopleByTask), snap);
+
+  // 区间边界：[now - (minutes - i) 分钟, now - (minutes - i - 1) 分钟)
+  const edge = V.rateSeries({ A: { 1: P('done', NOW - 60000), 2: P('done', NOW - 30 * 60000), 3: P('done', NOW - 30 * 60000 - 1) } }, NOW);
+  assert.strictEqual(edge[29], 1);   // 恰好 1 分钟前落在最后一格
+  assert.strictEqual(edge[0], 1);    // 恰好 30 分钟前落在第一格；再早 1 毫秒在窗口外
+  assert.strictEqual(edge.reduce((a, b) => a + b, 0), 2);
+
+  // 自定义窗口长度
+  const s5 = V.rateSeries(peopleByTask, NOW, 5);
+  assert.deepStrictEqual(s5, [0, 0, 0, 1, 2]);
+  // 同一 uid（带空格）在两个任务、不同分钟：只算一次
+  const once = V.rateSeries({ A: { 7: P('done', NOW - 90000) }, B: { ' 7': P('already', NOW - 30000) } }, NOW);
+  assert.strictEqual(once.reduce((a, b) => a + b, 0), 1);
+});
+
+test('rateSeries：at 缺失 / 0 / 非数字 / 在未来的记录不计；failed / skipped / queued 不计；peopleByTask 为 null 返回全 0', () => {
+  const zeros = Array(30).fill(0);
+  assert.deepStrictEqual(V.rateSeries(null, NOW), zeros);
+  assert.deepStrictEqual(V.rateSeries(undefined, NOW), zeros);
+  assert.deepStrictEqual(V.rateSeries('garbage', NOW), zeros);
+  const peopleByTask = {
+    A: {
+      1: { label: 'x', status: 'done' },              // 没有 at
+      2: P('done', 0), 3: P('already', 'abc'), 4: P('done', NaN), 5: P('done', null),
+      6: P('done', NOW + 1000),                      // 未来
+      7: P('failed', NOW - 1000), 8: P('skipped', NOW - 1000), 9: P('queued', NOW - 1000),
+      10: P('dup', NOW - 1000), 11: P('cleared', NOW - 1000), 12: null, 13: 'junk',
+    },
+    B: null,
+    C: 'junk',
+  };
+  assert.deepStrictEqual(V.rateSeries(peopleByTask, NOW), zeros);
+  // 存储原样 { people: {...} } 也能读
+  assert.strictEqual(V.rateSeries({ A: { people: { 1: P('done', NOW - 1000) } } }, NOW)[29], 1);
+});
+
+test('recentEvents：只含四种结果，按时间降序截到 limit；空 label 原样给空串', () => {
+  const peopleByTask = {
+    'follows:A': {
+      1: P('done', 100, '甲'), 2: P('already', 500, ''), 3: P('failed', 300, '丙'), 4: P('skipped', 400, '丁'),
+      5: P('queued', 900), 6: P('dup', 800), 7: P('cleared', 700), 8: P('done', 0, '零'), 9: { status: 'done', label: '无时间' },
+      10: P('weird', 999),
+    },
+    'likers:B': { 11: P('done', 300, '同时间后遍历'), 12: { status: 'done', at: 600, label: null } },
+    'likers:C': null,
+  };
+  const snap = JSON.stringify(peopleByTask);
+  const ev = V.recentEvents(peopleByTask);
+  assert.deepStrictEqual(ev.map((e) => e.uid), ['12', '2', '4', '3', '11', '1']);
+  assert.deepStrictEqual(ev[1], { uid: '2', label: '', status: 'already', statusText: '已拉黑（此前已拉）', at: 500, taskId: 'follows:A' });
+  assert.deepStrictEqual(ev[0], { uid: '12', label: '', status: 'done', statusText: '已拉黑', at: 600, taskId: 'likers:B' });
+  assert.deepStrictEqual(ev.map((e) => e.statusText), ['已拉黑', '已拉黑（此前已拉）', '跳过 · 我关注的', '失败', '已拉黑', '已拉黑']);
+  // 同一时间保持遍历顺序：3（A）在 11（B）之前
+  assert.deepStrictEqual(ev.filter((e) => e.at === 300).map((e) => e.taskId), ['follows:A', 'likers:B']);
+  assert.deepStrictEqual(V.recentEvents(peopleByTask, 2).map((e) => e.uid), ['12', '2']);
+  assert.strictEqual(JSON.stringify(peopleByTask), snap);
+
+  // 默认最多 8 条
+  const big = { A: {} };
+  for (let i = 1; i <= 12; i++) big.A[i] = P('done', i * 10);
+  assert.deepStrictEqual(V.recentEvents(big).map((e) => e.uid), ['12', '11', '10', '9', '8', '7', '6', '5']);
+  assert.deepStrictEqual(V.recentEvents(null), []);
+  assert.deepStrictEqual(V.recentEvents('junk'), []);
+});
+
+test('summarize：todayPercent 在「今天 0 且队列空」时为 null；todaySkipped 只算今天；rateNow 等于 rateSeries 最后一格', () => {
+  const empty = V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': { 1: P('done', YESTERDAY) } }, now: NOW });
+  assert.strictEqual(empty.todayBlocked, 0);
+  assert.strictEqual(empty.remaining, 0);
+  assert.strictEqual(empty.todayPercent, null);
+  const nothing = V.summarize({ now: NOW });
+  assert.deepStrictEqual([nothing.todayPercent, nothing.todaySkipped, nothing.rateNow], [null, 0, 0]);
+
+  const index = IDX(meta('follows:A'), meta('likers:B'));
+  const peopleByTask = {
+    'follows:A': {
+      1: P('done', NOW - 20000), 2: P('already', NOW - 40000), 3: P('done', TODAY),
+      4: P('queued'),
+      5: P('skipped', NOW), 6: P('skipped', YESTERDAY), 7: P('skipped', TODAY),
+    },
+    'likers:B': { 5: P('skipped', NOW - 5), ' 8': P('skipped', NOW), 9: P('done', NOW - 70000) },
+    'follows:GONE': { 50: P('skipped', NOW), 51: P('done', NOW - 1000) },   // 不在索引
+  };
+  const s = V.summarize({ queue: Q(['4'], 'running'), index, peopleByTask, now: NOW });
+  assert.strictEqual(s.todayBlocked, 4);       // 1、2、3、9
+  assert.strictEqual(s.remaining, 1);
+  assert.strictEqual(s.todayPercent, 80);      // 4 / (4 + 1)
+  assert.strictEqual(s.todaySkipped, 3);       // 5（A、B 各一条只算一次）、7、8；6 是昨天
+  assert.strictEqual(s.rateNow, 2);            // 1、2；9 在倒数第二格
+  const live = { 'follows:A': peopleByTask['follows:A'], 'likers:B': peopleByTask['likers:B'] };
+  assert.strictEqual(s.rateNow, V.rateSeries(live, NOW)[29]);
+  // 只有队列、今天还没拉：0%（不是 null）
+  assert.strictEqual(V.summarize({ queue: Q(['1', '2']), index: IDX(), peopleByTask: {}, now: NOW }).todayPercent, 0);
+});
+
+const DAY = 86400000;
+const SW = (uid, over) => ({
+  v: 1, targetUid: uid, targetName: '甲', friendsCount: 560, paths: ['/u/' + uid], createdAt: NOW - 1000, updatedAt: NOW - 1000,
+  sources: [
+    { key: 'follows', kind: 'follows', mid: null, mblogid: null, likes: null, status: 'done', fails: 0 },
+    { key: 'likers:1', kind: 'likers', mid: '1', mblogid: 'B1', likes: 10, status: 'done', fails: 0 },
+    { key: 'likers:2', kind: 'likers', mid: '2', mblogid: 'B2', likes: 20, status: 'pending', fails: 1 },
+    { key: 'likers:3', kind: 'likers', mid: '3', mblogid: 'B3', likes: 30, status: 'pending', fails: 0 },
+  ],
+  ...(over || {}),
+});
+const srcs = (...st) => st.map(([kind, status], i) => (kind === 'follows'
+  ? { key: 'follows', kind, status, fails: 0 }
+  : { key: 'likers:' + i, kind, mid: String(i), status, fails: 0 }));
+
+test('sweepRows：过期、全部完成、坏数据不返回；给出已完成/总数与关注、帖子两段文字', () => {
+  const sweeps = {
+    100: SW('100'),
+    200: SW('200', { updatedAt: NOW - 5000, sources: srcs(['follows', 'pending'], ['likers', 'done']) }),
+    300: SW('300', { updatedAt: NOW - 7 * DAY, sources: srcs(['likers', 'pending'], ['likers', 'pending']) }),   // 刚好 7 天：还在
+    400: SW('400', { updatedAt: NOW - 7 * DAY - 1 }),                                                             // 过期
+    500: SW('500', { sources: srcs(['follows', 'done'], ['likers', 'done'], ['likers', 'given-up']) }),          // 全部完成
+    600: SW('600', { sources: srcs(['follows', 'given-up'], ['likers', 'given-up']) }),                          // 全部放弃
+    700: null, 701: 'junk', 702: [1, 2],
+    703: SW('703', { sources: 'nope' }),
+    704: SW('abc'),                                         // uid 不是数字
+    705: SW('705', { updatedAt: undefined, createdAt: undefined }),   // 没有时间，判不了是否过期
+    706: SW('706', { sources: [null, 'x', { key: 'evil', kind: 'evil', status: 'pending' }, { key: 'follows', kind: 'follows', status: 'odd' }] }),
+  };
+  const snap = JSON.stringify(sweeps);
+  const rows = V.sweepRows(sweeps, NOW);
+  assert.deepStrictEqual(rows.map((r) => r.targetUid), ['100', '200', '300']);   // updatedAt 降序
+  assert.deepStrictEqual(rows[0], {
+    targetUid: '100', title: '@甲 的受众', done: 2, total: 4, followsText: '关注已抓 ✓',
+    postsDone: 1, postsTotal: 3, url: 'https://weibo.com/u/100',
+  });
+  assert.deepStrictEqual(
+    { done: rows[1].done, total: rows[1].total, followsText: rows[1].followsText, postsDone: rows[1].postsDone, postsTotal: rows[1].postsTotal },
+    { done: 1, total: 2, followsText: '关注没抓', postsDone: 1, postsTotal: 1 });
+  // 没有关注来源：关注那段文字为空
+  assert.deepStrictEqual([rows[2].followsText, rows[2].done, rows[2].total, rows[2].postsTotal], ['', 0, 2, 2]);
+  assert.strictEqual(JSON.stringify(sweeps), snap);
+
+  assert.deepStrictEqual(V.sweepRows(null, NOW), []);
+  assert.deepStrictEqual(V.sweepRows('junk', NOW), []);
+  assert.deepStrictEqual(V.sweepRows({}, NOW), []);
+});
+
+test('sweepRows：没有昵称用 UID 兜底；given-up 的来源不进 total', () => {
+  const sweeps = {
+    123: SW(' 123 ', { targetName: '', sources: srcs(['follows', 'given-up'], ['likers', 'given-up'], ['likers', 'done'], ['likers', 'pending']) }),
+    456: SW('456', { targetName: null, updatedAt: NOW - 9000, sources: srcs(['follows', 'done'], ['likers', 'pending']) }),
+    789: SW('789', { targetName: '   ', updatedAt: NOW - 9500, sources: srcs(['follows', 'pending']) }),
+  };
+  const rows = V.sweepRows(sweeps, NOW);
+  assert.deepStrictEqual(rows.map((r) => [r.targetUid, r.title]),
+    [['123', 'UID 123 的受众'], ['456', 'UID 456 的受众'], ['789', 'UID 789 的受众']]);
+  const r = rows[0];
+  // 关注已放弃：不写关注那段；放弃的帖子不进分母
+  assert.deepStrictEqual({ done: r.done, total: r.total, followsText: r.followsText, postsDone: r.postsDone, postsTotal: r.postsTotal, url: r.url },
+    { done: 1, total: 2, followsText: '', postsDone: 1, postsTotal: 2, url: 'https://weibo.com/u/123' });
+  assert.deepStrictEqual([rows[2].followsText, rows[2].postsDone, rows[2].postsTotal, rows[2].done, rows[2].total], ['关注没抓', 0, 0, 0, 1]);
 });

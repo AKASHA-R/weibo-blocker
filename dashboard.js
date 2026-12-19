@@ -77,7 +77,8 @@
     return { page: p, pages, rows: list.slice(p * PAGE_SIZE, (p + 1) * PAGE_SIZE) };
   }
 
-  // 进度条宽度（百分比，两位小数）：蓝段 = 已拉 / 可拉，红段 = 失败 / 可拉；两段合计不超过 100
+  // 进度条宽度（百分比，两位小数）：蓝段 = 已拉 / 可拉，红段 = 失败 / 可拉；两段合计不超过 100。
+  // 可拉（row.reachable）含已清空的人（spec 2026-12-19-dashboard-v2-and-resume-design.md §5.1），清空的部分两段都不画
   function progressWidths(row) {
     const r = Number(row && row.reachable) || 0;
     if (r <= 0) return { ok: 0, fail: 0 };
