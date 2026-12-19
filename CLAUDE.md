@@ -1,6 +1,6 @@
 # weibo-blocker
 
-Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过我已关注的人），微博操作栏一键拉黑帖子点赞者；两个入口都先弹窗展示名单供人工审核确认（已排除白名单），确认后加入按账号持久化的后台拉黑队列，由某个微博标签页以每秒 1 个的速度自动拉完（右下角常驻小条可暂停/继续/清空）。扩展自带页面 `dashboard.html`（拉黑任务看板）按任务（来源）显示进度，入口在插件弹窗与队列小条。纯 vanilla JS，无构建。
+Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过我已关注的人），或主页一键抓取 TA 的关注 + 最近 N 条本人微博中有赞帖子的点赞者（合并去重审核一次、按来源分组入队），微博操作栏一键拉黑帖子点赞者；两个入口都先弹窗展示名单供人工审核确认（已排除白名单），确认后加入按账号持久化的后台拉黑队列，由某个微博标签页以每秒 1 个的速度自动拉完（右下角常驻小条可暂停/继续/清空）。扩展自带页面 `dashboard.html`（拉黑任务看板）按任务（来源）显示进度，入口在插件弹窗与队列小条。纯 vanilla JS，无构建。
 
 ## 铁律
 
@@ -9,6 +9,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 - **每个模块统一用双导出 shim**：Node 环境 `module.exports`，浏览器环境 `Object.assign(window.WB, api)`。新建文件照抄现有模块（如 `whitelist.js`）的写法。（`config-bridge.js` 是唯一例外——它是跑在页面主世界的独立注入脚本，不挂在 `window.WB` 上、不被任何模块 `require`，因此不需要这个 shim，不要误当成遗漏去补。）`core.js`、`queue.js` 与 `tasklog.js` 的 shim 额外兼容 `self`（service worker 里没有 `window`，挂到 `self.WB`），改这三个文件的 shim 时不要删掉这一支。
 - **目标用户只能经 `uid.js` 的 `parseProfilePath` + `resolveTargetUser`（`/ajax/profile/info?uid|screen_name|custom=`）确定**——`/n/昵称`、个性域名主页的 URL/DOM 里没有 uid（A.6.1）。不要加回 `[data-uid]`、内联脚本 `"oid"` 之类猜测兜底：取错 uid = 拉黑错人的关注。
 - **点赞者双通道（A.6.6）**：`likers.fetchPostLikers` 先走 m.weibo.cn（`API_SPEC.postLikersM`，经 `background.js` 代理，`core.mGet`），撞 418 / 出错再回落 weibo.com 并取并集。`background.js` 只代理白名单只读路径（`isAllowedPath`），**不要把它改成通用代理**；新增 m 站路径先在 A.6.6 实测记录。`paginate` 的每页条数/墙页数取 `spec.pageSize`/`spec.wallPages`，缺省 20/10。
+- **mymblog 列表混有 TA 赞过的别人的帖子（A.6.8），挑帖必须按 `user.id === 目标 uid` 过滤，不要改成按 mblogid 或去掉过滤。**（`likers.js` 的 `pickPosts` / `scanRecentPosts`，主页一键抓取用。）
 - **`paginate()` 遇空页不能当到底**：非本人列表第 11 页起被墙，但 `ceil(total/20)` 那一页会漏出数据（A.6.2）；`count` 被服务端压到 20。改分页逻辑前先读 A.6.2。
 - **白名单逻辑只有 `whitelist.js` 的 `buildMyWhitelist` 一份**，供关注拉黑和点赞拉黑共用，不要另写一套。缓存是**增量校验**而非定时过期（2026-12-19）：全量后长期保留，10 分钟内零请求复用；之后每次只拉"我的关注"第 1 页，`total_number` 与全量那次一致且第 1 页的人全在缓存里才复用，否则全量；7 天强制全量。比对的是缓存记录里的 `total`（全量时的 `total_number`），**不要改成比缓存人数**——两者常不相等（A.6.2），改了会每次都判不一致、退回全量。`endReason==='max'` 的截断结果不写 `total`。扩展重载后旧页面的 storage 失效必须报"请刷新页面"，不能吞成"没缓存"（那正是"每次都重抓白名单"的成因之一）。
 - **队列状态只归后台 `queue.js` 服务（`createQueueService`，在 `background.js` 里实例化）所有，内容脚本不得直接读写 `wb_queue_*` 存储**——一律经 `queuerunner.js` 的 `queueCall(op, …)` 发 `{type:'wb-queue'}` 消息。后台单线程串行处理消息，这是"入队/暂停/上报/执行权"无竞态的唯一保证；内容脚本直接写存储会绕过执行权租约与吊销，造成两个标签页同时拉黑或把暂停改回运行。暂停只有用户点「继续」能解除，入队、重开浏览器、换标签页接手都不得解除。

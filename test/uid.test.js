@@ -109,45 +109,45 @@ test('resolveTargetUser：name 主页用 screen_name= 并对中文 encodeURIComp
   const { calls, get } = recordingGet({ ok: 1, data: { user: { id: 8100000002, idstr: '8100000002', screen_name: '示例博主甲' } } });
   const r = await resolveTargetUser({ weiboGet: get, pathname: '/n/%E7%A4%BA%E4%BE%8B%E5%8D%9A%E4%B8%BB%E7%94%B2' });
   assert.deepStrictEqual(calls, ['/ajax/profile/info?screen_name=%E7%A4%BA%E4%BE%8B%E5%8D%9A%E4%B8%BB%E7%94%B2']);
-  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲', friendsCount: null });
 });
 
 test('resolveTargetUser：custom 主页用 custom= 且编码', async () => {
   const { calls, get } = recordingGet({ ok: 1, data: { user: { idstr: '2803301701', screen_name: '人民日报' } } });
   const r = await resolveTargetUser({ weiboGet: get, pathname: '/p/a b&c' });
   assert.deepStrictEqual(calls, ['/ajax/profile/info?custom=a%20b%26c']);
-  assert.deepStrictEqual(r, { uid: '2803301701', screenName: '人民日报' });
+  assert.deepStrictEqual(r, { uid: '2803301701', screenName: '人民日报', friendsCount: null });
 });
 
 test('resolveTargetUser：uid 主页用 uid= 取显示名', async () => {
   const { calls, get } = recordingGet({ ok: 1, data: { user: { idstr: '8100000002', screen_name: '示例博主甲' } } });
   const r = await resolveTargetUser({ weiboGet: get, pathname: '/u/8100000002' });
   assert.deepStrictEqual(calls, ['/ajax/profile/info?uid=8100000002']);
-  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲', friendsCount: null });
 });
 
-test('resolveTargetUser：uid 主页 profile/info 失败仍返回 {uid, screenName:null}', async () => {
+test('resolveTargetUser：uid 主页 profile/info 失败仍返回 {uid, screenName:null, friendsCount:null}', async () => {
   const get = async () => { throw new Error('接口返回 HTTP 418'); };
   const r = await resolveTargetUser({ weiboGet: get, pathname: '/u/8100000002' });
-  assert.deepStrictEqual(r, { uid: '8100000002', screenName: null });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: null, friendsCount: null });
 });
 
 test('resolveTargetUser：uid 主页 profile/info 返回的用户与路径不一致时，不采用其显示名（防显示错人）', async () => {
-  const { get } = recordingGet({ ok: 1, data: { user: { idstr: '1111111111', screen_name: '别人' } } });
+  const { get } = recordingGet({ ok: 1, data: { user: { idstr: '1111111111', screen_name: '别人', friends_count: 999 } } });
   const r = await resolveTargetUser({ weiboGet: get, pathname: '/u/8100000002' });
-  assert.deepStrictEqual(r, { uid: '8100000002', screenName: null });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: null, friendsCount: null });
 });
 
 test('resolveTargetUser：abnormal 账号读 resp.user 而不是 resp.data.user', async () => {
   const { get } = recordingGet({ ok: 1, abnormal: true, user: { idstr: '8100000002', screen_name: '异常号' }, data: { user: { idstr: '1111111111' } } });
   const r = await resolveTargetUser({ weiboGet: get, pathname: '/n/x' });
-  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '异常号' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '异常号', friendsCount: null });
 });
 
 test('resolveTargetUser：idstr 缺失时用 id（number 转 string）', async () => {
   const { get } = recordingGet({ ok: 1, data: { user: { id: 8100000002, screen_name: '示例博主甲' } } });
   const r = await resolveTargetUser({ weiboGet: get, pathname: '/n/x' });
-  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲' });
+  assert.deepStrictEqual(r, { uid: '8100000002', screenName: '示例博主甲', friendsCount: null });
 });
 
 test('resolveTargetUser：返回的 uid 非法 / 用户对象缺失 → null', async () => {
@@ -176,6 +176,38 @@ test('resolveTargetUser：name/custom 下 weiboGet 抛错向上传播（UI 显�
   const get = async () => { throw new Error('用户不存在'); };
   await assert.rejects(resolveTargetUser({ weiboGet: get, pathname: '/n/x' }), /用户不存在/);
   await assert.rejects(resolveTargetUser({ weiboGet: get, pathname: '/rmrb' }), /用户不存在/);
+});
+
+// ── resolveTargetUser：friendsCount（主页一键抓取的估算用，A.6.1 profile/info 带 friends_count）──
+test('resolveTargetUser：uid / screen_name / custom 三种路径都返回 friendsCount（A.6.1 friends_count）', async () => {
+  const resp = { ok: 1, data: { user: { id: 8100000004, idstr: '8100000004', screen_name: '示例博主丙', friends_count: 560 } } };
+  for (const pathname of ['/u/8100000004', '/n/x', '/p/abc', '/abc']) {
+    const { get } = recordingGet(resp);
+    const r = await resolveTargetUser({ weiboGet: get, pathname });
+    assert.deepStrictEqual(r, { uid: '8100000004', screenName: '示例博主丙', friendsCount: 560 }, pathname);
+  }
+});
+
+test('resolveTargetUser：friends_count 为 0 时返回 0（不是 null）；数字字符串转数字；非法值 → null', async () => {
+  const cases = [[0, 0], ['137', 137], [-1, null], ['abc', null], [NaN, null], [null, null], [1.5, null]];
+  for (const [raw, want] of cases) {
+    for (const pathname of ['/u/8100000002', '/n/x']) {
+      const { get } = recordingGet({ ok: 1, data: { user: { idstr: '8100000002', screen_name: '示例博主甲', friends_count: raw } } });
+      const r = await resolveTargetUser({ weiboGet: get, pathname });
+      assert.strictEqual(r.friendsCount, want, `${pathname} ${JSON.stringify(raw)}`);
+    }
+  }
+});
+
+test('resolveTargetUser：uid 主页 profile/info 失败时 friendsCount === null', async () => {
+  for (const get of [
+    async () => { throw new Error('接口返回 HTTP 418'); },
+    async () => ({ ok: 1, data: {} }),
+  ]) {
+    const r = await resolveTargetUser({ weiboGet: get, pathname: '/u/8100000002' });
+    assert.strictEqual(r.uid, '8100000002');
+    assert.strictEqual(r.friendsCount, null);
+  }
 });
 
 test('extractMyUid 主来源 $CONFIG.uid，且不等于目标 oid', () => {

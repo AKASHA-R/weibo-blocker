@@ -133,7 +133,130 @@
     return out;
   }
 
-  const api = { fetchPostLikers, extractMblogidFromPost, extractPostPermalink, resolveNumericMid };
+  // ── 主页一键抓取：扫描本人微博、挑有赞帖、估算（docs/superpowers/specs/2026-12-19-profile-sweep-design.md）──
+  const SWEEP = {
+    N_DEFAULT: 50,
+    N_MAX: 200,
+    // mymblog 扫描的绝对页数上限（A.6.8：每页约 20–27 条，200 条本人帖约 10 页，留余量给混入的他人帖）
+    PAGE_CAP: 15,
+    // 单个来源的服务端墙：关注 ~200（A.6.2）、点赞者 ~200（A.6.3/A.6.6）。估算只用，不参与抓取。
+    SOURCE_WALL: 200,
+  };
+
+  // 用户输入的"扫最近多少条微博" → 1..N_MAX 的整数；空/非数字/≤0 回落 N_DEFAULT。
+  function resolveSweepN(raw) {
+    if (raw == null) return SWEEP.N_DEFAULT;
+    const s = String(raw).trim();
+    if (!s) return SWEEP.N_DEFAULT;
+    const n = Math.floor(Number(s));
+    if (!Number.isFinite(n) || n <= 0) return SWEEP.N_DEFAULT;
+    return Math.min(n, SWEEP.N_MAX);
+  }
+
+  // 从 mymblog 列表条目里挑出 TA 本人的帖子（A.6.8）。
+  // ⚠️ mymblog 混有 TA 赞过的别人的帖子（带「TA昨天赞过的微博」标题，可能是置顶位或高赞），
+  //    归属只能按 user.id === 目标 uid 判断，mblogid 判断不了归属。缺 user 的条目一律丢弃（不 fail-open）。
+  // 返回 { own, picked }：
+  //  - own：本人帖按 idstr 去重，保留列表原序的前 n 条，再并上 n 条之外的置顶帖（isTop）；
+  //  - picked：own 中 likes > 0 的，按点赞数降序（相同保持原序）——即抓取顺序。
+  function pickPosts(items, targetUid, n) {
+    const target = core.normalizeUid(targetUid);
+    const limit = resolveSweepN(n);
+    const all = [];
+    const seen = new Set();
+    if (!target || !Array.isArray(items)) return { own: [], picked: [] };
+    for (const item of items) {
+      if (!item || !item.user || typeof item.user !== 'object') continue;
+      const owner = core.normalizeUid(item.user.idstr || item.user.id);
+      if (owner !== target) continue;
+      const mid = String(item.idstr || item.id || '');
+      if (!/^\d+$/.test(mid) || seen.has(mid)) continue;   // 数字 mid 才能给点赞接口（A.6.6）
+      seen.add(mid);
+      const likes = Number(item.attitudes_count);
+      all.push({
+        mid,
+        mblogid: item.mblogid ? String(item.mblogid) : '',
+        likes: Number.isFinite(likes) && likes > 0 ? likes : 0,
+        isTop: !!item.isTop,
+        isRepost: !!item.retweeted_status,
+      });
+    }
+    const own = all.filter((p, i) => i < limit || p.isTop);
+    const picked = own.filter((p) => p.likes > 0).sort((a, b) => b.likes - a.likes);  // Array#sort 稳定
+    return { own, picked };
+  }
+
+  // 按页扫 mymblog，直到本人帖（去重后）累计 ≥ n、某页 list 为空、或到 PAGE_CAP 页。
+  // 页间节奏走 throttle（缺省 core.FETCH_PACING + 418 冷却 COOLDOWN）；单线程逐页，不并发。
+  // 418 冷却用尽 → 返回已扫部分（endReason 'ratelimited'，带 error）；用户中断 → 'stopped'；
+  // 其他错误（ok:0、HTTP 错误）照常上抛——与 paginate 一致，不把接口错误吞成"没有帖子"（铁律 H5）。
+  // opts: { weiboGet, throttle, shouldStop, onCooldown, onProgress(scannedOwnCount, page) }
+  // 返回 { own, picked, pages, endReason: 'enough'|'empty'|'pagecap'|'ratelimited'|'stopped', error? }
+  async function scanRecentPosts(targetUid, n, opts = {}) {
+    const uid = core.normalizeUid(targetUid);
+    const limit = resolveSweepN(n);
+    const get = opts.weiboGet || core.weiboGet;
+    const shouldStop = opts.shouldStop || (() => false);
+    const throttle = opts.throttle
+      || core.createThrottle({ ...core.FETCH_PACING, shouldStop, onCooldown: opts.onCooldown });
+    const spec = core.API_SPEC.userPosts;
+    const items = [];
+    const ownSeen = new Set();
+    let pages = 0;
+    let endReason = 'pagecap';
+    let error = null;
+
+    for (let p = 1; p <= SWEEP.PAGE_CAP; p++) {
+      if (shouldStop()) { endReason = 'stopped'; break; }
+      let resp;
+      try {
+        resp = await throttle.run(() => {
+          if (shouldStop()) throw new core.StoppedError();
+          return get(spec.url(p, uid));
+        });
+      } catch (e) {
+        if (e && e.code === 'RATE_LIMITED') { endReason = 'ratelimited'; error = e; break; }
+        if (e && e.code === 'STOPPED') { endReason = 'stopped'; break; }
+        throw e;
+      }
+      pages++;
+      const list = spec.list(resp);
+      if (!list.length) { endReason = 'empty'; break; }
+      for (const item of list) {
+        items.push(item);
+        if (item && item.user && core.normalizeUid(item.user.idstr || item.user.id) === uid) {
+          const mid = String(item.idstr || item.id || '');
+          if (/^\d+$/.test(mid)) ownSeen.add(mid);
+        }
+      }
+      if (typeof opts.onProgress === 'function') {
+        try { opts.onProgress(ownSeen.size, p); } catch (e) { core.warn('scanRecentPosts: onProgress 回调出错（已忽略）', e); }
+      }
+      if (ownSeen.size >= limit) { endReason = 'enough'; break; }
+    }
+
+    if (endReason === 'ratelimited') core.warn(`scanRecentPosts: 扫描微博列表触发限流，返回已扫的 ${pages} 页`);
+    const out = { ...pickPosts(items, uid, limit), pages, endReason };
+    if (error) out.error = error;
+    return out;
+  }
+
+  // 估算"预计最多"人数：关注 min(friendsCount, 200)（未知按 200），每条有赞帖 min(likes, 200)。
+  // 只是上限——墙内还会被博主自保护过滤一部分（A.6.2 #2），且跨来源去重前计。
+  function estimateSweep(friendsCount, picked) {
+    const W = SWEEP.SOURCE_WALL;
+    const fc = typeof friendsCount === 'number' && Number.isFinite(friendsCount) && friendsCount >= 0 ? friendsCount : W;
+    const follows = Math.min(fc, W);
+    let likers = 0;
+    for (const p of picked || []) {
+      const l = Number(p && p.likes);
+      if (Number.isFinite(l) && l > 0) likers += Math.min(l, W);
+    }
+    return { follows, likers, total: follows + likers };
+  }
+
+  const api = { fetchPostLikers, extractMblogidFromPost, extractPostPermalink, resolveNumericMid,
+    SWEEP, resolveSweepN, pickPosts, scanRecentPosts, estimateSweep };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

@@ -67,8 +67,18 @@
     return user && typeof user === 'object' ? user : null;
   }
 
+  // profile/info 的 user.friends_count（A.6.1 实测为数字）→ 非负整数；缺失/非法 → null。
+  // 只用于主页一键抓取的"预计最多"估算，取不到时估算方按墙上限 200 计。
+  function pickFriendsCount(user) {
+    if (!user) return null;
+    let v = user.friends_count;
+    if (typeof v === 'string' && /^\d+$/.test(v.trim())) v = Number(v.trim());
+    return (typeof v === 'number' && Number.isInteger(v) && v >= 0) ? v : null;
+  }
+
   // 解析当前主页的目标用户（A.6.1：官方 Profile 组件同样走 /ajax/profile/info）。
-  // 返回 {uid, screenName} 或 null（不是主页 / 返回的 uid 不合法）。
+  // 返回 {uid, screenName, friendsCount} 或 null（不是主页 / 返回的 uid 不合法）。
+  // friendsCount 取不到（含 uid 路径下 profile/info 失败、返回的不是同一个人）时为 null。
   // name/custom 下 weiboGet 的异常（ok:0、HTTP 错误）原样向上抛，让 UI 显示真实原因。
   async function resolveTargetUser(opts = {}) {
     const get = opts.weiboGet || core.weiboGet;
@@ -79,19 +89,22 @@
     if (!parsed) return null;
 
     if (parsed.kind === 'uid') {
-      // 只为拿显示名给用户确认身份；失败不影响 uid 本身。
+      // 只为拿显示名（给用户确认身份）与关注数（一键抓取估算用）；失败不影响 uid 本身。
       let screenName = null;
+      let friendsCount = null;
       try {
         const user = pickProfileUser(await get(`/ajax/profile/info?uid=${parsed.value}`));
         if (user) {
           const got = String(user.idstr || user.id || '');
-          if (!got || got === parsed.value) screenName = user.screen_name || null;
-          else core.warn(`resolveTargetUser: profile/info 返回的 uid ${got} 与路径 ${parsed.value} 不一致，忽略其显示名`);
+          if (!got || got === parsed.value) {
+            screenName = user.screen_name || null;
+            friendsCount = pickFriendsCount(user);
+          } else core.warn(`resolveTargetUser: profile/info 返回的 uid ${got} 与路径 ${parsed.value} 不一致，忽略其显示名与关注数`);
         }
       } catch (e) {
         core.warn('resolveTargetUser: profile/info 取显示名失败（不影响目标 UID）', e && e.message);
       }
-      return { uid: parsed.value, screenName };
+      return { uid: parsed.value, screenName, friendsCount };
     }
 
     const param = parsed.kind === 'name' ? 'screen_name' : 'custom';
@@ -100,7 +113,7 @@
     if (!user) return null;
     const uid = String(user.idstr || user.id || '');
     if (!/^\d{5,12}$/.test(uid)) return null;
-    return { uid, screenName: user.screen_name || null };
+    return { uid, screenName: user.screen_name || null, friendsCount: pickFriendsCount(user) };
   }
 
   // 我的 UID（登录用户）——主来源以 docs/observations.md A.1 实测为准
