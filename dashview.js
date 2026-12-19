@@ -183,7 +183,8 @@
     let pauseText = '';
     if (qv.status === 'paused') {
       const code = qv.pause && qv.pause.code;
-      pauseText = hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user;
+      pauseText = (hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user)
+        + core.queueRetryNote(qv.pause, queue && queue.autoRetries);   // 与小条同源：几点自动重试 / 已停止 / 已用完
     }
 
     const live = metas.filter((m) => m && m.id);
@@ -214,6 +215,7 @@
     return {
       status: qv.status,
       pauseText,
+      autoRetryPending: qv.status === 'paused' && core.queueRetryPending(qv.pause),   // 看板据此显示「停止自动重试」
       remaining: qv.itemCount,
       untracked,
       todayBlocked: today.size,

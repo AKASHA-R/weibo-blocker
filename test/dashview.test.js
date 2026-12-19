@@ -460,3 +460,14 @@ test('类型标签：关注类为「关注」', () => {
   const sum = V.summarize({ queue: Q([], 'idle'), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': {} }, now: NOW });
   assert.strictEqual(row(sum, 'follows:A').kindLabel, '关注');
 });
+
+test('看板暂停说明带自动重试信息，并标出是否可「停止自动重试」（与小条同源 core.queueRetryNote）', () => {
+  const V = require('../dashview.js');
+  const at = new Date(2026, 11, 19, 3, 5).getTime();
+  const q = { items: [{ uid: '1' }], status: 'paused', failed: [], autoRetries: 1, pause: { code: 'ratelimited', at: at - 1, retryAt: at } };
+  const sum = V.summarize({ queue: q, index: { tasks: [], owner: {} }, peopleByTask: {}, now: at - 1 });
+  assert.match(sum.pauseText, /；03:05 自动重试（第 2\/3 次）$/);
+  assert.strictEqual(sum.autoRetryPending, true);
+  const held = V.summarize({ queue: { ...q, pause: { code: 'ratelimited', at: 0, held: true } }, index: { tasks: [], owner: {} }, peopleByTask: {}, now: at });
+  assert.strictEqual(held.autoRetryPending, false);
+});

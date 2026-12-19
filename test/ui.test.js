@@ -527,10 +527,10 @@ test('describeQueue：会自动重试的暂停写明几点重试、第几次；�
   const Q2 = require('../queue.js');
   const at = new Date(2026, 11, 19, 3, 5).getTime();
   const base = { ...Q2.emptyState(), status: 'paused', items: [{ uid: '2', label: '', source: 's', addedAt: 0 }] };
-  assert.strictEqual(describeQueue({ ...base, autoRetries: 1, pause: { code: 'ratelimited', at: 0, retryAt: at } }).line2,
+  assert.strictEqual(describeQueue({ ...base, autoRetries: 1, pause: { code: 'ratelimited', at: at - 60000, retryAt: at } }).line2,
     '⏸ 触发微博限流，冷却后仍未恢复，已暂停；03:05 自动重试（第 2/3 次）（剩余 1 人已保留）');
-  assert.strictEqual(describeQueue({ ...base, autoRetries: 3, pause: { code: 'ratelimited', at: 0 } }).line2,
-    '⏸ 触发微博限流，冷却后仍未恢复，已暂停；已自动重试 3 次仍未恢复，请检查后手动点继续（剩余 1 人已保留）');
+  assert.strictEqual(describeQueue({ ...base, autoRetries: 3, pause: { code: 'ratelimited', at: 0, exhausted: true } }).line2,
+    '⏸ 触发微博限流，冷却后仍未恢复，已暂停；自动重试次数已用完，请检查后手动点继续（剩余 1 人已保留）');
   assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'user', at: 0 } }).line2, /自动重试/);
   assert.doesNotMatch(describeQueue({ ...base, autoRetries: 3, pause: { code: 'trial', at: 0 } }).line2, /自动重试/);
 });
@@ -544,4 +544,25 @@ test('describeQueue：运行中有人失败时，显示最近一个失败的人�
   assert.strictEqual(describeQueue(s).line2, '▶ 运行中（每秒 1 个，约 1 分钟）；最近失败原因：接口返回 HTTP 400');
   assert.strictEqual(describeQueue({ ...s, failed: [] }).line2, '▶ 运行中（每秒 1 个，约 1 分钟）');
   assert.strictEqual(describeQueue({ ...s, failed: [{ ...it('1'), failedAt: 1 }] }).line2, '▶ 运行中（每秒 1 个，约 1 分钟）');
+});
+
+test('自动重试文案与按钮：待重试时给「停止自动重试」；已停止 / 用完各有说明；常量与 queue.js 同源', () => {
+  const { describeQueue } = require('../ui.js');
+  const Q2 = require('../queue.js');
+  const core2 = require('../core.js');
+  assert.deepStrictEqual(Q2.AUTO_RETRY_DELAYS_MS, core2.AUTO_RETRY.delaysMs);
+  const base = { ...Q2.emptyState(), status: 'paused', items: [{ uid: '2', label: '', source: 's', addedAt: 0 }] };
+  const at = new Date(2026, 11, 19, 3, 5).getTime();
+  const pending = describeQueue({ ...base, autoRetries: 0, pause: { code: 'ratelimited', at: at - 600000, retryAt: at } });
+  assert.match(pending.line2, /；03:05 自动重试（第 1\/3 次）/);
+  assert.deepStrictEqual(pending.buttons, ['resume', 'clear', 'hold']);
+  const held = describeQueue({ ...base, pause: { code: 'ratelimited', at: 0, held: true } });
+  assert.match(held.line2, /；已停止自动重试，点继续才会恢复/);
+  assert.deepStrictEqual(held.buttons, ['resume', 'clear']);
+  assert.match(describeQueue({ ...base, pause: { code: 'fails', at: 0, exhausted: true } }).line2, /；自动重试次数已用完，请检查后手动点继续/);
+  // 跨天：23:55 暂停、00:55 重试 → 写明"次日"
+  const night = new Date(2026, 11, 19, 23, 55).getTime();
+  assert.match(describeQueue({ ...base, pause: { code: 'ratelimited', at: night, retryAt: night + 3600000 } }).line2, /；次日 00:55 自动重试/);
+  // 升级前留下的旧暂停（没有 retryAt / held / exhausted）：不显示任何自动重试说明
+  assert.doesNotMatch(describeQueue({ ...base, pause: { code: 'fails', at: 0 } }).line2, /自动重试/);
 });

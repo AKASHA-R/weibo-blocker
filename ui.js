@@ -36,9 +36,6 @@
     whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
   };
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-  // 与 queue.js 的 AUTO_RETRY_DELAYS_MS.length / AUTO_RETRY_CODES 保持一致（内容脚本不加载 queue.js，故在此重复）
-  const AUTO_RETRY_MAX = 3;
-  const AUTO_RETRY_PAUSES = new Set(['ratelimited', 'fails', 'whitelist']);
 
   // 失败数取"当前失败列表人数"而非累计计数：失败的人重新入队后从列表移除，累计数会与再次失败重复计算
   function describeQueue(state) {
@@ -59,18 +56,12 @@
       const why = hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user;
       // 连续失败暂停时带上最近一次的错误原因，不用开控制台就知道为什么停（2026-12-19 真机）
       const le = (code === 'fails' && s.lastError && s.lastError.message) ? `；最近错误：${s.lastError.message}` : '';
-      // 自动重试（queue.js AUTO_RETRY_*）：写明几点重试、第几次；用尽后写明要手动继续
-      let ar = '';
-      const retryAt = s.pause && s.pause.retryAt;
-      if (Number.isFinite(retryAt)) {
-        const d = new Date(retryAt);
-        const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-        ar = `；${hhmm} 自动重试（第 ${(s.autoRetries || 0) + 1}/${AUTO_RETRY_MAX} 次）`;
-      } else if (AUTO_RETRY_PAUSES.has(code) && (s.autoRetries || 0) >= AUTO_RETRY_MAX) {
-        ar = `；已自动重试 ${AUTO_RETRY_MAX} 次仍未恢复，请检查后手动点继续`;
-      }
+      // 自动重试说明与常量都在 core.js（queue.js / 看板同源）：几点重试、第几次；已停止 / 用完各有说明
+      const ar = core.queueRetryNote(s.pause, s.autoRetries);
       line2 = `⏸ ${why}${le}${ar}（剩余 ${left} 人已保留）`;
       buttons.push('resume', 'clear');
+      // 待自动重试时给「停止自动重试」：发 pause，后台去掉 retryAt（用户点了就必须停住）
+      if (core.queueRetryPending(s.pause)) buttons.push('hold');
     } else if (failedN) {
       line2 = `✅ 已跑完，失败 ${failedN} 人`;
       // 跑完只剩失败列表时也给「清空」：失败列表非空小条就常驻，确定性失败的人重新入队多半再失败，
@@ -859,8 +850,8 @@
 
   // ── 后台拉黑队列小条：所有微博页面右下角常驻，每 2 秒经后台 get 刷新（页面隐藏时跳过）──
   const QUEUE_BAR_POLL_MS = 2000;
-  const QUEUE_BTN_TEXT = { pause: '暂停', resume: '继续', clear: '清空', requeue: '失败的重新入队' };
-  const QUEUE_BTN_OP = { pause: 'pause', resume: 'resume', clear: 'clear', requeue: 'requeueFailed' };
+  const QUEUE_BTN_TEXT = { pause: '暂停', resume: '继续', clear: '清空', requeue: '失败的重新入队', hold: '停止自动重试' };
+  const QUEUE_BTN_OP = { pause: 'pause', resume: 'resume', clear: 'clear', requeue: 'requeueFailed', hold: 'pause' };
   let queueBarRefresh = null;
   function refreshQueueBar() { if (queueBarRefresh) queueBarRefresh(); }
 

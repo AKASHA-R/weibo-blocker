@@ -304,6 +304,12 @@
         b.dataset.fk = 'op:resume';
         b.addEventListener('click', () => dashAct(b, 'resume'));
         after(b);
+        if (sum.autoRetryPending) {                        // 到点会自己开跑：给用户一个停住它的入口（发 pause）
+          const h = el('button', 'btn', '停止自动重试');
+          h.dataset.fk = 'op:hold';
+          h.addEventListener('click', () => dashAct(h, 'pause'));
+          after(h);
+        }
       }
       if (sum.failedTotal > 0) {
         const b = el('button', 'btn', `失败的重新入队（全部 ${fmt(sum.failedTotal)} 人）`);

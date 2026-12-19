@@ -18,8 +18,11 @@
   // FAIL_ABORT 人，队列会无限打下去。最近 RATE_WINDOW 个有结论的人（成功 / 失败；白名单跳过不算）里失败 ≥ RATE_FAILS 就暂停。
   const RATE_WINDOW = 10;
   const RATE_FAILS = 5;
-  const AUTO_RETRY_DELAYS_MS = [10 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
-  const AUTO_RETRY_CODES = new Set(['ratelimited', 'fails', 'whitelist']);
+  // 另有每日上限 AUTO_RETRY.dailyMax：只有"新拉黑成功"（ok）才清连续计数——重复拉黑（already）不走风控，说明不了问题；
+  // 即使每轮都成功 1 人，24 小时内自动恢复也不超过 dailyMax 次（对抗审查：否则全天每 20 分钟去碰一次风控）。
+  const AUTO_RETRY_DELAYS_MS = core.AUTO_RETRY.delaysMs;
+  const AUTO_RETRY_CODES = new Set(core.AUTO_RETRY.codes);
+  const AUTO_RETRY_DAY_MS = 24 * 3600 * 1000;
   const WHITELIST_MAX_AGE_MS = 3600000;  // 运行中白名单超过 1 小时在下一个人之前再刷新
   const LEASE_MS = 30000;                // 执行权租约 30 秒无续约即失效
 
@@ -37,7 +40,8 @@
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
       recent: [],                                          // 最近 RATE_WINDOW 个有结论的人：1 失败 / 0 成功（继续后清空）
-      autoRetries: 0,                                      // 连续自动重试次数；有人拉黑成功或用户点继续即清零
+      autoRetries: 0,                                      // 连续自动重试次数；有人新拉黑成功或用户点继续即清零
+      autoLog: [],                                         // 最近 24 小时内每次自动恢复的时间（每日上限用）
       lastError: null,                                     // 最近一次失败 { uid, message, at }；成功后清空
     };
   }
@@ -75,7 +79,7 @@
     // 已在失败列表里的人重新入队：从失败列表收回，避免同一人同时出现在两处
     if (taken.size) s.failed = s.failed.filter((f) => !taken.has(f.uid));
     // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
-    if (s.status === 'idle' && s.items.length) s.status = 'running';
+    if (s.status === 'idle' && s.items.length) { s.status = 'running'; s.autoRetries = 0; }   // 新一批：自动重试重新计数
     return { state: s, added, dupes };
   }
 
@@ -83,16 +87,23 @@
   // 暂停信息：可自动重试的原因且次数没用完时带 retryAt
   function makePause(s, code, now) {
     const p = { code, at: now };
+    if (!AUTO_RETRY_CODES.has(code)) return p;
+    // 首次试跑闸门已到点、等用户确认：不自动重试（否则自动恢复后不经确认又多发请求）
+    if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT) return p;
     const n = s.autoRetries || 0;
-    if (AUTO_RETRY_CODES.has(code) && n < AUTO_RETRY_DELAYS_MS.length) p.retryAt = now + AUTO_RETRY_DELAYS_MS[n];
+    const today = (Array.isArray(s.autoLog) ? s.autoLog : []).filter((t) => now - t < AUTO_RETRY_DAY_MS).length;
+    if (n < AUTO_RETRY_DELAYS_MS.length && today < core.AUTO_RETRY.dailyMax) p.retryAt = now + AUTO_RETRY_DELAYS_MS[n];
+    else p.exhausted = true;
     return p;
   }
 
   // 到点的自动重试：恢复运行并记 1 次；没到点 / 不是可自动重试的暂停 → 原样返回同一个引用
   function autoResumeDue(state, now) {
     const p = state && state.pause;
-    if (!state || state.status !== 'paused' || !p || !Number.isFinite(p.retryAt) || now < p.retryAt) return state;
+    if (!state || state.status !== 'paused' || !p || p.held || !AUTO_RETRY_CODES.has(p.code)
+      || !Number.isFinite(p.retryAt) || now < p.retryAt) return state;
     const s = clone(state);
+    s.autoLog = (Array.isArray(s.autoLog) ? s.autoLog : []).filter((t) => now - t < AUTO_RETRY_DAY_MS).concat(now);
     s.pause = null;
     s.consecutiveFail = 0;
     s.recent = [];
@@ -127,7 +138,7 @@
       s.counts.done++;                                     // done = 成功总数，already 是其子集
       if (result === 'already') s.counts.already++;
       s.consecutiveFail = 0;
-      s.autoRetries = 0;                                   // 有人拉黑成功：自动重试重新计数
+      if (result === 'ok') s.autoRetries = 0;              // 新拉黑成功才算恢复；already 不走风控，不清
       s.lastError = null;
       pushRecent(s, 0);
     } else if (result === 'skipped') {
@@ -172,7 +183,14 @@
 
   function pauseQueue(state, code, now) {
     const s = clone(state);
-    if (s.status === 'paused') return s;                   // 已暂停：保留第一个原因（如 trial 不被 user 覆盖）
+    if (s.status === 'paused') {                           // 已暂停：保留第一个原因（如 trial 不被 user 覆盖）
+      // 但用户点了暂停就必须停住：去掉待执行的自动重试（对抗审查：否则到点照样自己开跑）
+      if (code === 'user' && s.pause && Number.isFinite(s.pause.retryAt)) {
+        const { retryAt, ...rest } = s.pause;              // eslint-disable-line no-unused-vars
+        s.pause = { ...rest, held: true };
+      }
+      return s;
+    }
     s.status = 'paused';
     s.pause = makePause(s, code, now);
     return s;

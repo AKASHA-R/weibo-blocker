@@ -25,7 +25,7 @@ test('emptyState：空闲、无暂停、计数全 0、试跑未通过', () => {
   assert.deepStrictEqual(Q.emptyState(), {
     items: [], status: 'idle', pause: null,
     counts: { done: 0, already: 0, failed: 0, skipped: 0 },
-    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, recent: [], autoRetries: 0, lastError: null,
+    failed: [], consecutiveFail: 0, trial: { sent: 0, passed: false }, recent: [], autoRetries: 0, autoLog: [], lastError: null,
   });
   assert.strictEqual(Q.head(Q.emptyState()), null);
 });
@@ -472,7 +472,7 @@ test('自动重试间隔递增 10→30→60 分钟；第 3 次重试后再暂停
   s = Q.autoResumeDue(s, s.pause.retryAt);
   assert.strictEqual(s.autoRetries, 3);
   s = Q.pauseQueue(s, 'ratelimited', 20000);
-  assert.deepStrictEqual(s.pause, { code: 'ratelimited', at: 20000 });          // 彻底停，等用户
+  assert.deepStrictEqual(s.pause, { code: 'ratelimited', at: 20000, exhausted: true });   // 彻底停，等用户
   assert.strictEqual(Q.autoResumeDue(s, 1e15), s);
 });
 test('自动重试后只要有人拉黑成功就重新计数；用户手动点继续也重新计数', () => {
@@ -542,4 +542,65 @@ test('继续（手动或自动）后重新计数：连续失败与失败率窗�
   t = Q.autoResumeDue(t, t.pause.retryAt);
   t = feed(t, 'FO', 1).s;
   assert.strictEqual(t.status, 'running');                      // 自动恢复后窗口清零：1 人失败不会立刻再停
+});
+
+// ── 2026-12-19 对抗审查 2c5d8a9（自动重试）──
+test('用户点暂停必须压住自动重试：自动暂停后再点暂停 → 去掉 retryAt、标 held，到点也不恢复', () => {
+  const p = Q.pauseQueue(three(), 'ratelimited', 1000);
+  const u = Q.pauseQueue(p, 'user', 2000);
+  assert.strictEqual(u.pause.code, 'ratelimited');              // 原因保留用于显示
+  assert.strictEqual(u.pause.retryAt, undefined);
+  assert.strictEqual(u.pause.held, true);
+  assert.strictEqual(Q.autoResumeDue(u, 1e15), u);
+  assert.strictEqual(Q.resumeQueue(u).status, 'running');       // 点继续照常恢复
+});
+test('autoResumeDue 只认可自动重试的原因：user 暂停即使带脏的 retryAt 也不恢复', () => {
+  const s = { ...Q.pauseQueue(three(), 'user', 1), };
+  s.pause = { code: 'user', at: 1, retryAt: 5 };
+  assert.strictEqual(Q.autoResumeDue(s, 1e15), s);
+});
+test('重复拉黑成功（already）不算风控解除：不清自动重试计数；新拉黑成功（ok）才清', () => {
+  let s = Q.pauseQueue(three(), 'ratelimited', 0);
+  s = Q.autoResumeDue(s, s.pause.retryAt);
+  s = Q.applyResult(s, '1', 'already', 1);
+  assert.strictEqual(s.autoRetries, 1);
+  s = Q.applyResult(s, '2', 'ok', 2);
+  assert.strictEqual(s.autoRetries, 0);
+});
+test('每日上限：24 小时内自动恢复满 6 次后不再给 retryAt（即使每轮都有人成功），标 exhausted；过了 24 小时恢复', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(50), 's', 1).state; s.trial.passed = true;
+  let t = 0;
+  for (let i = 0; i < 6; i++) {
+    s = Q.pauseQueue(s, 'ratelimited', t);
+    assert.ok(Number.isFinite(s.pause.retryAt), `第 ${i + 1} 次应可自动重试`);
+    t = s.pause.retryAt;
+    s = Q.autoResumeDue(s, t);
+    s = Q.applyResult(s, Q.head(s).uid, 'ok', t + 1);           // 每轮成功 1 人 → 计数清零，仍受每日上限约束
+  }
+  s = Q.pauseQueue(s, 'ratelimited', t + 10);
+  assert.strictEqual(s.pause.retryAt, undefined);
+  assert.strictEqual(s.pause.exhausted, true);
+  let later = Q.resumeQueue(s);
+  later = Q.pauseQueue(later, 'ratelimited', t + 25 * 3600 * 1000);
+  assert.ok(Number.isFinite(later.pause.retryAt));
+});
+test('连续 3 次自动重试无人成功后再暂停：标 exhausted', () => {
+  let s = Q.pauseQueue(three(), 'ratelimited', 0);
+  for (let i = 0; i < 3; i++) { s = Q.autoResumeDue(s, s.pause.retryAt); s = Q.pauseQueue(s, 'ratelimited', s.autoLog[s.autoLog.length - 1] + 5); }
+  assert.deepStrictEqual([s.pause.retryAt, s.pause.exhausted], [undefined, true]);
+});
+test('试跑闸门待确认时不自动重试：第 300 个请求同时触发连续失败暂停 → 不带 retryAt', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(400), 's', 1).state;
+  s = reportN(s, 297, 'ok');
+  s = reportN(s, 3, 'fail');
+  assert.strictEqual(s.trial.sent, 300);
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.strictEqual(s.pause.retryAt, undefined);
+});
+test('新一批入队把空闲队列拉起来时，自动重试计数清零（不把上一批的次数带过来）', () => {
+  let s = Q.pauseQueue(Q.enqueue(Q.emptyState(), uids(1), 's', 1).state, 'ratelimited', 0);
+  s = Q.autoResumeDue(s, s.pause.retryAt);
+  s = Q.applyResult(s, '1', 'fail', 5);
+  assert.strictEqual(s.status, 'idle');
+  assert.strictEqual(Q.enqueue(s, [e('7')], 's', 9).state.autoRetries, 0);
 });
