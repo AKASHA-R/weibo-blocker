@@ -490,3 +490,58 @@ test('createTaskLog.removeTask：用队列状态的 failed 判断失败者', asy
   assert.strictEqual(r.removed, false);
   assert.match(r.reason, /失败/);
 });
+
+test('recordToday：ok/already 记入当日名单并去重，跨天重置，其他结果不记，不修改入参', () => {
+  const t0 = new Date(2026, 11, 19, 9).getTime();
+  const base = T.emptyIndex();
+  let idx = T.recordToday(base, ' 7 ', 'ok', t0);
+  assert.deepStrictEqual(base, { tasks: [], owner: {} });
+  idx = T.recordToday(idx, 7, 'already', t0 + 1000);
+  idx = T.recordToday(idx, '8', 'fail', t0 + 2000);
+  idx = T.recordToday(idx, '9', 'skipped', t0 + 2000);
+  assert.deepStrictEqual(idx.today, { day: new Date(2026, 11, 19).getTime(), uids: ['7'] });
+  const next = T.recordToday(idx, '10', 'ok', new Date(2026, 11, 20, 0, 5).getTime());
+  assert.deepStrictEqual(next.today, { day: new Date(2026, 11, 20).getTime(), uids: ['10'] });
+});
+
+test('当日名单随 recordEnqueue / removeTask 等操作保留', () => {
+  const t0 = new Date(2026, 11, 19, 9).getTime();
+  let idx = T.recordToday(T.emptyIndex(), '7', 'ok', t0);
+  const r = T.recordEnqueue(idx, {}, { task, source: 's', entries: ent('1'), inQueueBefore: [] }, t0);
+  assert.deepStrictEqual(r.index.today.uids, ['7']);
+  const rm = T.removeTask(r.index, A_ID, [], []);
+  assert.strictEqual(rm.removed, true);
+  assert.deepStrictEqual(rm.index.today.uids, ['7']);
+});
+
+test('createTaskLog：不属于任何任务的人被拉黑也记入今日名单；移除任务后今日名单不变', async () => {
+  const data = {};
+  const store = { get: async (k) => { const o = {}; for (const x of [].concat(k)) if (x in data) o[x] = data[x]; return o; },
+    set: async (o) => { Object.assign(data, o); }, remove: async (k) => { delete data[k]; } };
+  const t0 = new Date(2026, 11, 19, 9).getTime();
+  const log = T.createTaskLog({ store, warn: () => {}, now: () => t0 });
+  const q0 = Q.emptyState();
+  const q1 = Q.enqueue(q0, ent('1', '2'), 's', 1).state;
+  log.onQueueCommit({ op: 'enqueue', myUid: '9', msg: { task, source: 's', entries: ent('1') }, before: q0, after: q1 });
+  const q2 = Q.applyResult(q1, '1', 'ok', 2);
+  log.onQueueCommit({ op: 'report', myUid: '9', msg: { uid: '1', result: 'ok' }, before: q1, after: q2 });
+  const q3 = Q.applyResult(q2, '2', 'ok', 3);   // 2 不属于任何任务
+  log.onQueueCommit({ op: 'report', myUid: '9', msg: { uid: '2', result: 'ok' }, before: q2, after: q3 });
+  await log.idle('9');
+  assert.deepStrictEqual(data.wb_tasks_9.today.uids.sort(), ['1', '2']);
+  assert.strictEqual((await log.removeTask('9', A_ID, q3)).removed, true);
+  assert.deepStrictEqual(data.wb_tasks_9.today.uids.sort(), ['1', '2']);
+});
+
+test('recordEnqueue：同来源再入队没带昵称时，不用空昵称与兜底标题覆盖已有昵称与标题', () => {
+  const t1 = { kind: 'likers', postId: 'P', targetUid: '2002', targetName: '博主甲', title: '@博主甲 的一条微博' };
+  const r1 = T.recordEnqueue(T.emptyIndex(), {}, { task: t1, source: 's', entries: ent('1'), inQueueBefore: [] }, 1);
+  const t2 = { kind: 'likers', postId: 'P', targetUid: '2002', targetName: null, title: null, fetchedCount: 3 };
+  const r2 = T.recordEnqueue(r1.index, r1.people, { task: t2, source: 's2', entries: ent('2'), inQueueBefore: ['1'] }, 2);
+  const m = r2.index.tasks[0];
+  assert.strictEqual(m.title, '@博主甲 的一条微博');
+  assert.strictEqual(m.targetName, '博主甲');
+  const t3 = { ...t2, targetName: '' };
+  const r3 = T.recordEnqueue(r2.index, r2.people, { task: t3, source: 's3', entries: ent('3'), inQueueBefore: [] }, 3);
+  assert.strictEqual(r3.index.tasks[0].targetName, '博主甲');
+});

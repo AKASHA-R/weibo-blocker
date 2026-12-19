@@ -17,7 +17,7 @@
     whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
   };
 
-  const KIND_LABEL = { follows: '的关注', likers: '点赞者', source: '来源' };
+  const KIND_LABEL = { follows: '关注', likers: '点赞者', source: '来源' };
 
   // 任务列表排序：进行中 → 排队中 → 已暂停 → 有失败 → 有待核对 → 已清空 → 可见部分已拉完
   const STATE_ORDER = { running: 0, waiting: 1, paused: 2, failed: 3, unverified: 4, cleared: 5, done: 6 };
@@ -202,6 +202,9 @@
         if (rec.status === 'queued' && qv.inQueue.has(uid)) claimed.add(uid);
       }
     }
+    // 索引里的当日已拉黑名单（含不属于任何任务、或任务已被移除的人），与人员记录取并集
+    const td = index && index.today;
+    if (td && td.day === t0 && Array.isArray(td.uids)) for (const u of td.uids) today.add(String(u));
     let untracked = 0;
     for (const uid of qv.uids) if (!claimed.has(uid)) untracked++;
 

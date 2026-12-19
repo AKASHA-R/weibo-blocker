@@ -317,7 +317,7 @@
     const notes = [];
     if (sum && sum.status === 'paused' && sum.pauseText) notes.push(['note pause', sum.pauseText]);
     if (sum && sum.untracked > 0) {
-      notes.push(['note', `队列中有 ${fmt(sum.untracked)} 人不属于任何任务（看板上线前入队）`]);
+      notes.push(['note', `队列中有 ${fmt(sum.untracked)} 人不属于任何任务（看板上线前入队，或任务记录写入失败）`]);
     }
     if (ui.flash && Date.now() < ui.flashUntil) notes.push(['note info', ui.flash]);
     if (notes.length) {

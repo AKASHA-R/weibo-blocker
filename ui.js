@@ -100,7 +100,7 @@
     return {
       kind,
       targetUid: uid,
-      targetName: name,
+      targetName: name || null,   // 没拿到昵称给 null：同来源再入队时不覆盖已记下的昵称
       postId: postId != null && String(postId) ? String(postId) : null,
       title: title ? String(title) : (name ? '@' + name : `UID ${uid || ''}`) + suffix,
       totalCount: cut ? null : (f.total ?? null),

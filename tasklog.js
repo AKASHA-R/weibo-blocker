@@ -55,7 +55,11 @@
     const fresh = { ...(task || {}) };
     // source 兜底标题只用于新建任务；已有任务没带 title 时保留旧标题
     if (!old && fresh.title == null && source != null && String(source)) fresh.title = String(source);
+    // 已有任务、这次没拿到昵称（空串或缺失）时：空昵称不覆盖旧昵称，按 UID 兜底生成的标题也不覆盖带昵称的旧标题
+    const noName = fresh.targetName == null || String(fresh.targetName) === '';
     for (const k of META_FIELDS) {
+      if (k === 'targetName' && noName) continue;
+      if (k === 'title' && old && noName && old.targetName) continue;
       const v = cleanField(k, fresh[k]);
       if (v != null) meta[k] = v;
     }
@@ -70,7 +74,29 @@
   }
 
   function copyIndex(index) {
-    return { tasks: (index.tasks || []).slice(), owner: { ...(index.owner || {}) } };
+    const out = { tasks: (index.tasks || []).slice(), owner: { ...(index.owner || {}) } };
+    if (index.today) out.today = { day: index.today.day, uids: index.today.uids.slice() };
+    return out;
+  }
+
+  // 本地时区零点
+  function localDayStart(now) {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+
+  // 当日已拉黑名单（看板「今天已拉」的来源之一）：ok/already 就记，不论此人属不属于某个任务；
+  // 移除任务不动它——否则移除一条记录会让今天的计数往回掉（2026-12-19 整分支终审）。跨天重置。
+  function recordToday(index, uid, result, now) {
+    const u = N(uid);
+    if (!u || (result !== 'ok' && result !== 'already')) return index;
+    const day = localDayStart(now);
+    const prev = (index.today && index.today.day === day) ? index.today.uids : [];
+    if (prev.includes(u)) return index;
+    const out = copyIndex(index);
+    out.today = { day, uids: prev.concat(u) };
+    return out;
   }
 
   // 入队：entries 里的人归入 taskId 任务。inQueueBefore = 入队前队列 items 的 uid。
@@ -214,10 +240,13 @@
 
   function reviveIndex(raw) {
     if (!raw || typeof raw !== 'object') return emptyIndex();
-    return {
+    const out = {
       tasks: Array.isArray(raw.tasks) ? raw.tasks.filter((m) => m && typeof m.id === 'string') : [],
       owner: (raw.owner && typeof raw.owner === 'object') ? raw.owner : {},
     };
+    const t = raw.today;
+    if (t && Number.isFinite(t.day) && Array.isArray(t.uids)) out.today = { day: t.day, uids: t.uids.map(String) };
+    return out;
   }
   function revivePeople(raw) {
     return (raw && raw.people && typeof raw.people === 'object') ? raw.people : {};
@@ -278,12 +307,13 @@
         for (const from of Object.keys(movedFrom)) byTask[from] = markMoved(others[from], movedFrom[from], now);
         await save(myUid, r.index, byTask, Object.keys(byTask));
       } else if (op === 'report') {
-        const taskId = ownerOf(index, msg.uid);
-        if (!taskId) return;
-        const cur = await loadPeople(myUid, [taskId]);
-        const r = recordReport(index, cur[taskId], msg.uid, msg.result, now);
+        const withToday = recordToday(index, msg.uid, msg.result, now);
+        const taskId = ownerOf(withToday, msg.uid);
+        const cur = taskId ? await loadPeople(myUid, [taskId]) : null;
+        const r = taskId ? recordReport(withToday, cur[taskId], msg.uid, msg.result, now) : { index: withToday };
         if (r.index === index) return;
-        await save(myUid, r.index, { [taskId]: r.people }, [taskId]);
+        if (taskId && r.index !== withToday) await save(myUid, r.index, { [taskId]: r.people }, [taskId]);
+        else await save(myUid, r.index, {}, []);
       } else if (op === 'clear') {
         const ids = Object.values(index.owner);
         if (!ids.length) return;
@@ -347,7 +377,7 @@
   }
 
   const api = {
-    emptyIndex, taskIdFor, ownerOf, recordEnqueue, recordReport, recordClear, recordRequeue, removeTask,
+    emptyIndex, taskIdFor, ownerOf, recordToday, recordEnqueue, recordReport, recordClear, recordRequeue, removeTask,
     createTaskLog,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

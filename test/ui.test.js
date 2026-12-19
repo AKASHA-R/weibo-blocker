@@ -251,10 +251,10 @@ test('buildTaskMeta：无昵称时标题用 UID（关注与点赞各一）', () 
   const { buildTaskMeta } = require('../ui.js');
   const f = buildTaskMeta({ kind: 'follows', targetUid: '123', targetName: '', fetched: { ids: [], total: 0 }, inWl: 0, inBlocked: 0 });
   assert.strictEqual(f.title, 'UID 123 的关注');
-  assert.strictEqual(f.targetName, '');
+  assert.strictEqual(f.targetName, null);
   const l = buildTaskMeta({ kind: 'likers', targetUid: '456', postId: 'Abc123', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
   assert.strictEqual(l.title, 'UID 456 的一条微博');
-  assert.strictEqual(l.targetName, '');
+  assert.strictEqual(l.targetName, null);
   // 显式给了 title 时用给的
   const t = buildTaskMeta({ kind: 'follows', targetUid: '1', title: '自定义', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
   assert.strictEqual(t.title, '自定义');

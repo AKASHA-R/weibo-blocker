@@ -215,7 +215,7 @@ test('TaskRow 基本字段：id、title、kindLabel、updatedAt', () => {
   const s = V.summarize({ queue: Q([]), index, peopleByTask: {}, now: NOW });
   assert.deepStrictEqual(
     s.tasks.map((t) => [t.id, t.title, t.kindLabel, t.updatedAt]).sort(),
-    [['follows:A', '@甲 的关注', '的关注', 5], ['likers:P', '@乙 的一条微博', '点赞者', 6], ['source:旧', '旧', '来源', 7]].sort());
+    [['follows:A', '@甲 的关注', '关注', 5], ['likers:P', '@乙 的一条微博', '点赞者', 6], ['source:旧', '旧', '来源', 7]].sort());
   // 没有人员记录的任务：全零、视为已拉完
   assert.strictEqual(row(s, 'follows:A').reachable, 0);
   assert.strictEqual(row(s, 'follows:A').state, 'done');
@@ -446,4 +446,17 @@ test('无法识别的人员状态：名单与筛选计数里同样排除，「�
   const c = V.filterCounts(people, ['4']);
   assert.strictEqual(c.all, 2);
   assert.strictEqual(c.all, c.pending + c.blocked + c.skipped + c.failed + c.cleared + c.dup + c.unverified);
+});
+
+test('todayBlocked：索引的当日名单与人员记录取并集；任务被移除后仍计入；昨天的当日名单不计', () => {
+  const idx = { tasks: [meta('follows:A')], owner: {}, today: { day: TODAY, uids: ['1', '9'] } };
+  const sum = V.summarize({ queue: Q([], 'idle'), index: idx, peopleByTask: { 'follows:A': { 1: P('done', NOW), 2: P('already', NOW) } }, now: NOW });
+  assert.strictEqual(sum.todayBlocked, 3);   // 1、2、9
+  const old = { tasks: [], owner: {}, today: { day: TODAY - 86400000, uids: ['1', '9'] } };
+  assert.strictEqual(V.summarize({ queue: Q([], 'idle'), index: old, peopleByTask: {}, now: NOW }).todayBlocked, 0);
+});
+
+test('类型标签：关注类为「关注」', () => {
+  const sum = V.summarize({ queue: Q([], 'idle'), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': {} }, now: NOW });
+  assert.strictEqual(row(sum, 'follows:A').kindLabel, '关注');
 });
