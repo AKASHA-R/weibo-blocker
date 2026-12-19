@@ -12,7 +12,8 @@
 // 3. 任务看板（docs/superpowers/specs/2026-12-19-task-dashboard-design.md）：
 //    - 任务记录（tasklog.js）是队列的旁路：队列服务每次提交后经 onCommit 回调更新，写失败只告警。
 //    - 看板页面（本扩展的 dashboard.html）走独立的 {type:'wb-dash'} 消息，只能暂停/继续/失败重新入队/
-//      移除任务记录；它没有标签页执行权，不能 claim/next/report/sleep/clear/enqueue。
+//      移除任务记录/补拉一个任务剩下的人；它没有标签页执行权，不能 claim/next/report/sleep/clear。
+//      看板不能发入队名单（不能 enqueue）：只能发 resumeTask{taskId}，名单由后台从任务记录取。
 //    - wb-queue 消息必须来自微博页面（sender.url），看板即使在标签页里打开也不能冒充执行标签页。
 //    - 内容脚本发 {type:'wb-open-dashboard'} 请后台代开看板（内容脚本不能直接开扩展页面）。
 // service worker 环境（无 module）用 importScripts 加载依赖，挂在 self.WB 上；Node 单测里改用 require。
@@ -93,11 +94,13 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
   }
 
   // 看板消息：只接受本扩展的 dashboard.html。只放行 pause / resume / requeueFailed（以哨兵 tabId 转给队列服务，
-  // 只转 op 与 myUid，不夹带消息里的其他字段）与 removeTask（任务记录）。
+  // 只转 op 与 myUid，不夹带消息里的其他字段）、removeTask（任务记录）与 resumeTask（补拉一个任务剩下的人）。
+  // 看板不能发入队名单（enqueue 不在放行之列）：resumeTask 只给 taskId，名单由后台从任务记录取。
   async function handleDashMessage(msg, sender, deps) {
     if (!isDashboardSender(sender, deps)) return { error: '看板消息必须来自本扩展的看板页面' };
     const op = msg.op;
     if (op === 'removeTask') return removeTaskFromDash(msg, deps);
+    if (op === 'resumeTask') return resumeTaskFromDash(msg, deps);
     if (!DASH_QUEUE_OPS.has(op)) return { error: `看板不允许的操作：${op}` };
     if (!deps.queue) return { error: '队列服务不可用' };
     try {
@@ -122,6 +125,33 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
       return { removed: false, reason: (r && r.reason) || '无法移除' };
     } catch (e) {
       return { removed: false, reason: `移除失败：${String((e && e.message) || e)}` };
+    }
+  }
+
+  // 补拉这个任务剩下的人（spec 2026-12-19-dashboard-v2-and-resume §5.4）：只读 msg.taskId 与 msg.myUid，
+  // 消息里夹带的 entries / uids / source / task 一律不读。先经队列 get 取当前状态（只读），由任务记录挑出
+  // failed / cleared / 记为 queued 但已不在队列里的人，再以哨兵 tabId 入队（入队不解除暂停，记录由 onCommit 照常更新）。
+  // 回复只带 { added, dupes, status }，不把整个队列状态回给看板；任何失败回 { error }。
+  async function resumeTaskFromDash(msg, deps) {
+    try {
+      const taskId = msg.taskId;
+      if (typeof taskId !== 'string' || !taskId) return { error: '任务 id 为空' };
+      const myUid = N(msg.myUid);
+      if (!myUid) return { error: 'myUid 为空' };
+      if (!deps.queue) return { error: '队列服务不可用' };
+      if (!deps.tasklog || typeof deps.tasklog.resumeCandidates !== 'function') return { error: '任务记录服务不可用' };
+      const g = await deps.queue.handle({ op: 'get', myUid }, DASHBOARD_TAB_ID);
+      if (!g || g.error || !g.state) return { error: `读取队列失败：${(g && g.error) || '无状态'}` };
+      const c = await deps.tasklog.resumeCandidates(myUid, taskId, g.state);
+      if (!c || c.error) return { error: (c && c.error) || '读取任务记录失败' };
+      if (!Array.isArray(c.entries)) return { error: '读取任务记录失败：无名单' };
+      if (!c.entries.length) return { added: 0, dupes: 0, status: g.state.status };
+      const { source, task } = TL.resumeEnqueueArgs(c.meta);
+      const r = await deps.queue.handle({ op: 'enqueue', myUid, entries: c.entries, source, ...(task ? { task } : {}) }, DASHBOARD_TAB_ID);
+      if (!r || r.error) return { error: (r && r.error) || '入队失败' };
+      return { added: r.added, dupes: r.dupes, status: (r.state || g.state).status };
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
     }
   }
 

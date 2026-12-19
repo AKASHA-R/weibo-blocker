@@ -18,9 +18,16 @@ function fakeQueue(reply = { state: { status: 'running', items: [], failed: [] }
     tabRemoved: () => {},
   };
 }
-function fakeTasklog(result = { removed: true }) {
+// resume：resumeCandidates 的回复（对象或 (...args) => 回复）；调用记在 resumeCalls
+function fakeTasklog(result = { removed: true }, resume = { error: '未配置' }) {
   const calls = [];
-  return { calls, removeTask: async (...a) => { calls.push(a); return result; }, onQueueCommit: () => {} };
+  const resumeCalls = [];
+  return {
+    calls, resumeCalls,
+    removeTask: async (...a) => { calls.push(a); return result; },
+    resumeCandidates: async (...a) => { resumeCalls.push(a); return typeof resume === 'function' ? resume(...a) : resume; },
+    onQueueCommit: () => {},
+  };
 }
 function fakeStore() {
   const sets = [];
@@ -430,4 +437,217 @@ test('service worker：wb-open-dashboard 用 runtime.getURL 打开 dashboard.htm
   assert.deepStrictEqual(sw.created, [{ url: DASH_URL }]);
   assert.ok((await sw.send({ type: 'wb-open-dashboard' }, dashSender())).error);
   assert.strictEqual(sw.created.length, 1);
+});
+
+// ── wb-dash resumeTask（spec 2026-12-19-dashboard-v2-and-resume §5.4）─────────────
+// 看板只给 taskId；名单由后台从任务记录取。消息里夹带的名单一律不读。
+
+const resumeMsg = (extra = {}) => ({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7', ...extra });
+const META_7 = { id: 'follows:7', kind: 'follows', title: '@T 的关注', targetUid: '7', targetName: 'T', postId: null };
+
+test('resumeTask：先 get 再 enqueue，入队的只有任务记录里的人；消息里夹带的 entries / uids / source / task 一律不读', async () => {
+  const getState = { status: 'paused', items: [{ uid: '9' }], failed: [] };
+  const queue = fakeQueue((m) => (m.op === 'get'
+    ? { state: getState }
+    : { state: { status: 'paused', items: [] }, added: 2, dupes: 0 }));
+  const meta = { id: 'follows:77', kind: 'follows', title: '@X 的关注', targetUid: '77', targetName: 'X', postId: null };
+  const resumeArgs = [];
+  const tasklog = { ...fakeTasklog(), resumeCandidates: async (...a) => { resumeArgs.push(a); return { meta, entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }] }; } };
+  const r = await bg.handleMessage({ type: 'wb-dash', op: 'resumeTask', myUid: ' 100 ', taskId: 'follows:77',
+    entries: [{ uid: '666' }], uids: ['666'], source: 'evil', task: { kind: 'follows', targetUid: '666' } }, dashSender(), makeDeps({ queue, tasklog }));
+  assert.deepStrictEqual(r, { added: 2, dupes: 0, status: 'paused' });
+  assert.deepStrictEqual(queue.calls.map(([m]) => m.op), ['get', 'enqueue']);
+  assert.deepStrictEqual(queue.calls[0], [{ op: 'get', myUid: '100' }, bg.DASHBOARD_TAB_ID]);
+  // 交给任务记录的是 normalize 后的账号、看板给的 taskId 与 get 到的完整队列状态
+  assert.deepStrictEqual(resumeArgs, [['100', 'follows:77', getState]]);
+  const [enq, tabId] = queue.calls[1];
+  assert.strictEqual(tabId, bg.DASHBOARD_TAB_ID);
+  assert.deepStrictEqual(enq, { op: 'enqueue', myUid: '100', entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }],
+    source: '@X 的关注', task: { kind: 'follows', targetUid: '77', targetName: 'X', postId: null, title: '@X 的关注' } });
+});
+
+test('resumeTask：kind 为 source 的任务入队时不带 task，source 取 taskId 去掉前缀', async () => {
+  const queue = fakeQueue((m) => (m.op === 'get'
+    ? { state: { status: 'idle', items: [], failed: [] } }
+    : { state: { status: 'idle', items: [{ uid: '1' }] }, added: 1, dupes: 0 }));
+  const meta = { id: 'source:手动名单', kind: 'source', title: '手动名单' };
+  const tasklog = fakeTasklog(undefined, { meta, entries: [{ uid: '1', label: 'a' }] });
+  const r = await bg.handleMessage(resumeMsg({ taskId: 'source:手动名单' }), dashSender(), makeDeps({ queue, tasklog }));
+  assert.deepStrictEqual(r, { added: 1, dupes: 0, status: 'idle' });
+  assert.deepStrictEqual(queue.calls[1][0], { op: 'enqueue', myUid: '9', entries: [{ uid: '1', label: 'a' }], source: '手动名单' });
+  assert.ok(!('task' in queue.calls[1][0]));
+});
+
+test('resumeTask：没有可放回的人 → 不调 enqueue，回 added 0', async () => {
+  const queue = fakeQueue({ state: { status: 'running', items: [{ uid: '3' }], failed: [] } });
+  const tasklog = fakeTasklog(undefined, { meta: META_7, entries: [] });
+  const r = await bg.handleMessage(resumeMsg(), dashSender(), makeDeps({ queue, tasklog }));
+  assert.deepStrictEqual(r, { added: 0, dupes: 0, status: 'running' });
+  assert.deepStrictEqual(queue.calls.map(([m]) => m.op), ['get']);
+  assert.strictEqual(tasklog.resumeCalls.length, 1);
+});
+
+test('resumeTask：taskId 为空 / 非字符串 → error，不碰队列', async () => {
+  for (const taskId of [undefined, null, '', 42, {}, ['follows:7']]) {
+    const deps = makeDeps({ tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+    const r = await bg.handleMessage(resumeMsg({ taskId }), dashSender(), deps);
+    assert.ok(r && typeof r.error === 'string' && r.error, `taskId=${JSON.stringify(taskId)}`);
+    assert.deepStrictEqual(Object.keys(r), ['error']);
+    assert.strictEqual(deps.queue.calls.length, 0);
+    assert.strictEqual(deps.tasklog.resumeCalls.length, 0);
+  }
+  // myUid 为空同样不碰队列
+  for (const myUid of [undefined, '', '  ']) {
+    const deps = makeDeps({ tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+    const r = await bg.handleMessage(resumeMsg({ myUid }), dashSender(), deps);
+    assert.ok(r && r.error, `myUid=${JSON.stringify(myUid)}`);
+    assert.strictEqual(deps.queue.calls.length, 0);
+    assert.strictEqual(deps.tasklog.resumeCalls.length, 0);
+  }
+});
+
+test('resumeTask：任务不存在 → 把 tasklog 的 error 原样回给看板', async () => {
+  const deps = makeDeps({ tasklog: fakeTasklog(undefined, { error: '任务不存在或已被移除' }) });
+  const r = await bg.handleMessage(resumeMsg({ taskId: 'follows:404' }), dashSender(), deps);
+  assert.deepStrictEqual(r, { error: '任务不存在或已被移除' });
+  assert.deepStrictEqual(deps.queue.calls.map(([m]) => m.op), ['get']);
+  assert.strictEqual(deps.tasklog.resumeCalls[0][1], 'follows:404');
+});
+
+test('resumeTask：队列 get 失败或 enqueue 回 error → 回 { error }，不抛', async () => {
+  const cands = { meta: META_7, entries: [{ uid: '1', label: 'a' }] };
+  // get 回 error：不取候选、不入队
+  const d1 = makeDeps({ queue: fakeQueue({ error: '存储读不出' }), tasklog: fakeTasklog(undefined, cands) });
+  const r1 = await bg.handleMessage(resumeMsg(), dashSender(), d1);
+  assert.deepStrictEqual(Object.keys(r1), ['error']);
+  assert.match(r1.error, /存储读不出/);
+  assert.strictEqual(d1.tasklog.resumeCalls.length, 0);
+  assert.deepStrictEqual(d1.queue.calls.map(([m]) => m.op), ['get']);
+  // get 没有 state
+  const d2 = makeDeps({ queue: fakeQueue({}), tasklog: fakeTasklog(undefined, cands) });
+  const r2 = await bg.handleMessage(resumeMsg(), dashSender(), d2);
+  assert.ok(r2.error);
+  assert.strictEqual(d2.tasklog.resumeCalls.length, 0);
+  // get 抛错
+  const d3 = makeDeps({ queue: { handle: async () => { throw new Error('队列炸了'); } }, tasklog: fakeTasklog(undefined, cands) });
+  const r3 = await bg.handleMessage(resumeMsg(), dashSender(), d3);
+  assert.match(r3.error, /队列炸了/);
+  // enqueue 回 error：原样回 { error }，不带队列状态
+  const d4 = makeDeps({
+    queue: fakeQueue((m) => (m.op === 'get' ? { state: { status: 'idle', items: [], failed: [] } } : { error: '写入失败：quota' })),
+    tasklog: fakeTasklog(undefined, cands),
+  });
+  const r4 = await bg.handleMessage(resumeMsg(), dashSender(), d4);
+  assert.deepStrictEqual(r4, { error: '写入失败：quota' });
+  // enqueue 抛错
+  const d5 = makeDeps({
+    queue: fakeQueue((m) => { if (m.op === 'get') return { state: { status: 'idle', items: [], failed: [] } }; throw new Error('enqueue 坏了'); }),
+    tasklog: fakeTasklog(undefined, cands),
+  });
+  const r5 = await bg.handleMessage(resumeMsg(), dashSender(), d5);
+  assert.match(r5.error, /enqueue 坏了/);
+  // resumeCandidates 抛错 / 回空值：回 error，不入队
+  for (const tl of [{ resumeCandidates: async () => { throw new Error('记录坏了'); } }, fakeTasklog(undefined, null), fakeTasklog(undefined, { meta: META_7 })]) {
+    const d = makeDeps({ tasklog: tl });
+    const r = await bg.handleMessage(resumeMsg(), dashSender(), d);
+    assert.ok(r && typeof r.error === 'string' && r.error);
+    assert.deepStrictEqual(d.queue.calls.map(([m]) => m.op), ['get']);
+  }
+});
+
+test('resumeTask：微博页面 / 别的扩展发来 → 拒绝，队列与任务记录都没被调用', async () => {
+  const senders = [
+    weiboSender(),
+    weiboSender('https://www.weibo.com/u/1'),
+    { id: 'other', url: DASH_URL },
+    { id: SELF, url: `chrome-extension://${SELF}/popup.html` },
+    { url: DASH_URL },
+    undefined,
+  ];
+  for (const s of senders) {
+    const deps = makeDeps({ tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+    const r = await bg.handleMessage(resumeMsg(), s, deps);
+    assert.ok(r && r.error, JSON.stringify(s));
+    assert.strictEqual(deps.queue.calls.length, 0);
+    assert.strictEqual(deps.tasklog.resumeCalls.length, 0);
+  }
+  // 看板自己也仍然不能直接 enqueue
+  const deps = makeDeps();
+  const r = await bg.handleMessage({ type: 'wb-dash', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }], source: 's' }, dashSender(), deps);
+  assert.ok(r.error);
+  assert.strictEqual(deps.queue.calls.length, 0);
+});
+
+test('resumeTask：tasklog 服务不可用 → error', async () => {
+  for (const tasklog of [null, undefined, { removeTask: async () => ({ removed: true }) }]) {
+    const deps = makeDeps({ tasklog });
+    const r = await bg.handleMessage(resumeMsg(), dashSender(), deps);
+    assert.ok(r && typeof r.error === 'string' && r.error);
+    assert.strictEqual(deps.queue.calls.length, 0);
+  }
+  // 队列服务不可用同样回 error
+  const noQ = makeDeps({ queue: null, tasklog: fakeTasklog(undefined, { meta: META_7, entries: [{ uid: '1' }] }) });
+  const r = await bg.handleMessage(resumeMsg(), dashSender(), noQ);
+  assert.ok(r.error);
+  assert.strictEqual(noQ.tasklog.resumeCalls.length, 0);
+});
+
+test('集成：入队 3 人 → 暂停 → 清空 → resumeTask → 队列又有 3 人且仍是暂停，任务人员回到 queued；再点一次 added 0 / dupes 3', async () => {
+  const sw = loadServiceWorker();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const dash = dashSender();
+  const task = { kind: 'follows', targetUid: '7', targetName: 'T', title: '@T 的关注' };
+  const entries = [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }, { uid: '3', label: 'c' }];
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries, source: '长说明', task }, tab)).added, 3);
+  assert.strictEqual((await sw.send({ type: 'wb-dash', op: 'pause', myUid: '9' }, dash)).state.status, 'paused');
+  await sw.send({ type: 'wb-queue', op: 'clear', myUid: '9' }, tab);
+  await sw.settle();
+  assert.deepStrictEqual(sw.mem.wb_queue_9.items, []);
+  const peopleKey = 'wb_task_9_follows:7';
+  assert.deepStrictEqual(['1', '2', '3'].map((u) => sw.mem[peopleKey].people[u].status), ['cleared', 'cleared', 'cleared']);
+
+  const r = await sw.send({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7',
+    entries: [{ uid: '666' }], uids: ['666'] }, dash);
+  assert.deepStrictEqual(r, { added: 3, dupes: 0, status: 'paused' });
+  assert.deepStrictEqual(sw.mem.wb_queue_9.items.map((i) => i.uid), ['1', '2', '3']);
+  assert.strictEqual(sw.mem.wb_queue_9.status, 'paused');                 // 补拉不解除暂停
+  await sw.settle();
+  assert.deepStrictEqual(['1', '2', '3'].map((u) => sw.mem[peopleKey].people[u].status), ['queued', 'queued', 'queued']);
+  assert.deepStrictEqual({ ...sw.mem.wb_tasks_9.owner }, { 1: 'follows:7', 2: 'follows:7', 3: 'follows:7' });
+  assert.deepStrictEqual(sw.mem.wb_tasks_9.tasks.map((t) => t.id), ['follows:7']);   // 落回同一个任务，没另开
+
+  // 第二次 resumeTask：待核对与 cleared 都没有了 → entries 为空 → { added: 0, dupes: 0 }
+  // （若 tasklog 链还没写完就取候选，会拿到旧的 cleared → 走 enqueue → dupes 3；两种回复都接受，
+  //   但队列 items 必须恰好 3 人、无重复 uid——这是这条测试真正要钉住的）
+  const r2 = await sw.send({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7' }, dash);
+  assert.strictEqual(r2.added, 0);
+  assert.ok(r2.dupes === 0 || r2.dupes === 3, JSON.stringify(r2));
+  assert.strictEqual(r2.status, 'paused');
+  const uids = sw.mem.wb_queue_9.items.map((i) => i.uid);
+  assert.deepStrictEqual(uids, ['1', '2', '3']);
+  assert.strictEqual(new Set(uids).size, 3);
+});
+
+test('集成：被清空的人已被另一个任务重新入队 → resumeTask 不重复入队，本任务把他记成 dup', async () => {
+  const sw = loadServiceWorker();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const dash = dashSender();
+  const taskA = { kind: 'follows', targetUid: '7', targetName: 'T', title: '@T 的关注' };
+  const taskB = { kind: 'follows', targetUid: '8', targetName: 'U', title: '@U 的关注' };
+  await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }], source: 's', task: taskA }, tab);
+  await sw.send({ type: 'wb-queue', op: 'clear', myUid: '9' }, tab);
+  await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1', label: 'a' }], source: 's', task: taskB }, tab);
+  await sw.settle();
+  assert.strictEqual(sw.mem.wb_tasks_9.owner['1'], 'follows:8');
+
+  const r = await sw.send({ type: 'wb-dash', op: 'resumeTask', myUid: '9', taskId: 'follows:7' }, dash);
+  assert.deepStrictEqual(r, { added: 1, dupes: 1, status: sw.mem.wb_queue_9.status });
+  const uids = sw.mem.wb_queue_9.items.map((i) => i.uid);
+  assert.deepStrictEqual(uids, ['1', '2']);                               // 1 只出现一次
+  await sw.settle();
+  const peopleA = sw.mem['wb_task_9_follows:7'].people;
+  assert.strictEqual(peopleA['1'].status, 'dup');
+  assert.strictEqual(peopleA['2'].status, 'queued');
+  assert.strictEqual(sw.mem['wb_task_9_follows:8'].people['1'].status, 'queued');
+  assert.deepStrictEqual({ ...sw.mem.wb_tasks_9.owner }, { 1: 'follows:8', 2: 'follows:7' });
 });
