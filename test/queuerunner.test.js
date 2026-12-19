@@ -474,3 +474,125 @@ test('isQueueHost 与 ui.isSupportedHost 判据一致（执行器与主页面板
     assert.strictEqual(R.isQueueHost(h), ui.isSupportedHost(h), h);
   }
 });
+
+// ── 白名单刷新期间的执行权续约（2026-12-19 对抗审查：多标签页互抢执行权的活锁）──
+// 慢白名单：逐页经注入的 throttle 抓取（每页推进 perPageMs），每页回调 onProgress；
+// shouldStop 为真即按 buildMyWhitelist 的语义抛"被中断"。onPage(p) 供测试在翻页间插入别的标签页/用户操作。
+function slowWhitelist(h, { pages, perPageMs, onPage }) {
+  return async (o) => {
+    h.wlCalls.push(o);
+    const run = (o.throttle && o.throttle.run) ? o.throttle.run : (fn) => fn();
+    for (let p = 1; p <= pages; p++) {
+      if (o.shouldStop && o.shouldStop()) throw new Error('白名单（我的关注）被中断');
+      await run(async () => { h.now.advance(perPageMs); });
+      if (o.onProgress) o.onProgress(p * 20, pages * 20);
+      await new Promise((r) => setImmediate(r));
+      if (onPage) await onPage(p);
+    }
+    if (o.shouldStop && o.shouldStop()) throw new Error('白名单（我的关注）被中断');
+    return new Set([MY]);
+  };
+}
+
+test('白名单刷新超过租约且开着两个标签页：刷新期间持续续约，另一标签页领不到执行权，队列照常推进', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const tab2Results = [];
+  let lastPoll = h.now();
+  // 刷新 45 页 × 1 秒 = 45 秒 > LEASE_MS；另一标签页按 content.js 的 10 秒轮询尝试接手
+  const buildWhitelist = slowWhitelist(h, {
+    pages: 45, perPageMs: 1000,
+    onPage: async () => {
+      if (h.now() - lastPoll < 10000) return;
+      lastPoll = h.now();
+      tab2Results.push((await R.runQueue(h.deps(2, { buildWhitelist: async () => new Set([MY]) }))).stopReason);
+    },
+  });
+  assert.ok(45 * 1000 > Q.LEASE_MS);
+  const r = await R.runQueue(h.deps(1, { buildWhitelist }));
+  assert.ok(tab2Results.length >= 4, `另一标签页轮询次数 ${tab2Results.length}`);
+  assert.ok(tab2Results.every((x) => x === 'not-claimed'), JSON.stringify(tab2Results));
+  assert.strictEqual(r.stopReason, 'empty');
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
+  assert.strictEqual(h.wlCalls.length, 1);                      // 白名单没有被反复全量重拉
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+});
+
+test('白名单刷新的翻页等待经后台计时（FETCH_PACING 节奏，绕开隐藏标签页节流）', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  let throttleOpts = null;
+  const createThrottle = (o) => { if (!throttleOpts) throttleOpts = o; return core.createThrottle(o); };
+  let sleepsDuringRefresh = null;
+  const buildWhitelist = async (o) => {
+    h.wlCalls.push(o);
+    for (let i = 0; i < 3; i++) await o.throttle.run(async () => {});   // 不推进时钟：后两次须等满间隔
+    sleepsDuringRefresh = h.ops.filter((x) => x.op === 'sleep').map((x) => x.args.ms);
+    return new Set([MY]);
+  };
+  await R.runQueue(h.deps(1, { buildWhitelist, createThrottle }));
+  assert.strictEqual(throttleOpts.concurrency, core.FETCH_PACING.concurrency);
+  assert.strictEqual(throttleOpts.minIntervalMs, core.FETCH_PACING.minIntervalMs);
+  assert.ok(sleepsDuringRefresh.length >= 2, `刷新期间后台计时 ${sleepsDuringRefresh.length} 次`);
+  assert.ok(sleepsDuringRefresh.every((ms) => ms > 0 && ms <= core.FETCH_PACING.minIntervalMs));
+  assert.deepStrictEqual(h.blocked, ['1']);
+});
+
+test('白名单刷新期间用户点暂停：经续约回执及时停下，按 stopped 结束，不改写为「白名单拉取失败」', async () => {
+  const h = setup();
+  await h.enqueue([1, 2]);
+  const buildWhitelist = slowWhitelist(h, {
+    pages: 20, perPageMs: 1000,
+    onPage: async (p) => { if (p === 3) await h.svc.handle({ op: 'pause', myUid: MY }, 2); },
+  });
+  const r = await R.runQueue(h.deps(1, { buildWhitelist }));
+  assert.strictEqual(r.stopReason, 'stopped');
+  assert.deepStrictEqual(h.blocked, []);
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'user');
+  assert.strictEqual(s.items.length, 2);
+  // 暂停后最多再翻一两页就停，不会把 20 页翻完
+  assert.ok(h.now() - 1000 < 10 * 1000, `刷新多跑了 ${h.now() - 1000}ms`);
+});
+
+test('运行中 1 小时刷新白名单期间被另一标签页抢走执行权：按 stopped 结束，不暂停队列', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  let n = 0;
+  const slow = slowWhitelist(h, {
+    pages: 5, perPageMs: 1000,
+    onPage: async (p) => {
+      if (p !== 2) return;
+      // 模拟执行权被收走（例如本标签页被吊销）：另一标签页领走执行权
+      await h.svc.handle({ op: 'pause', myUid: MY }, 2);
+      await h.svc.handle({ op: 'resume', myUid: MY }, 2);
+      assert.strictEqual((await h.svc.handle({ op: 'claim', myUid: MY }, 2)).ok, true);
+    },
+  });
+  const buildWhitelist = async (o) => (++n === 1 ? (h.wlCalls.push(o), new Set([MY])) : slow(o));
+  const blockOne = async (uid) => { h.blocked.push(uid); if (uid === '1') h.now.advance(3600001); return 'ok'; };
+  const r = await R.runQueue(h.deps(1, { buildWhitelist, blockOne }));
+  assert.strictEqual(r.stopReason, 'stopped');
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'running');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
+});
+
+test('白名单刷新期间后台失联：返回 bg-unavailable，不暂停、不拉黑', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  const real = h.makeCall(1);
+  const call = async (op, args) => {
+    if (op === 'sleep') throw new Error('Extension context invalidated.');
+    return real(op, args);
+  };
+  const buildWhitelist = slowWhitelist(h, { pages: 5, perPageMs: 1000 });
+  const r = await R.runQueue(h.deps(1, { call, buildWhitelist }));
+  assert.strictEqual(r.stopReason, 'bg-unavailable');
+  assert.deepStrictEqual(h.blocked, []);
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+});
