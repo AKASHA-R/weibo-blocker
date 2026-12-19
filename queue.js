@@ -183,6 +183,9 @@
     const chains = new Map();   // myUid -> Promise（同一账号的消息串行处理）
     const holders = new Map();  // myUid -> Set<tabId>：本次运行以来取得过执行权的标签页
     const revoked = new Map();  // myUid -> Set<tabId>：被打断的标签页，须重新 claim 才能再取得执行权
+    // 已关闭的标签页：Chrome 同一浏览器会话内不复用标签页 id，关闭后它迟到的消息（如关闭时正在睡眠的 sleep）
+    // 一律不得再取得执行权，否则会给死标签页续上 30 秒租约、挡住别的标签页接手。只存内存，后台重启后清空。
+    const closedTabs = new Set();
 
     function holder(myUid) {
       const l = leases.get(myUid);
@@ -208,6 +211,7 @@
     // 持有者续约；无人持有（含后台重启后）且队列可跑、且该标签页未被吊销时授予给 tabId。返回当前持有者
     function touch(myUid, tabId, s) {
       const h = holder(myUid);
+      if (closedTabs.has(tabId)) return h;
       if (h === tabId || (h === null && tabId != null && runnable(s) && !isRevoked(myUid, tabId))) {
         grant(myUid, tabId);
         return tabId;
@@ -269,7 +273,7 @@
           return { state: await commit(myUid, requeueFailed(s, now())) };
         case 'claim': {
           const h = holder(myUid);
-          const ok = runnable(s) && (h === null || h === tabId) && tabId != null;
+          const ok = runnable(s) && (h === null || h === tabId) && tabId != null && !closedTabs.has(tabId);
           if (ok) {                                        // 新一次开跑：解除该标签页的吊销
             if (revoked.has(myUid)) revoked.get(myUid).delete(tabId);
             grant(myUid, tabId);
@@ -328,6 +332,7 @@
     }
 
     function tabRemoved(tabId) {
+      closedTabs.add(tabId);
       for (const [myUid, l] of leases) if (l.tabId === tabId) leases.delete(myUid);
       for (const m of [holders, revoked]) for (const set of m.values()) set.delete(tabId);
     }

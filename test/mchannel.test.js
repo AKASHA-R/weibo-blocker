@@ -327,7 +327,7 @@ test('background.handleMessage：队列服务抛错 → 回 {error}，不让 sen
 
 // 在模拟的 service worker 全局里（无 window、无 module，有 self/importScripts）加载 background.js：
 // 验证 core.js / queue.js 的 shim 能挂到 self.WB，监听器、存储、tabs.onRemoved 都接上了。
-function loadServiceWorker() {
+function loadServiceWorker(opts = {}) {
   const vm = require('node:vm');
   const fs = require('node:fs');
   const path = require('node:path');
@@ -335,7 +335,7 @@ function loadServiceWorker() {
   const mem = {};
   const listeners = { message: [], removed: [] };
   const sandbox = {
-    console, setTimeout, clearTimeout, Promise,
+    console, setTimeout: opts.setTimeout || setTimeout, clearTimeout, Promise,
     fetch: async () => { throw new Error('不应 fetch'); },
     chrome: {
       runtime: { id: 'ext-self', onMessage: { addListener: (f) => listeners.message.push(f) } },
@@ -392,5 +392,36 @@ test('service worker：持有执行权的标签页关闭（tabs.onRemoved）立�
   assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(6))).ok, false);
   assert.strictEqual(sw.listeners.removed.length, 1);
   sw.listeners.removed[0](5, { windowId: 1, isWindowClosing: false });
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(6))).ok, true);
+});
+
+test('service worker：sleep 由后台 setTimeout 计时（计时器触发前不回复）', async () => {
+  const timers = [];
+  const fakeSetTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+  const sw = loadServiceWorker({ setTimeout: fakeSetTimeout });
+  const tab = (id) => ({ id: 'ext-self', tab: { id } });
+  await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }], source: 's' }, tab(5));
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(5))).ok, true);
+  let reply = null;
+  const p = sw.send({ type: 'wb-queue', op: 'sleep', myUid: '9', ms: 1000 }, tab(5)).then((r) => { reply = r; return r; });
+  for (let i = 0; i < 20 && !timers.length; i++) await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(timers.map((t) => t.ms), [1000]);
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assert.strictEqual(reply, null, '计时器触发前不应回复');
+  timers[0].fn();
+  assert.strictEqual((await p).keepGoing, true);
+});
+
+test('service worker：sleep 进行中关闭持有标签页 → 醒来不重新授予，别的标签页立即接手', async () => {
+  const timers = [];
+  const sw = loadServiceWorker({ setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; } });
+  const tab = (id) => ({ id: 'ext-self', tab: { id } });
+  await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }], source: 's' }, tab(5));
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(5))).ok, true);
+  const p = sw.send({ type: 'wb-queue', op: 'sleep', myUid: '9', ms: 1000 }, tab(5));
+  for (let i = 0; i < 20 && !timers.length; i++) await new Promise((r) => setImmediate(r));
+  sw.listeners.removed[0](5, { windowId: 1, isWindowClosing: false });
+  timers[0].fn();
+  assert.strictEqual((await p).keepGoing, false);
   assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab(6))).ok, true);
 });

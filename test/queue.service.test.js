@@ -116,6 +116,37 @@ test('tabRemoved 立即释放执行权', async () => {
   assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
 });
 
+test('持有者在 sleep 进行中关闭：醒来的 sleep 不得把执行权还给已关闭的标签页，别的标签页立即可接手', async () => {
+  const store = memStore();
+  const now = clock();
+  let wake;
+  const sleep = () => new Promise((r) => { wake = r; });
+  const svc = createQueueService({ store, now, sleep });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 5);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 5)).ok, true);
+  const pending = svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 5);
+  await new Promise((r) => setImmediate(r));
+  svc.tabRemoved(5);                                           // 睡眠中标签页被关
+  wake();
+  assert.deepStrictEqual(await pending, { keepGoing: false });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 6)).ok, true);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 6)).item.uid, '1');
+  // 已关闭标签页迟到的消息一律拿不到执行权
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 5)).ok, false);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 5), { stop: 'lock' });
+});
+
+test('已关闭标签页迟到的 report/next/claim 在无人持有时也不重新取得执行权', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3), source: 's' }, 5);
+  await svc.handle({ op: 'claim', myUid: '9' }, 5);
+  svc.tabRemoved(5);
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 5);   // 迟到的上报照收（applyResult 防重）
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 5), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 5)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 6)).ok, true);
+});
+
 test('sleep：持有者且 running 回 keepGoing:true 并续约；被 pause 后回 false', async () => {
   const { slept, svc } = setup();
   await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
