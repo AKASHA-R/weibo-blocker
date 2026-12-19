@@ -67,6 +67,109 @@
   function log(...args) { console.log('[WB]', ...args); }
   function warn(...args) { console.warn('[WB]', ...args); }
 
+  // ── 节流器 ────────────────────────────────────────────────
+  // 契约见 docs/superpowers/plans/2026-12-18-speed-completeness-namepage.md「createThrottle」。
+  // - 并发上限 + 全局最小启动间隔；
+  // - fn 抛 RATE_LIMITED（HTTP 418，A.6.4）→ 全局冷却后重试同一个 fn，冷却后乘性降速且不回升；
+  // - 连续冷却（中间无任何成功）超过 maxCooldowns → reject 原错误；
+  // - 冷却/排队等待均可被 shouldStop() 中断（StoppedError）。
+  function createThrottle(opts = {}) {
+    let concurrency = Math.max(1, Math.floor(opts.concurrency || 1));
+    let minIntervalMs = Math.max(0, opts.minIntervalMs || 0);
+    const cooldownBaseMs = opts.cooldownBaseMs != null ? opts.cooldownBaseMs : COOLDOWN.baseMs;
+    const maxCooldowns = opts.maxCooldowns != null ? opts.maxCooldowns : COOLDOWN.maxCooldowns;
+    const shouldStop = opts.shouldStop || (() => false);
+    const onCooldown = opts.onCooldown || (() => {});
+    const doSleep = opts.sleep || sleep;
+    const now = opts.now || Date.now;
+
+    let active = 0;
+    let lastStart = -Infinity;
+    let consecutive = 0;     // 连续冷却次数（任一 fn 成功即清零）
+    let totalCooldowns = 0;  // 本 throttle 生命周期内累计冷却次数（snapshot 用）
+    let epoch = 0;           // 每开始一次冷却 +1；用于识别"冷却开始前就已发出的请求"返回的 418
+    let cooldownPromise = null;
+    let releaseWaiters = [];
+
+    function release() {
+      active--;
+      const ws = releaseWaiters;
+      releaseWaiters = [];
+      for (const w of ws) w();
+    }
+
+    async function acquire() {
+      while (true) {
+        if (shouldStop()) throw new StoppedError();
+        if (cooldownPromise) { await cooldownPromise; continue; }
+        if (active >= concurrency) {
+          await new Promise((resolve) => releaseWaiters.push(resolve));
+          continue;
+        }
+        const wait = lastStart + minIntervalMs - now();
+        if (wait > 0) { await doSleep(Math.min(wait, 1000)); continue; }
+        active++;
+        lastStart = now();
+        return;
+      }
+    }
+
+    function startCooldown() {
+      consecutive++;
+      totalCooldowns++;
+      epoch++;
+      const ms = cooldownBaseMs * Math.pow(2, consecutive - 1);
+      const nth = consecutive;
+      warn(`触发限流，第 ${nth} 次冷却 ${ms}ms`);
+      try { onCooldown(ms, nth); } catch (e) { warn('onCooldown 回调异常', e); }
+      cooldownPromise = (async () => {
+        try {
+          let remaining = ms;
+          while (remaining > 0) {
+            if (shouldStop()) throw new StoppedError();
+            const slice = Math.min(1000, remaining);
+            await doSleep(slice);
+            remaining -= slice;
+          }
+          // 乘性降速，本 throttle 生命周期内不回升
+          minIntervalMs *= 2;
+          concurrency = Math.max(1, Math.floor(concurrency / 2));
+        } finally {
+          cooldownPromise = null;
+        }
+      })();
+      return cooldownPromise;
+    }
+
+    async function run(fn) {
+      while (true) {
+        await acquire();
+        const startEpoch = epoch;
+        let result;
+        try {
+          result = await fn();
+        } catch (err) {
+          release();
+          if (!(err && err.code === 'RATE_LIMITED')) throw err;
+          if (cooldownPromise) { await cooldownPromise; continue; }   // 已有冷却在进行：一起等
+          if (startEpoch !== epoch) continue;                        // 本请求发出后已冷却过一轮：直接重试
+          if (consecutive >= maxCooldowns) throw err;                // 连续冷却超限：放弃
+          await startCooldown();
+          continue;
+        }
+        release();
+        consecutive = 0;
+        return result;
+      }
+    }
+
+    function snapshot() {
+      return { concurrency, minIntervalMs, cooldowns: totalCooldowns };
+    }
+
+    return { run, snapshot };
+  }
+
   // ── 接口层 ────────────────────────────────────────────────
   const ORIGIN = 'https://weibo.com';
 
@@ -223,7 +326,7 @@
     return { ids, total, pages, endReason, reachedWall, labels };
   }
 
-  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, RateLimitedError, StoppedError, sleep, getXsrfToken, normalizeUid, log, warn,
+  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, RateLimitedError, StoppedError, createThrottle, sleep, getXsrfToken, normalizeUid, log, warn,
     weiboGet, weiboPost, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
