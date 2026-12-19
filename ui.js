@@ -32,8 +32,9 @@
     user: '已暂停',
     trial: '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续',
     ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
-    fails: '连续失败 3 次，可能触发了风控或登录失效，已暂停',
+    fails: '失败的人太多（连续 3 人，或最近 10 人里 5 人），可能触发了风控或登录失效，已暂停',
     whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
+    gone: '账号不存在的人太多（最近 10 人里 8 人），可能是判断出了问题，已暂停；确认无误后点继续，本批不再提醒',
   };
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
@@ -43,19 +44,26 @@
     const left = Array.isArray(s.items) ? s.items.length : 0;
     const failedN = Array.isArray(s.failed) ? s.failed.length : 0;
     const done = (s.counts && s.counts.done) || 0;
-    const line1 = `拉黑队列  剩 ${left} · 已完成 ${done} · 失败 ${failedN}`;
+    const gone = (s.counts && s.counts.gone) || 0;
+    const line1 = `拉黑队列  剩 ${left} · 已完成 ${done} · 失败 ${failedN}` + (gone ? ` · 账号不存在 ${gone}` : '');
     let line2 = '';
     const buttons = [];
     if (s.status === 'running') {
-      line2 = `▶ 运行中（每秒 1 个，约 ${Math.ceil(left / 60)} 分钟）`;
+      const lastFailed = failedN ? s.failed[failedN - 1] : null;
+      const why = (lastFailed && lastFailed.reason) ? `；上次失败原因：${lastFailed.reason}` : '';
+      line2 = `▶ 运行中（每秒 1 个，约 ${Math.ceil(left / 60)} 分钟）${why}`;
       buttons.push('pause');
     } else if (s.status === 'paused') {
       const code = s.pause && s.pause.code;
       const why = hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user;
       // 连续失败暂停时带上最近一次的错误原因，不用开控制台就知道为什么停（2026-12-19 真机）
       const le = (code === 'fails' && s.lastError && s.lastError.message) ? `；最近错误：${s.lastError.message}` : '';
-      line2 = `⏸ ${why}${le}（剩余 ${left} 人已保留）`;
+      // 自动重试说明与常量都在 core.js（queue.js / 看板同源）：几点重试、第几次；已停止 / 用完各有说明
+      const ar = core.queueRetryNote(s.pause, s.autoRetries);
+      line2 = `⏸ ${why}${le}${ar}（剩余 ${left} 人已保留）`;
       buttons.push('resume', 'clear');
+      // 待自动重试时给「停止自动重试」：发 pause，后台去掉 retryAt（用户点了就必须停住）
+      if (core.queueRetryPending(s.pause)) buttons.push('hold');
     } else if (failedN) {
       line2 = `✅ 已跑完，失败 ${failedN} 人`;
       // 跑完只剩失败列表时也给「清空」：失败列表非空小条就常驻，确定性失败的人重新入队多半再失败，
@@ -1070,8 +1078,8 @@
 
   // ── 后台拉黑队列小条：所有微博页面右下角常驻，每 2 秒经后台 get 刷新（页面隐藏时跳过）──
   const QUEUE_BAR_POLL_MS = 2000;
-  const QUEUE_BTN_TEXT = { pause: '暂停', resume: '继续', clear: '清空', requeue: '失败的重新入队' };
-  const QUEUE_BTN_OP = { pause: 'pause', resume: 'resume', clear: 'clear', requeue: 'requeueFailed' };
+  const QUEUE_BTN_TEXT = { pause: '暂停', resume: '继续', clear: '清空', requeue: '失败的重新入队', hold: '停止自动重试' };
+  const QUEUE_BTN_OP = { pause: 'pause', resume: 'resume', clear: 'clear', requeue: 'requeueFailed', hold: 'pause' };
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const RING_R = 18;
   const RING_C = 2 * Math.PI * RING_R;
@@ -1085,7 +1093,7 @@
     const showArc = typeof v.percent === 'number' && v.percent >= 1;
     return { arc: c, track, text: c, fontSize: v.percent === 100 ? 10 : 11, showArc };   // 「100%」四个字符用小一号，不碰环
   }
-  // 按钮分量：暂停 / 继续实心蓝；失败的重新入队蓝描边；清空灰描边、最不显眼
+  // 按钮分量：暂停 / 继续实心蓝；失败的重新入队、停止自动重试（hold，次要操作）蓝描边；清空灰描边、最不显眼
   function queueButtonKind(kind) {
     if (kind === 'pause' || kind === 'resume') return 'primary';
     if (kind === 'clear') return 'muted';

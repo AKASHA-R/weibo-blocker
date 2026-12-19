@@ -652,3 +652,10 @@ test('服务 resumeCandidates：读存储、按队列状态判断待核对，不
   assert.strictEqual(warns.length, 1);
   assert.strictEqual(store.sets, 0);
 });
+
+test('recordReport：gone → 状态 gone 并移出 owner（看板归到「跳过」）', () => {
+  const st = T.recordEnqueue(T.emptyIndex(), {}, { task: { kind: 'follows', targetUid: '9' }, source: 's', entries: [{ uid: '5', label: 'a' }], inQueueBefore: [] }, 1);
+  const r = T.recordReport(st.index, st.people, '5', 'gone', 50);
+  assert.strictEqual(r.people['5'].status, 'gone');
+  assert.strictEqual(T.ownerOf(r.index, '5'), null);
+});

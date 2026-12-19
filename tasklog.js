@@ -14,7 +14,7 @@
   const N = core.normalizeUid;
 
   // 上报结果 -> 人员状态；transient 等不在表里的结果不改记录
-  const RESULT_STATUS = { ok: 'done', already: 'already', skipped: 'skipped', fail: 'failed' };
+  const RESULT_STATUS = { ok: 'done', already: 'already', skipped: 'skipped', fail: 'failed', gone: 'gone' };
   const OWNED = new Set(['queued', 'failed']);
   const META_FIELDS = ['title', 'targetUid', 'targetName', 'postId', 'totalCount', 'fetchedCount',
     'excludedWhitelist', 'excludedBlocked'];

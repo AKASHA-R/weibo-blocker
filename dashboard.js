@@ -154,7 +154,7 @@
   const V = root;
 
   const TASK_PILL = { running: 'run', waiting: 'wait', paused: 'pause', failed: 'fail', unverified: 'pause', cleared: 'wait', done: 'done' };
-  const PERSON_PILL = { done: 'done', already: 'done', skipped: 'wait', failed: 'fail', dup: 'wait', cleared: 'wait', unverified: 'pause' };
+  const PERSON_PILL = { done: 'done', already: 'done', skipped: 'wait', gone: 'wait', failed: 'fail', dup: 'wait', cleared: 'wait', unverified: 'pause' };
   const STATUS_PILL = { running: ['run', '运行中'], paused: ['pause', '已暂停'], idle: ['wait', '空闲'] };
   const FILTER_LABEL = [
     ['all', '全部'], ['pending', '待拉'], ['blocked', '已拉'], ['skipped', '跳过'], ['failed', '失败'],
@@ -414,6 +414,12 @@
         b.dataset.fk = 'op:resume';
         b.addEventListener('click', () => dashAct(b, 'resume'));
         after(b);
+        if (sum.autoRetryPending) {                        // 到点会自己开跑：给用户一个停住它的入口（发 pause）
+          const h = el('button', 'btn', '停止自动重试');
+          h.dataset.fk = 'op:hold';
+          h.addEventListener('click', () => dashAct(h, 'pause'));
+          after(h);
+        }
       }
       if (sum.failedTotal > 0) {
         const b = el('button', 'btn', `失败的重新入队（全部 ${fmt(sum.failedTotal)} 人）`);
@@ -780,7 +786,7 @@
       c.append(b, el('span', null, label));
       return c;
     };
-    mini.append(cell(row.blocked, '已拉黑'), cell(row.pending, '待拉'), cell(row.skipped, '跳过（我关注的）'),
+    mini.append(cell(row.blocked, '已拉黑'), cell(row.pending, '待拉'), cell(row.skipped, '跳过（我关注的 / 账号不存在）'),
       cell(row.failed, '失败', row.failed ? 'red' : null));
     box.appendChild(mini);
     const extra = [];

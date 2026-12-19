@@ -30,6 +30,29 @@
   // 最多连续 2 次，最坏约 9 分钟后放弃（返回已抓部分 / 计失败）。
   const COOLDOWN = { baseMs: 180000, maxCooldowns: 2 };
 
+  // 后台队列整体性暂停的自动重试（2026-12-19）。常量与小条/看板文案放在 core.js：内容脚本、后台、看板页都加载它，
+  // queue.js（状态机）、ui.js（小条）、dashview.js（看板）共用，避免三处各写一份走样。
+  const AUTO_RETRY = {
+    delaysMs: [10 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000],   // 连续第 1/2/3 次自动重试前的等待
+    codes: ['ratelimited', 'fails', 'whitelist'],                 // 只有这三种暂停会自动重试
+    dailyMax: 6,                                                  // 24 小时内最多自动恢复几次（不管中间有没有成功）
+  };
+  // 暂停说明里关于自动重试的那一句（拼在暂停原因后面）；没有相关信息返回 ''。
+  function queueRetryNote(pause, autoRetries) {
+    const p = pause || {};
+    if (p.held) return '；已停止自动重试，点继续才会恢复';
+    if (Number.isFinite(p.retryAt) && AUTO_RETRY.codes.includes(p.code)) {
+      const d = new Date(p.retryAt);
+      const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const nextDay = Number.isFinite(p.at) && new Date(p.at).toDateString() !== d.toDateString();
+      const nth = Math.min((Number(autoRetries) || 0) + 1, AUTO_RETRY.delaysMs.length);
+      return `；${nextDay ? '次日 ' : ''}${hhmm} 自动重试（第 ${nth}/${AUTO_RETRY.delaysMs.length} 次）`;
+    }
+    if (p.exhausted) return '；自动重试次数已用完，请检查后手动点继续';
+    return '';
+  }
+  const queueRetryPending = (pause) => !!(pause && !pause.held && Number.isFinite(pause.retryAt) && AUTO_RETRY.codes.includes(pause.code));
+
   // 平台限流（HTTP 418，A.6.4）。throttle 据 code 识别并冷却重试。
   class RateLimitedError extends Error {
     constructor(message, status) {
@@ -624,7 +647,7 @@
   const transport = { weiboGet, mGet };
   function _setTransport(t) { Object.assign(transport, t); }
 
-  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, RateLimitedError, StoppedError, createThrottle, sleep, getXsrfToken, normalizeUid, log, warn,
+  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, AUTO_RETRY, queueRetryNote, queueRetryPending, RateLimitedError, StoppedError, createThrottle, sleep, getXsrfToken, normalizeUid, log, warn,
     weiboGet, weiboPost, mGet, _setTransport, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
