@@ -4,6 +4,9 @@
   // Node 测试环境下 root 是一个孤立的空对象（不像浏览器里 WB 就是共享的 window.WB），
   // resolveLikerMax 等纯函数被直接单测调用时需要能拿到 core.js 的 LIMITS，因此显式 require。
   const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
+  // 主页一键抓取要用 likers.js 的纯函数（resolveSweepN / estimateSweep / SWEEP），同理显式 require；
+  // 会发请求的 scanRecentPosts / fetchPostLikers 仍经 WB 取，便于单测 _setDeps 注入。
+  const likersMod = (typeof module !== 'undefined' && module.exports) ? require('./likers.js') : root;
 
   function makeButtonStyle(bg) {
     return ['background:' + bg, 'color:#fff', 'border:none', 'border-radius:6px',
@@ -135,6 +138,10 @@
   // 不在这里拉黑：由持有执行权的标签页执行器（queuerunner.js）按每秒 1 个在后台跑。
   // task：buildTaskMeta 的结果，原样放进 enqueue 消息（不带时后台按 source 建任务）。
   async function enqueueReviewed(reviewList, finalIds, subject, task) {
+    return describeEnqueue(await enqueueReviewedRaw(reviewList, finalIds, subject, task));
+  }
+  // 同上，但返回后台的原始回复（added / dupes / state）：一键抓取分组入队后要汇总各组人数
+  async function enqueueReviewedRaw(reviewList, finalIds, subject, task) {
     const labelOf = new Map(reviewList.map((c) => [c.uid, c.label]));
     const entries = finalIds.map((uid) => ({ uid, label: labelOf.get(uid) || '' }));
     const args = { entries, source: subject };
@@ -142,7 +149,7 @@
     const reply = await WB.queueCall('enqueue', args);
     WB.maybeRunQueue();
     refreshQueueBar();
-    return describeEnqueue(reply);
+    return reply;
   }
 
   // 抓取结果的补充说明。每种 endReason 只说一种原因：被限流截断时不能再说"平台墙"，
@@ -198,11 +205,16 @@
     btnFollow.textContent = '屏蔽 TA 的所有关注';
     btnFollow.style.cssText = makeButtonStyle('#ff8140');
 
+    // 一键抓取 TA 的受众：关注 + 最近 N 条本人微博中有赞帖子的点赞者，合并审核一次、按来源分组入队
+    const btnSweep = document.createElement('button');
+    btnSweep.textContent = '一键抓取 TA 的受众';
+    btnSweep.style.cssText = makeButtonStyle('#e6162d');
+
     const btnRefreshWhitelist = document.createElement('button');
     btnRefreshWhitelist.textContent = '刷新白名单';
     btnRefreshWhitelist.style.cssText = makeButtonStyle('#999');
 
-    // 「中断」只中断抓取阶段（白名单/TA 的关注）；入队后的拉黑由右下角队列小条暂停
+    // 「中断」只中断抓取阶段（白名单/TA 的关注/帖子点赞者）；入队后的拉黑由右下角队列小条暂停
     const btnStop = document.createElement('button');
     btnStop.textContent = '中断';
     btnStop.style.cssText = makeButtonStyle('#888');
@@ -211,16 +223,18 @@
     const status = document.createElement('div');
     status.style.cssText = 'margin-top:10px;font-size:12px;color:#888;min-height:18px;word-break:break-all;';
 
-    bodyEl.append(targetLine, btnFollow, btnRefreshWhitelist, btnStop, status);
+    bodyEl.append(targetLine, btnFollow, btnSweep, btnRefreshWhitelist, btnStop, status);
     panel.append(header, bodyEl);
 
     let stopFlag = false;
     function setRunning(running) {
       // content.js 路由变化时看这个标记：运行中不删面板，否则任务在后台继续跑却没法中断、结果没处显示（浏览器 I2）
       panel.dataset.running = running ? '1' : '';
-      btnFollow.disabled = running;
-      btnFollow.style.opacity = running ? '0.5' : '1';
-      btnFollow.style.cursor = running ? 'not-allowed' : 'pointer';
+      for (const b of [btnFollow, btnSweep]) {
+        b.disabled = running;
+        b.style.opacity = running ? '0.5' : '1';
+        b.style.cursor = running ? 'not-allowed' : 'pointer';
+      }
       btnStop.style.display = running ? 'block' : 'none';
     }
     btnStop.addEventListener('click', () => { stopFlag = true; status.textContent = '正在中断…'; });
@@ -265,6 +279,28 @@
         if (WB.normalizeUid(targetUid) === WB.normalizeUid(myUid)) { status.textContent = '❌ 这是你自己的主页，已中止'; return; }
 
         await runFollowBlock(target, myUid, { set: (t) => { status.textContent = t; } }, () => stopFlag);
+      } catch (err) {
+        status.textContent = `❌ ${err.message}`;
+      } finally {
+        setRunning(false);
+      }
+    });
+
+    btnSweep.addEventListener('click', async () => {
+      if (location.pathname !== panel.dataset.path) {
+        // 同「屏蔽 TA 的所有关注」：页面已站内跳转，重建面板让用户在新页面上确认目标再点
+        panel.remove(); if (isProfilePage()) mountPanel();
+        return;
+      }
+      stopFlag = false;
+      const myUid = WB.extractMyUid();
+      if (!myUid) { status.textContent = '❌ 无法获取我的 UID，白名单不可用，已中止（防误伤）'; return; }
+
+      setRunning(true);
+      try {
+        await runProfileSweepEntry(myUid, { set: (t) => { status.textContent = t; } }, () => stopFlag, (target) => {
+          targetLine.textContent = `目标：${target.screenName ? '@' + target.screenName + ' ' : ''}（UID ${target.uid}）`;
+        });
       } catch (err) {
         status.textContent = `❌ ${err.message}`;
       } finally {
@@ -335,6 +371,209 @@
     sink.set(`正在加入队列 ${finalIds.length} 人…`);
     const task = buildTaskMeta({ kind: 'follows', targetUid, targetName: target.screenName, fetched, inWl, inBlocked });
     sink.set(await enqueueReviewed(reviewList, finalIds, subject, task));
+  }
+
+  // ── 主页一键抓取：TA 的关注 + 最近 N 条本人微博中有赞帖子的点赞者 → 合并去重审核一次 → 按来源分组入队 ──
+  // 设计：docs/superpowers/specs/2026-12-19-profile-sweep-design.md；计划 docs/superpowers/plans/2026-12-19-profile-sweep.md Task 2。
+
+  // 来源短名（审核名单每行的后缀）：关注 →「关注」；帖子 →「第 i 条帖子」，i 按抓取顺序从 1 计
+  function sweepSourceShort(sources) {
+    let i = 0;
+    return sources.map((s) => (s.kind === 'follows' ? '关注' : `第 ${++i} 条帖子`));
+  }
+
+  // 纯函数。sources 按抓取顺序：[{ key, kind:'follows'|'likers', postId?, title, fetched }]。
+  // 一个人出现在多个来源时只算一次，归到第一次出现的来源；白名单 / 已拉黑在归属之后按组排除并计数
+  // （先归属再排除：同一个白名单里的人在几个来源里出现，只在第一个来源的 inWl 里算一次）。
+  // 返回：
+  //  - reviewList：[{ uid, label: `${昵称 || 'UID ' + uid} · ${来源短名}` }]，审核弹窗用；
+  //  - groups：每个来源一组 { source, ids, cleanList:[{uid,label:昵称}], inWl, inBlocked }，ids 只含待审核的人；
+  //  - stats：{ fetchedTotal（去重前抓到的总人次）, unique（去重后人数）, inWl, inBlocked }。
+  function mergeSweepSources(sources, whitelist, blocked) {
+    const wl = whitelist || new Set();
+    const done = blocked || new Set();
+    const list = Array.isArray(sources) ? sources : [];
+    const shorts = sweepSourceShort(list);
+    // 昵称跨来源取第一个非空的：关注列表里没给昵称、点赞列表里给了，也要显示出来
+    const nameOf = new Map();
+    for (const s of list) {
+      const labels = (s.fetched && s.fetched.labels) || new Map();
+      for (const [uid, name] of labels) if (name && !nameOf.get(uid)) nameOf.set(uid, String(name));
+    }
+    const seen = new Set();
+    const reviewList = [];
+    const groups = [];
+    const stats = { fetchedTotal: 0, unique: 0, inWl: 0, inBlocked: 0 };
+    list.forEach((s, gi) => {
+      const ids = (s.fetched && Array.isArray(s.fetched.ids)) ? s.fetched.ids : [];
+      const g = { source: s, ids: [], cleanList: [], inWl: 0, inBlocked: 0 };
+      stats.fetchedTotal += ids.length;
+      for (const id of ids) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (wl.has(id)) { g.inWl++; continue; }
+        if (done.has(id)) { g.inBlocked++; continue; }
+        const name = nameOf.get(id) || '';
+        g.ids.push(id);
+        g.cleanList.push({ uid: id, label: name });
+        reviewList.push({ uid: id, label: `${name || 'UID ' + id} · ${shorts[gi]}` });
+      }
+      stats.inWl += g.inWl;
+      stats.inBlocked += g.inBlocked;
+      groups.push(g);
+    });
+    stats.unique = seen.size;
+    return { reviewList, groups, stats };
+  }
+
+  // 解析出目标之后的一键抓取流程。sink.set 写状态行，shouldStop 是「中断」，n 是已经过 resolveSweepN 的条数。
+  // 白名单 → 扫 mymblog 挑有赞帖 → confirm 估算 → 串行：关注、按点赞数降序逐条帖子 → 合并 → 审核一次 → 分组入队。
+  // 某来源 ratelimited：停后续来源，已抓部分照常审核并写明"第 k 条起未抓"；stopped：不审核、不入队。
+  async function runProfileSweep(target, myUid, sink, shouldStop, n) {
+    const targetUid = target.uid;
+    const name = target.screenName ? String(target.screenName) : '';
+    const who = name ? '@' + name : `UID ${targetUid}`;
+    const stop = shouldStop || (() => false);
+    const onCooldown = (ms, nth) => sink.set(cooldownText(ms, nth));
+    const stoppedMsg = (k) => `已中断（已抓到 ${k} 人，未加入队列）`;
+
+    sink.set('构建白名单（拉取我的关注）…');
+    let wlInfo = null;
+    const whitelist = await WB.buildMyWhitelist({
+      myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, onSource: (i) => { wlInfo = i; },
+      onProgress: (k) => sink.set(`白名单：已拉我的关注 ${k} 人`),
+      onCooldown, shouldStop: stop,
+    });
+    if (stop()) { sink.set(stoppedMsg(0)); return; }
+
+    sink.set(`扫描 TA 最近 ${n} 条微博…`);
+    const scan = await WB.scanRecentPosts(targetUid, n, {
+      shouldStop: stop, onCooldown,
+      onProgress: (k, page) => sink.set(`扫描 TA 的微博… 第 ${page} 页，本人微博 ${k} 条`),
+    });
+    if (scan.endReason === 'stopped') { sink.set(stoppedMsg(0)); return; }
+    const own = scan.own || [];
+    const picked = scan.picked || [];
+
+    const est = likersMod.estimateSweep(target.friendsCount, picked);
+    const topN = picked.filter((p) => p.isTop).length;
+    const postLine = picked.length
+      ? `最近 ${own.length} 条微博里 ${picked.length} 条有赞（含置顶 ${topN} 条），点赞者预计最多约 ${est.likers} 人`
+      : `最近 ${own.length} 条微博都没有人点赞`;
+    // 扫描本身撞 418 用尽冷却：列表只扫了一部分，继续抓多半还会限流——写进确认框让用户决定
+    const scanWarn = scan.endReason === 'ratelimited'
+      ? `\n\n⚠️ 扫描微博列表时触发微博限流，只扫了 ${scan.pages || 0} 页；现在继续抓取很可能再次限流，建议稍后再试。`
+      : '';
+    const ok = confirm(`@${name || targetUid}：关注约 ${est.follows} 人；${postLine}。合计预计最多约 ${est.total} 人（去重前）。开始抓取？${scanWarn}`);
+    if (!ok) { sink.set('已取消'); return; }
+
+    // 串行逐个来源抓取。sources 与抓取顺序一致：[关注, 第 1 条帖子, 第 2 条帖子, …]
+    const sources = [];
+    const failures = [];   // 非限流的接口错误（如关注列表仅粉丝可见 ok:0）：不吞，写进状态，继续下一个来源
+    let cutAt = -1;        // 撞限流的来源下标（0 = 关注，i = 第 i 条帖子）；-1 = 没撞
+    const fetchedCount = () => sources.reduce((a, s) => a + s.fetched.ids.length, 0);
+
+    sink.set('抓 TA 的关注…');
+    try {
+      const fetched = await WB.paginate(WB.API_SPEC.following, {
+        arg: targetUid, shouldStop: stop, onCooldown,
+        onProgress: (k, t) => sink.set(`抓 TA 的关注… ${k}/${t ?? '?'}`),
+      });
+      sources.push({ key: 'follows', kind: 'follows', title: `${who} 的关注`, fetched });
+      if (fetched.endReason === 'stopped') { sink.set(stoppedMsg(fetchedCount())); return; }
+      if (fetched.endReason === 'ratelimited') cutAt = 0;
+    } catch (err) {
+      if (stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
+      failures.push(`关注抓取失败：${err.message}`);
+    }
+
+    for (let i = 0; cutAt < 0 && i < picked.length; i++) {
+      const p = picked[i];
+      const label = `第 ${i + 1}/${picked.length} 条帖子`;
+      sink.set(`抓${label}的点赞者…`);
+      try {
+        const fetched = await WB.fetchPostLikers(p.mid, {
+          max: core.LIMITS.LIKERS_DEFAULT_MAX, shouldStop: stop, onCooldown,
+          onProgress: (k, t) => sink.set(`抓${label}的点赞者… ${k}/${t ?? '?'}`),
+        });
+        sources.push({ key: 'likers:' + p.mid, kind: 'likers', postId: p.mid, title: `${who} 的一条微博`, fetched });
+        if (fetched.endReason === 'stopped') { sink.set(stoppedMsg(fetchedCount())); return; }
+        if (fetched.endReason === 'ratelimited') cutAt = i + 1;
+      } catch (err) {
+        if (stop()) { sink.set(stoppedMsg(fetchedCount())); return; }
+        failures.push(`第 ${i + 1} 条帖子（mid ${p.mid}）抓取失败：${err.message}`);
+      }
+    }
+
+    const notes = [...failures];
+    if (cutAt >= 0 && cutAt < picked.length) {
+      notes.push(`触发微博限流，有赞帖子第 ${cutAt + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
+    } else if (cutAt >= 0) {
+      notes.push('最后一个来源抓取中途触发微博限流，只拿到一部分，可稍后重试补全');
+    }
+    const noteText = notes.length ? `；${notes.join('；')}` : '';
+
+    const blocked = await loadBlockedSafe(myUid);
+    const { reviewList, groups, stats } = mergeSweepSources(sources, whitelist, blocked);
+    const excl = `已排除白名单 ${stats.inWl} 人${whitelistSourceNote(wlInfo)}` + (stats.inBlocked ? `、此前已拉黑 ${stats.inBlocked} 人` : '');
+    const head = `共抓到 ${stats.fetchedTotal} 人次（去重后 ${stats.unique} 人），${excl}`;
+    if (reviewList.length === 0) { sink.set(`${head}，没有需要拉黑的对象${noteText}`); return; }
+
+    sink.set(`${head}，等待人工审核 ${reviewList.length} 人…${noteText}`);
+    const subject = `${name ? '@' + name : '用户'}（UID ${targetUid}）的关注 + ${picked.length} 条有赞微博的点赞者`;
+    const { confirmed, ids: finalIds } = await reviewModal(reviewList, { subject });
+    if (!confirmed) { sink.set('已取消'); return; }
+
+    // 按来源分组入队：每组只入用户保留的人，组被移空就不发；逐组串行，中途失败要说清哪些组已入队
+    const keep = new Set(finalIds);
+    let followsAdded = 0, postGroups = 0, postAdded = 0, dupes = 0, lastReply = null;
+    const doneGroups = [];
+    sink.set(`正在加入队列 ${finalIds.length} 人…`);
+    for (const g of groups) {
+      const ids = g.ids.filter((id) => keep.has(id));
+      if (!ids.length) continue;
+      const s = g.source;
+      const isFollows = s.kind === 'follows';
+      const groupSubject = isFollows
+        ? `${name ? '@' + name : '用户'}（UID ${targetUid}）的关注`
+        : `UID ${targetUid} 的微博（mid ${s.postId}）的点赞者`;
+      const task = buildTaskMeta({
+        kind: isFollows ? 'follows' : 'likers', targetUid, targetName: name,
+        postId: isFollows ? undefined : s.postId, fetched: s.fetched, inWl: g.inWl, inBlocked: g.inBlocked,
+      });
+      let reply;
+      try {
+        reply = await enqueueReviewedRaw(g.cleanList, ids, groupSubject, task);
+      } catch (err) {
+        const doneText = doneGroups.length ? `已入队：${doneGroups.join('、')}` : '此前各组均未入队';
+        sink.set(`❌ 入队中途失败（${isFollows ? '关注' : '帖子 mid ' + s.postId}）：${err.message}；${doneText}`);
+        return;
+      }
+      const added = (reply && reply.added) || 0;
+      dupes += (reply && reply.dupes) || 0;
+      lastReply = reply;
+      if (isFollows) { followsAdded += added; doneGroups.push(`关注 ${added} 人`); }
+      else { postGroups++; postAdded += added; doneGroups.push(`帖子 mid ${s.postId} ${added} 人`); }
+    }
+    let msg = `已加入队列 ${followsAdded + postAdded} 人（关注 ${followsAdded}、帖子 ${postGroups} 条共 ${postAdded}）`
+      + (dupes ? `，重复 ${dupes} 人` : '') + '，后台每秒拉黑 1 个';
+    if (lastReply && lastReply.state && lastReply.state.status === 'paused') {
+      msg += '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
+    }
+    sink.set(msg + noteText);
+  }
+
+  // 面板「一键抓取 TA 的受众」点击后、myUid 已取到之后的部分：解析目标 → 自己主页中止 → 问 N → runProfileSweep。
+  // onTarget(target)：解析成功后回调（面板用来刷新目标身份行）。抽出来便于单测 prompt 取消 / 自己主页。
+  async function runProfileSweepEntry(myUid, sink, shouldStop, onTarget) {
+    sink.set('解析目标用户…');
+    const target = await WB.resolveTargetUser();
+    if (!target || !target.uid) { sink.set('❌ 无法解析目标用户，请刷新页面重试'); return; }
+    if (typeof onTarget === 'function') onTarget(target);
+    if (core.normalizeUid(target.uid) === core.normalizeUid(myUid)) { sink.set('❌ 这是你自己的主页，已中止'); return; }
+    const raw = prompt(`扫最近多少条微博？（1–${likersMod.SWEEP.N_MAX}）`, String(likersMod.SWEEP.N_DEFAULT));
+    if (raw === null) { sink.set('已取消'); return; }
+    await runProfileSweep(target, myUid, sink, shouldStop, likersMod.resolveSweepN(raw));
   }
 
   // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 人工审核确认 → 入后台队列 ──
@@ -693,7 +932,7 @@
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, runFollowBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
     describeQueue, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
-    whitelistSourceNote, buildTaskMeta, enqueueReviewed };
+    whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry };
   if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});
