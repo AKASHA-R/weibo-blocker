@@ -9,18 +9,33 @@
 // 2. 后台拉黑队列（queue.js 的 createQueueService）：队列状态与执行权归后台独占，
 //    标签页经 {type:'wb-queue', op, myUid, ...} 消息入队/暂停/取人/上报/请后台计时睡眠。
 //    设计见 docs/superpowers/specs/2026-12-18-background-block-queue-design.md。
+// 3. 任务看板（docs/superpowers/specs/2026-12-19-task-dashboard-design.md）：
+//    - 任务记录（tasklog.js）是队列的旁路：队列服务每次提交后经 onCommit 回调更新，写失败只告警。
+//    - 看板页面（本扩展的 dashboard.html）走独立的 {type:'wb-dash'} 消息，只能暂停/继续/失败重新入队/
+//      移除任务记录；它没有标签页执行权，不能 claim/next/report/sleep/clear/enqueue。
+//    - wb-queue 消息必须来自微博页面（sender.url），看板即使在标签页里打开也不能冒充执行标签页。
+//    - 内容脚本发 {type:'wb-open-dashboard'} 请后台代开看板（内容脚本不能直接开扩展页面）。
 // service worker 环境（无 module）用 importScripts 加载依赖，挂在 self.WB 上；Node 单测里改用 require。
-if (typeof importScripts === 'function' && typeof module === 'undefined') importScripts('core.js', 'queue.js');
+if (typeof importScripts === 'function' && typeof module === 'undefined') importScripts('core.js', 'queue.js', 'tasklog.js');
 
 (function () {
-  const Q = (typeof module !== 'undefined' && module.exports) ? require('./queue.js') : self.WB;
+  const IS_NODE = typeof module !== 'undefined' && module.exports;
+  const Q = IS_NODE ? require('./queue.js') : self.WB;
+  const TL = IS_NODE ? require('./tasklog.js') : self.WB;
+  const N = (IS_NODE ? require('./core.js') : self.WB).normalizeUid;
   const M_ORIGIN = 'https://m.weibo.cn';
   // 查询串只允许常见安全字符；路径段必须紧接 '?'，杜绝 '/api/attitudes/show/../x'、'showx' 之类变体。
   const ALLOWED = [
     /^\/api\/attitudes\/show\?[A-Za-z0-9_=&%.-]*$/,
     /^\/statuses\/show\?[A-Za-z0-9_=&%.-]*$/,
   ];
-  const HANDLED_TYPES = new Set(['wb-mget', 'wb-queue']);
+  const HANDLED_TYPES = new Set(['wb-mget', 'wb-queue', 'wb-dash', 'wb-open-dashboard']);
+  // 看板发给队列服务时用的哨兵标签页 id：Chrome 的标签页 id 都是非负整数，-1 不会与真实标签页冲突。
+  // 队列服务只在 claim/next/report/sleep 里按 tabId 授予执行权，而看板永远发不出这几种操作。
+  const DASHBOARD_TAB_ID = -1;
+  const DASH_QUEUE_OPS = new Set(['pause', 'resume', 'requeueFailed']);
+  // 最近一次活跃账号（wb_last_uid）的内存记录，按 deps 区分（生产里只有一份 deps）
+  const lastUidByDeps = new WeakMap();
 
   function isAllowedPath(path) {
     return typeof path === 'string' && ALLOWED.some((re) => re.test(path));
@@ -28,12 +43,48 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
 
   const fromSelf = (sender, deps) => !!(deps.selfId && sender && sender.id === deps.selfId);
 
-  // 队列消息：只接受本扩展、来自某个标签页（执行权按标签页 id 归属）的消息。
+  // 发送者页面是否为微博（https 的 weibo.com 或 *.weibo.com）。只看 URL，不看扩展 id（调用处另查 fromSelf）。
+  function isWeiboSender(sender) {
+    if (!sender || typeof sender.url !== 'string' || !sender.url) return false;
+    let u;
+    try { u = new URL(sender.url); } catch (e) { return false; }
+    if (u.protocol !== 'https:') return false;
+    const h = u.hostname;
+    return h === 'weibo.com' || h.endsWith('.weibo.com');
+  }
+
+  // 发送者是否为本扩展的看板页面：扩展 id 相符，且 url 就是 dashboard.html（允许带查询串/锚点）
+  function isDashboardSender(sender, deps) {
+    if (!fromSelf(sender, deps)) return false;
+    const base = deps.dashboardUrl;
+    const url = sender.url;
+    if (typeof base !== 'string' || !base || typeof url !== 'string') return false;
+    return url === base || url.startsWith(base + '?') || url.startsWith(base + '#');
+  }
+
+  // 记下最近活跃的账号供看板默认显示；同一 uid 不重复写，写失败只告警（下次再试）
+  function rememberLastUid(myUid, deps) {
+    const uid = N(myUid);
+    if (!uid || !deps.store || typeof deps.store.set !== 'function') return;
+    if (lastUidByDeps.get(deps) === uid) return;
+    lastUidByDeps.set(deps, uid);
+    const forget = (e) => {
+      if (lastUidByDeps.get(deps) === uid) lastUidByDeps.delete(deps);
+      console.warn('[WB] 记录最近活跃账号失败', e);
+    };
+    try {
+      Promise.resolve(deps.store.set({ wb_last_uid: uid })).catch(forget);
+    } catch (e) { forget(e); }
+  }
+
+  // 队列消息：只接受本扩展、来自微博页面所在标签页（执行权按标签页 id 归属）的消息。
   async function handleQueueMessage(msg, sender, deps) {
     if (!fromSelf(sender, deps)) return { error: 'sender not allowed' };
+    if (!isWeiboSender(sender)) return { error: '队列消息必须来自微博页面' };
     const tabId = sender.tab && sender.tab.id;
     if (tabId == null) return { error: '队列消息必须来自微博标签页' };
     if (!deps.queue) return { error: '队列服务不可用' };
+    rememberLastUid(msg.myUid, deps);
     try {
       return await deps.queue.handle(msg, tabId);
     } catch (e) {
@@ -41,9 +92,57 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     }
   }
 
-  // 返回 undefined = 不是本模块的消息；否则返回 {status, text} 或 {error}（wb-mget），或队列回复（wb-queue）。
+  // 看板消息：只接受本扩展的 dashboard.html。只放行 pause / resume / requeueFailed（以哨兵 tabId 转给队列服务，
+  // 只转 op 与 myUid，不夹带消息里的其他字段）与 removeTask（任务记录）。
+  async function handleDashMessage(msg, sender, deps) {
+    if (!isDashboardSender(sender, deps)) return { error: '看板消息必须来自本扩展的看板页面' };
+    const op = msg.op;
+    if (op === 'removeTask') return removeTaskFromDash(msg, deps);
+    if (!DASH_QUEUE_OPS.has(op)) return { error: `看板不允许的操作：${op}` };
+    if (!deps.queue) return { error: '队列服务不可用' };
+    try {
+      return await deps.queue.handle({ op, myUid: msg.myUid }, DASHBOARD_TAB_ID);
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
+    }
+  }
+
+  // 移除任务记录：先经队列服务 get 取当前完整状态（items 与 failed），再交给任务记录判断能否移除。
+  // 失败一律回 { removed:false, reason }，看板直接显示 reason。
+  async function removeTaskFromDash(msg, deps) {
+    const taskId = msg.taskId;
+    if (typeof taskId !== 'string' || !taskId) return { removed: false, reason: '任务 id 为空' };
+    if (!deps.queue) return { removed: false, reason: '队列服务不可用' };
+    if (!deps.tasklog) return { removed: false, reason: '任务记录服务不可用' };
+    try {
+      const g = await deps.queue.handle({ op: 'get', myUid: msg.myUid }, DASHBOARD_TAB_ID);
+      if (!g || g.error || !g.state) return { removed: false, reason: `读取队列失败：${(g && g.error) || '无状态'}` };
+      const r = await deps.tasklog.removeTask(msg.myUid, taskId, g.state);
+      if (r && r.removed) return { removed: true };
+      return { removed: false, reason: (r && r.reason) || '无法移除' };
+    } catch (e) {
+      return { removed: false, reason: `移除失败：${String((e && e.message) || e)}` };
+    }
+  }
+
+  // 内容脚本请后台代开看板：只接受本扩展、来自微博页面的消息
+  async function handleOpenDashboard(sender, deps) {
+    if (!fromSelf(sender, deps) || !isWeiboSender(sender)) return { error: 'sender not allowed' };
+    if (typeof deps.openDashboard !== 'function') return { error: '无法打开看板' };
+    try {
+      await deps.openDashboard();
+      return { ok: true };
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
+    }
+  }
+
+  // 返回 undefined = 不是本模块的消息；否则返回 {status, text} 或 {error}（wb-mget），或队列回复（wb-queue），
+  // 或看板回复（wb-dash / wb-open-dashboard）。
   async function handleMessage(msg, sender, deps) {
     if (msg && msg.type === 'wb-queue') return handleQueueMessage(msg, sender, deps);
+    if (msg && msg.type === 'wb-dash') return handleDashMessage(msg, sender, deps);
+    if (msg && msg.type === 'wb-open-dashboard') return handleOpenDashboard(sender, deps);
     if (!msg || msg.type !== 'wb-mget') return undefined;
     if (!fromSelf(sender, deps)) return { error: 'sender not allowed' };
     if (!isAllowedPath(msg.path)) return { error: 'path not allowed' };
@@ -60,16 +159,34 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
 
   if (typeof chrome !== 'undefined' && chrome && chrome.runtime && chrome.runtime.onMessage) {
     // 用 Promise 形式的 chrome.storage.local：写入失败（如配额）会 reject，队列服务据此不让内存状态前进
+    // remove 供任务记录移除任务时删人员键（没有它只会留下孤立键并告警）
     const store = {
       get: (k) => chrome.storage.local.get(k),
       set: (o) => chrome.storage.local.set(o),
+      remove: (k) => chrome.storage.local.remove(k),
     };
     // 后台计时：每次睡眠都挂着一个未回复的消息，service worker 不会因闲置被休眠
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const queue = (Q && typeof Q.createQueueService === 'function' && chrome.storage && chrome.storage.local)
-      ? Q.createQueueService({ store, now: () => Date.now(), sleep })
+    const hasStorage = !!(chrome.storage && chrome.storage.local);
+    // 任务记录：旁路于队列，只由队列服务的提交后回调驱动；回调里的任何异常都不影响队列
+    const tasklog = (TL && typeof TL.createTaskLog === 'function' && hasStorage)
+      ? TL.createTaskLog({ store, warn: (...a) => console.warn('[WB]', ...a) })
       : null;
-    const deps = { fetch: (...a) => fetch(...a), selfId: chrome.runtime.id, queue };
+    const queue = (Q && typeof Q.createQueueService === 'function' && hasStorage)
+      ? Q.createQueueService({
+        store, now: () => Date.now(), sleep,
+        onCommit: tasklog ? (evt) => tasklog.onQueueCommit(evt) : undefined,
+      })
+      : null;
+    const dashboardUrl = (typeof chrome.runtime.getURL === 'function') ? chrome.runtime.getURL('dashboard.html') : null;
+    // 打开扩展页面不需要 tabs 权限
+    const openDashboard = (dashboardUrl && chrome.tabs && typeof chrome.tabs.create === 'function')
+      ? () => chrome.tabs.create({ url: dashboardUrl })
+      : null;
+    const deps = {
+      fetch: (...a) => fetch(...a), selfId: chrome.runtime.id, queue,
+      tasklog, store, dashboardUrl, openDashboard,
+    };
 
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!msg || !HANDLED_TYPES.has(msg.type)) return false;
@@ -82,5 +199,5 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     }
   }
 
-  if (typeof module !== 'undefined' && module.exports) module.exports = { isAllowedPath, handleMessage };
+  if (typeof module !== 'undefined' && module.exports) module.exports = { isAllowedPath, handleMessage, isWeiboSender, isDashboardSender, DASHBOARD_TAB_ID };
 })();
