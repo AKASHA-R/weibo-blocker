@@ -12,9 +12,9 @@
   //  - fail（微博给了答复但没成功）：这个人只发 1 次请求，立刻移入失败列表，队列接着拉下一个。不对同一个人重试。
   //  - transient（压根没收到微博回应：断网、连接中断）：不是"这个人失败"——排到队尾，等别人拉完再试 1 次，
   //    第 2 次还没回应才进失败列表（对抗审查 51c192a：否则网络每掉一次线都悄悄丢几个人）。每人最多 2 次请求。
-  // 只留一道整体性故障保险：连续 FAIL_STREAK 个人没拉黑成功、中间没有任何人**新拉黑成功**（ok）才自动暂停 fails——
-  // 登录失效 / 断网 / 微博对谁都拒绝时，不把整条队列一口气打成失败。重复拉黑（already）不清零：它说明不了新拉黑还行不行。
-  // 零星失败、成片但夹着新拉黑成功的失败都不暂停。
+  // 只留一道整体性故障保险：连续 FAIL_STREAK 个人没拉黑成功、中间没有任何人成功（ok / already）才自动暂停 fails——
+  // 登录失效 / 断网 / 微博对谁都拒绝时，不把整条队列一口气打成失败。零星失败、成片但夹着成功的失败都不暂停。
+  // already 也清零是有意的（两轮审查意见相反，取舍见 applyResult 与 test/queue.state.test.js 的注释）。
   // 之前的"同一人试 3 次""连续 3 人""最近 10 人里 5 人""最近 20 次请求里 10 次"四条规则已全部去掉。
   // 已知代价（用户已被告知）：微博若只拒绝一部分人（夹着成功），队列很晚才停——随机拒绝 60% 时平均约 400 人停一次，
   // 30% 时基本不停，剩下的人会被逐个试一遍、失败的进失败列表。
@@ -162,8 +162,11 @@
       s.items.shift();
       s.counts.done++;                                     // done = 成功总数，already 是其子集
       if (result === 'already') s.counts.already++;
-      // 新拉黑成功才算"还能拉"：清连续失败与自动重试计数。already（重复拉黑）不走风控，说明不了问题，两个都不清
-      if (result === 'ok') { s.consecutiveFail = 0; s.autoRetries = 0; }
+      // 连续失败（整体性故障保险）：ok 与 already 都清——重复拉黑成功也证明登录和接口是通的，保险只管"什么都不通"
+      // （不清的话，补拉一份大多已拉黑、夹着必败的人的名单会被暂停到停死，80936f9 复审实测）。
+      // 自动重试计数：只有新拉黑成功（ok）才清——那问的是"风控解没解除"，already 不走风控，说明不了。
+      s.consecutiveFail = 0;
+      if (result === 'ok') s.autoRetries = 0;
       s.lastError = null;
       pushRecent(s, 0);
     } else if (result === 'skipped') {
@@ -269,7 +272,9 @@
     }
     s.failed = [];
     bumpBatch(s, wasEmpty, added);
-    if (s.status === 'idle' && s.items.length) s.status = 'running';
+    if (s.status === 'idle' && s.items.length) {           // 与 enqueue 一致：把空闲队列拉起来 = 新一批，不带上一批的旧账
+      s.status = 'running'; s.autoRetries = 0; s.recent = []; s.goneOk = false; s.consecutiveFail = 0;
+    }
     return s;
   }
 

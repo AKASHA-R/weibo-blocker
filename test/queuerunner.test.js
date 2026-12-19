@@ -747,17 +747,28 @@ test('查账号是否存在时撞限流：本次开跑不再查（不拿 GET 去
 test('查账号是否存在有预算：5 分钟内最多 100 次，超出的人不查、按普通失败进失败列表；窗口过去后恢复', async () => {
   assert.deepStrictEqual(R.GONE_CHECK_BUDGET, { max: 100, windowMs: 5 * 60 * 1000 });
   const h = setup({ blockResult: (uid) => (Number(uid) % 2 ? 'fail' : 'ok') });   // 一半人失败，夹着成功，不触发连续失败保险
-  const ids = Array.from({ length: 280 }, (_, i) => 1000 + i);
+  const ids = Array.from({ length: 900 }, (_, i) => 1000 + i);
   await h.enqueue(ids);
   const s0 = await h.getState(); s0.trial.passed = true; await h.store.set({ [`wb_queue_${MY}`]: s0 });
   const checkedAt = [];
   await R.runQueue(h.deps(1, { checkGone: async () => { checkedAt.push(h.now()); return ''; } }));
   const s = await h.getState();
   assert.strictEqual(s.status, 'idle');
-  assert.strictEqual(s.failed.length, 140);                     // 没查的人照样进失败列表
+  assert.strictEqual(s.failed.length, 450);                     // 没查的人照样进失败列表
   for (const t of checkedAt) {
     const inWindow = checkedAt.filter((x) => x <= t && t - x < 5 * 60 * 1000).length;
     assert.ok(inWindow <= 100, `5 分钟窗口内查了 ${inWindow} 次`);
   }
-  assert.ok(checkedAt.length >= 100 && checkedAt.length < 140, `共查 ${checkedAt.length} 次`);
+  // 约 900 秒的队列跨了 3 个窗口：前 100 次用完预算后要等最早那次满 5 分钟才能再查
+  assert.ok(checkedAt.length > 200 && checkedAt.length < 450, `共查 ${checkedAt.length} 次`);
+  assert.ok(checkedAt[100] - checkedAt[0] >= 5 * 60 * 1000, '第 101 次查询与第 1 次至少隔 5 分钟');
+});
+
+test('blockOne 返回不认识的结果：按 fail 上报，只发 1 次、直接进失败列表（不当成"没收到回应"再试）', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'weird' : 'ok') });
+  await h.enqueue([1, 2, 3]);
+  await R.runQueue(h.deps());
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
+  const s = await h.getState();
+  assert.deepStrictEqual([s.status, s.failed.map((x) => x.uid)], ['idle', ['1']]);
 });
