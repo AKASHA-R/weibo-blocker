@@ -223,3 +223,11 @@ test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数
   assert.match(paused, /暂停/);
   assert.match(paused, /继续/);
 });
+
+test('whitelistSourceNote：告诉用户白名单这次花了几次请求', () => {
+  const { whitelistSourceNote } = require('../ui.js');
+  assert.match(whitelistSourceNote({ source: 'cache', size: 300 }), /缓存.*0 次请求/);
+  assert.match(whitelistSourceNote({ source: 'verified', size: 300 }), /校验.*1 次请求/);
+  assert.match(whitelistSourceNote({ source: 'full', size: 300 }), /全量/);
+  assert.strictEqual(whitelistSourceNote(null), '');
+});
