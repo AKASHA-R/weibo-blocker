@@ -37,6 +37,8 @@
     codes: ['ratelimited', 'fails', 'whitelist'],                 // 只有这三种暂停会自动重试
     dailyMax: 6,                                                  // 24 小时内最多自动恢复几次（不管中间有没有成功）
   };
+  // 整体性故障保险：连续这么多个人拉黑失败、中间没人成功才自动暂停（queue.js 判定；ui.js / dashview.js 的暂停文案同源）
+  const QUEUE_FAIL_STREAK = 10;
   // 暂停说明里关于自动重试的那一句（拼在暂停原因后面）；没有相关信息返回 ''。
   function queueRetryNote(pause, autoRetries) {
     const p = pause || {};
@@ -647,7 +649,7 @@
   const transport = { weiboGet, mGet };
   function _setTransport(t) { Object.assign(transport, t); }
 
-  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, AUTO_RETRY, queueRetryNote, queueRetryPending, RateLimitedError, StoppedError, createThrottle, sleep, getXsrfToken, normalizeUid, log, warn,
+  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, AUTO_RETRY, QUEUE_FAIL_STREAK, queueRetryNote, queueRetryPending, RateLimitedError, StoppedError, createThrottle, sleep, getXsrfToken, normalizeUid, log, warn,
     weiboGet, weiboPost, mGet, _setTransport, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);

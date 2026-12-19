@@ -13,7 +13,7 @@
   const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
   const N = core.normalizeUid;
 
-  // 上报结果 -> 人员状态；transient 等不在表里的结果不改记录
+  // 上报结果 -> 人员状态；不在表里的结果不改记录（transient 在队列服务里已改写成 fail 再到这里）
   const RESULT_STATUS = { ok: 'done', already: 'already', skipped: 'skipped', fail: 'failed', gone: 'gone' };
   const OWNED = new Set(['queued', 'failed']);
   const META_FIELDS = ['title', 'targetUid', 'targetName', 'postId', 'totalCount', 'fetchedCount',

@@ -202,7 +202,7 @@ function storeWith(queueOver) {
       items: [{ uid: '3', label: 'c', source: '@T 的关注', addedAt: now }],
       status: 'paused', pause: null,
       counts: { done: 1, already: 0, failed: 1, skipped: 0, gone: 0 }, failed: [], consecutiveFail: 0,
-      trial: { sent: 2, passed: true }, recent: [], recentReq: [], goneOk: false, autoRetries: 0, autoLog: [], lastError: null,
+      trial: { sent: 2, passed: true }, recent: [], goneOk: false, autoRetries: 0, autoLog: [], lastError: null,
       batch: { total: 3 },
       ...queueOver,
     },

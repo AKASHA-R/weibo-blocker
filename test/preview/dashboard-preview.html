@@ -9,7 +9,7 @@
     人工目检用：浏览器 file:// 直接打开。不进 manifest，不是扩展的一部分。
     在加载 dashboard.js 之前注入假的 chrome.storage.local / chrome.storage.onChanged / chrome.runtime，
     内置示意数据（全部是虚构的 UID 与昵称），形状与后台真实写入的一致：
-      wb_queue_*  队列状态（含 batch.total、失败列表条目、lastError，以及 main 合入的自动重试字段 recent / recentReq /
+      wb_queue_*  队列状态（含 batch.total、失败列表条目、lastError，以及 main 合入的自动重试字段 recent /
                   goneOk / autoRetries / autoLog / counts.gone，照 queue.js emptyState 补齐）；
       wb_tasks_*  任务索引 { tasks, owner, today }；wb_task_*_<id> 人员 { people: { uid: { label, status, at } } }；
       wb_sweeps_* 续抓记录 { [targetUid]: 记录 }，与 sweeplog.js 清洗后存下的一样（Node 里对照核过，见 Task 11 报告）。
@@ -94,7 +94,7 @@
     }
 
     // main（auto-retry）给队列状态新增的字段，缺省值照 queue.js emptyState
-    const mainFields = () => ({ recent: [], recentReq: [], goneOk: false, autoRetries: 0, autoLog: [] });
+    const mainFields = () => ({ recent: [], goneOk: false, autoRetries: 0, autoLog: [] });
 
     function buildAccount1(status, scene) {
       const tasks = [];
@@ -406,7 +406,7 @@
             if (q.pause && q.pause.code === 'trial') q.trial.passed = true;
             if (q.pause && q.pause.code === 'gone') q.goneOk = true;
             q.pause = null; q.consecutiveFail = 0;
-            q.autoRetries = 0; q.autoLog = []; q.recent = []; q.recentReq = [];
+            q.autoRetries = 0; q.autoLog = []; q.recent = [];
             q.status = q.items.length ? 'running' : 'idle';
             commit({ [K.qk]: q });
           }

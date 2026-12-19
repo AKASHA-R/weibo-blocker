@@ -177,16 +177,17 @@
             await call('autoPause', { code: 'ratelimited' });
             return { stopReason: 'ratelimited' };
           }
-          warn('队列执行：拉黑出现意外错误，按临时失败计', uid, e);
+          warn('队列执行：拉黑出现意外错误，按失败计（不重试）', uid, e);
           result = 'transient';
           unexpected = String((e && e.message) || e || '意外错误');   // 这次错误自己的原因，不读 blocker 的模块级旧值
         }
         if (!REPORTABLE.has(result)) {
-          warn('队列执行：未知拉黑结果，按临时失败计', uid, result);
+          warn('队列执行：未知拉黑结果，按失败计（不重试）', uid, result);
           result = 'transient';
         }
 
-        // 拉黑失败：先查一次这个人是不是账号不存在 / 已注销（A.6.9）——是就直接跳过，不重试、不计失败
+        // 拉黑失败（每人只发 1 次拉黑请求，不重试）：查一次这个人是不是账号不存在 / 已注销（A.6.9）——
+        // 是就记为 gone（不进失败列表、不计连续失败），否则进失败列表。两种都是直接跳过，队列接着拉下一个
         let goneWhy = '';
         if ((result === 'fail' || result === 'transient') && !goneCheckOff && !goneChecked.has(uid)) {
           goneChecked.add(uid);
