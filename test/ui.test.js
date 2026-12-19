@@ -532,6 +532,16 @@ test('看板 sparkPoints：点数等于序列长度；全 0 序列画在底边�
   assert.strictEqual(pts(dash.sparkPoints([3], 100, 40)).length, 1);
 });
 
+test('看板 resumeButtonState：可补拉才显示；本任务补拉在途时禁用，别的任务不受影响；文案逐字', () => {
+  const row = { id: 'A', resumable: 120 };
+  assert.deepStrictEqual(dash.resumeButtonState(row, null), { show: true, disabled: false, label: '继续这个任务 · 补拉 120 人' });
+  assert.deepStrictEqual(dash.resumeButtonState(row, 'A'), { show: true, disabled: true, label: '继续这个任务 · 补拉 120 人' });
+  assert.strictEqual(dash.resumeButtonState(row, 'B').disabled, false);
+  assert.strictEqual(dash.resumeButtonState({ id: 'A', resumable: 0 }, null).show, false);
+  assert.strictEqual(dash.resumeButtonState({ id: 'A', resumable: -1 }, 'A').show, false);
+  assert.strictEqual(dash.resumeButtonState(null, null).show, false);
+});
+
 test('看板 isWatchedKey：当前账号的 wb_sweeps_ 键触发重读，别的账号的不触发', () => {
   assert.strictEqual(dash.isWatchedKey('wb_sweeps_100', '100'), true);
   assert.strictEqual(dash.isWatchedKey('wb_sweeps_200', '100'), false);

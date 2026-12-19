@@ -114,6 +114,18 @@
     return dupes > 0 ? `没有可放回的人（${dupes} 人已在队列里）` : '没有可放回的人';
   }
 
+  // 详情头部「继续这个任务」按钮：可补拉（row.resumable > 0）才显示；这个任务的补拉还在途（已点、存储还没追上）时禁用，
+  // 防止重建出来的新按钮还写着旧人数、被连点第二次
+  function resumeButtonState(row, resumingTaskId) {
+    const r = (row && typeof row === 'object') ? row : {};
+    const n = Number(r.resumable) || 0;
+    return {
+      show: n > 0,
+      disabled: resumingTaskId != null && r.id === resumingTaskId,
+      label: `继续这个任务 · 补拉 ${r.resumable} 人`,
+    };
+  }
+
   // 进度环（SVG stroke-dasharray / dashoffset）：percent 夹到 0–100，不是数字（含 NaN）按 0
   function ringGeometry(percent, r) {
     const circumference = 2 * Math.PI * (Number(r) || 0);
@@ -132,7 +144,7 @@
   }
 
   const api = { PAGE_SIZE, accountsFromKeys, isWatchedKey, formatPersonTime, formatDateTime, pageOf, progressWidths,
-    canRemoveTask, resumeFlash, ringGeometry, sparkPoints };
+    canRemoveTask, resumeFlash, resumeButtonState, ringGeometry, sparkPoints };
   if (isNode) { module.exports = api; return; }
   Object.assign(root, api);
 
@@ -153,6 +165,7 @@
   const TICK_MS = 30000;
   const DEFER_RETRY_MS = 1000;   // 详情里有选中文字时，后台触发的重绘每隔这么久再试重建详情
   const DEFER_MAX_MS = 10000;    // 最多推迟这么久，之后照常重建（别让详情一直停在旧数据上）
+  const RESUME_LOCK_MS = 10000;  // 「继续这个任务」在途标记的兜底时长（存储变化没等到也按时解除）
   const STAGE_EVENTS = 20, FEED_EVENTS = 8, RATE_MINUTES = 30;
   const RING_SIZE = 44, RING_R = 19.5;           // 任务列表小环：44px，线宽 5
   const SPARK_W = 220, SPARK_H = 36;             // 速度小曲线的 viewBox
@@ -170,6 +183,8 @@
     data: null, error: '',
     taskId: null, filter: 'all', page: 0,
     flash: '', flashUntil: 0, scrollToTable: false,
+    // 「继续这个任务」在途：{ uid, taskId, replyAt, logChangedAt }。在途期间这个任务的按钮重建出来也是禁用的
+    resuming: null,
   };
 
   function el(tag, cls, text) {
@@ -238,6 +253,7 @@
   async function loadData() {
     const uid = ui.uid;
     if (!uid) { ui.data = null; return; }
+    const startedAt = Date.now();
     const qk = `wb_queue_${uid}`, ik = `wb_tasks_${uid}`, sk = `wb_sweeps_${uid}`;
     const rec = await storageGet([qk, ik, sk]);
     const index = rec[ik] && typeof rec[ik] === 'object' ? rec[ik] : { tasks: [], owner: {} };
@@ -252,6 +268,9 @@
     }
     if (uid !== ui.uid) return;   // 读的过程中切了账号：丢弃
     ui.data = { uid, queue: rec[qk] || null, index: { ...index, tasks }, peopleByTask, sweeps: rec[sk] || null };
+    // 补拉已回复、该任务的人员记录也已变过，且这次读取是在那之后发起的：数据已追上，按钮可以按新人数重新可点
+    const r = ui.resuming;
+    if (r && r.uid === uid && r.replyAt && r.logChangedAt && startedAt >= r.logChangedAt) ui.resuming = null;
   }
 
   // background：由存储变化 / 定时器触发（不是用户点的），用户正在详情里选字时可以推迟详情的重建
@@ -301,6 +320,23 @@
     return reply;
   }
 
+  // 「继续这个任务」：在途期间（回复之前，以及回复之后存储还没追上时）这个任务重建出来的按钮保持禁用，
+  // 免得旧人数的按钮被连点、第二次的「没有可放回的人」盖掉第一次的结果。
+  // 解除：出错立即；没放回任何人立即；否则等该任务人员记录变化后的下一次读取（loadData），最长 RESUME_LOCK_MS
+  async function resumeTask(btn, uid, taskId) {
+    const token = { uid, taskId, replyAt: 0, logChangedAt: 0 };
+    ui.resuming = token;
+    setTimeout(() => { if (ui.resuming === token) { ui.resuming = null; render({ background: true }); } }, RESUME_LOCK_MS);
+    const reply = await dashAct(btn, 'resumeTask', { taskId });
+    const ok = !!(reply && !reply.error && !reply.persistError);
+    if (ui.resuming === token) {   // 没被兜底超时、换账号或别的补拉顶掉
+      if (ok && Number(reply.added) > 0) token.replyAt = Date.now();
+      else ui.resuming = null;
+    }
+    if (ok && ui.uid === uid) setFlash(resumeFlash(reply), 15000);
+    render();
+  }
+
   function pickTask(id) {
     if (ui.taskId === id) return;
     ui.taskId = id; ui.filter = 'all'; ui.page = 0;
@@ -330,6 +366,7 @@
       sel.addEventListener('change', () => {
         ui.pickedUid = sel.value; ui.uid = sel.value;
         ui.taskId = null; ui.filter = 'all'; ui.page = 0; ui.flash = '';   // 上一个账号的提示不带过来
+        ui.resuming = null;
         // 旧账号的数据立即作废：新账号读回来之前显示「读取中」，不在新账号名下显示旧数据和按钮
         ui.data = null;
         resetInPlace();
@@ -430,8 +467,9 @@
     const remain = el('div', 'hud-box hud-remain');
     F.remainN = el('div', 'v num');
     F.eta = el('div', 'lab num');
+    F.todayPct = el('div', 'lab num');
     F.remainSub = el('div', 'lab num');
-    remain.append(F.remainN, F.eta, F.remainSub);
+    remain.append(F.remainN, F.eta, F.todayPct, F.remainSub);
     const rate = el('div', 'hud-box hud-rate');
     rate.appendChild(el('div', 'lab', `速度（最近 ${RATE_MINUTES} 分钟）`));
     const rv = el('div', 'v num');
@@ -535,6 +573,9 @@
     const eta = sum.status === 'running' && sum.etaText ? `预计${sum.etaText}` : '';
     F.eta.textContent = eta;
     F.eta.style.display = eta ? '' : 'none';
+    const pct = typeof sum.todayPercent === 'number' ? `今天这批完成 ${sum.todayPercent}%` : '';
+    F.todayPct.textContent = pct;
+    F.todayPct.style.display = pct ? '' : 'none';
     F.remainSub.textContent = `失败 ${fmt(sum.failedTotal)} 人 · 今天跳过 ${fmt(sum.todaySkipped)} 人`;
 
     F.rateN.textContent = fmt(sum.rateNow);
@@ -689,13 +730,12 @@
     left.appendChild(el('div', 'sub num', sub.join(' · ')));
     dh.append(left, el('span', 'spacer'));
     // 补拉这个任务没拉成的人（失败 + 已清空 + 待核对）：名单由后台从任务记录取，看板只发 taskId（反目标 X1）
-    if (row.resumable > 0) {
-      const b = el('button', 'btn cta', `继续这个任务 · 补拉 ${row.resumable} 人`);
+    const rb = resumeButtonState(row, ui.resuming && ui.resuming.uid === d.uid ? ui.resuming.taskId : null);
+    if (rb.show) {
+      const b = el('button', 'btn cta', rb.label);
       b.dataset.fk = 'op:resumeTask';
-      b.addEventListener('click', async () => {
-        const reply = await dashAct(b, 'resumeTask', { taskId: row.id });
-        if (reply && !reply.error && !reply.persistError) { setFlash(resumeFlash(reply), 15000); render(); }
-      });
+      b.disabled = rb.disabled;
+      b.addEventListener('click', () => resumeTask(b, d.uid, row.id));
       dh.appendChild(b);
     }
     if (canRemoveTask(d.index, row.id, d.queue)) {
@@ -835,7 +875,8 @@
     for (const c of [...app.childNodes]) if (c !== topEl && c !== F.stage && c !== F.sweeps && c !== F.split) c.remove();
     const now = Date.now();
     renderBody(app, now, keepDetail);
-    if (focusKey && !act.isConnected) {
+    // 焦点丢了就按 data-fk 在当前节点里找回：整块重建区换了节点；原地更新区的节点被 syncChildren 挪位时浏览器也会让它失焦
+    if (focusKey && document.activeElement !== act) {
       const n = [...app.querySelectorAll('[data-fk]')].find((x) => x.dataset.fk === focusKey);
       if (n && !n.disabled && n.focus) n.focus({ preventScroll: true });
     }
@@ -910,6 +951,10 @@
       chrome.storage.onChanged.addListener((changes, area) => {
         if (area && area !== 'local') return;
         let hit = false, accounts = false;
+        const r = ui.resuming;
+        if (r && r.uid === ui.uid && Object.prototype.hasOwnProperty.call(changes || {}, `wb_task_${r.uid}_${r.taskId}`)) {
+          r.logChangedAt = Date.now();
+        }
         for (const k of Object.keys(changes || {})) {
           const acct = _accountOfKey(k);
           const unknown = acct && !ui.accounts.includes(acct);

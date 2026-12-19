@@ -73,7 +73,7 @@ body { margin: 0; background: var(--bg); color: var(--ink);
 /* 翻牌数字：每位一条 0–9 竖条，平移 */
 .odo { display: inline-flex; height: 1em; line-height: 1; overflow: hidden; font-size: 34px; font-weight: 800; letter-spacing: -1px; }
 .odo span { display: inline-block; height: 1em; overflow: hidden; }
-.odo i { display: block; font-style: normal; transition: transform .4s cubic-bezier(.2,.9,.2,1.15); }
+.odo i { display: block; font-style: normal; transition: transform .4s cubic-bezier(.2,.9,.2,1); }
 .odo b { display: block; height: 1em; font-weight: inherit; }
 
 .hud-box { background: rgba(255,255,255,.78); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
