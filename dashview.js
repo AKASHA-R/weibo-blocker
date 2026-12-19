@@ -384,7 +384,8 @@
   }
 
   // 抓取未完成条：sweeps 为存储里 wb_sweeps_${myUid} 的原值（不可信）。
-  // 只给未过期（updatedAt 起 7 天内，缺省用 createdAt）且还有 pending 来源的目标，按 updatedAt 降序。
+  // 只给未过期（扫描时间 createdAt 起 7 天内，刚好 7 天还算；与 sweeplog.js 同一判据）且还有 pending 来源的目标，
+  // 按 updatedAt 降序（缺省用 createdAt）。没有 createdAt 的记录判不了是否过期，不返回。
   // 来源只认 kind follows/likers、status pending/done；given-up 与不认识的状态不进 done/total。
   function sweepRows(sweeps, now) {
     if (!sweeps || typeof sweeps !== 'object') return [];
@@ -395,8 +396,9 @@
       if (!rec || typeof rec !== 'object' || Array.isArray(rec) || !Array.isArray(rec.sources)) continue;
       const uid = N(rec.targetUid);
       if (!/^\d+$/.test(uid)) continue;   // 拼进链接，只认数字 uid
-      const updatedAt = _posNum(rec.updatedAt) || _posNum(rec.createdAt);
-      if (!updatedAt || t - updatedAt > SWEEP_TTL_MS) continue;
+      const createdAt = _posNum(rec.createdAt);
+      if (!createdAt || t - createdAt > SWEEP_TTL_MS) continue;
+      const updatedAt = _posNum(rec.updatedAt) || createdAt;
       let pending = 0, done = 0, fTotal = 0, fDone = 0, pTotal = 0, pDone = 0;
       for (const s of rec.sources) {
         if (!s || typeof s !== 'object') continue;

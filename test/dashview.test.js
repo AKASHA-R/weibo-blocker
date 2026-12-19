@@ -699,8 +699,10 @@ test('sweepRows：过期、全部完成、坏数据不返回；给出已完成/�
   const sweeps = {
     100: SW('100'),
     200: SW('200', { updatedAt: NOW - 5000, sources: srcs(['follows', 'pending'], ['likers', 'done']) }),
-    300: SW('300', { updatedAt: NOW - 7 * DAY, sources: srcs(['likers', 'pending'], ['likers', 'pending']) }),   // 刚好 7 天：还在
-    400: SW('400', { updatedAt: NOW - 7 * DAY - 1 }),                                                             // 过期
+    // 过期按 createdAt（扫描时间）算，与 sweeplog.js 一致；排序仍按 updatedAt
+    300: SW('300', { createdAt: NOW - 7 * DAY, updatedAt: NOW - 7 * DAY, sources: srcs(['likers', 'pending'], ['likers', 'pending']) }),   // 刚好 7 天：还在
+    400: SW('400', { createdAt: NOW - 7 * DAY - 1, updatedAt: NOW }),                                       // 扫描超过 7 天：过期，哪怕刚更新过
+    401: SW('401', { createdAt: undefined, updatedAt: NOW }),                                               // 没有扫描时间，判不了是否过期
     500: SW('500', { sources: srcs(['follows', 'done'], ['likers', 'done'], ['likers', 'given-up']) }),          // 全部完成
     600: SW('600', { sources: srcs(['follows', 'given-up'], ['likers', 'given-up']) }),                          // 全部放弃
     700: null, 701: 'junk', 702: [1, 2],
