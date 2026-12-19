@@ -19,8 +19,8 @@
 
   const KIND_LABEL = { follows: '的关注', likers: '点赞者', source: '来源' };
 
-  // 任务列表排序：进行中 → 排队中 → 已暂停 → 有失败 → 已清空 → 可见部分已拉完
-  const STATE_ORDER = { running: 0, waiting: 1, paused: 2, failed: 3, cleared: 4, done: 5 };
+  // 任务列表排序：进行中 → 排队中 → 已暂停 → 有失败 → 有待核对 → 已清空 → 可见部分已拉完
+  const STATE_ORDER = { running: 0, waiting: 1, paused: 2, failed: 3, unverified: 4, cleared: 5, done: 6 };
 
   const PERSON_STATUS_TEXT = {
     done: '已拉黑',
@@ -34,10 +34,21 @@
 
   const FILTERS = ['all', 'pending', 'blocked', 'skipped', 'failed', 'cleared', 'dup', 'unverified'];
 
+  // 能识别的人员状态（_effectiveStatus 之后）。其余状态在计数、名单、筛选里一律排除，三处口径一致
+  const KNOWN_STATUS = new Set(['queued', 'unverified', 'done', 'already', 'failed', 'skipped', 'cleared', 'dup']);
+
   // ── 格式化 ───────────────────────────────────────────────
 
   function todayStart(now) {
     const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+
+  // 次日本地零点（按日历加一天，夏令时切换日不是 24 小时）
+  function _tomorrowStart(t0) {
+    const d = new Date(t0);
+    d.setDate(d.getDate() + 1);
     d.setHours(0, 0, 0, 0);
     return d.getTime();
   }
@@ -73,6 +84,7 @@
       pause: q.pause || null,
       itemCount: items.length,
       failedCount: Array.isArray(q.failed) ? q.failed.length : 0,
+      uids,
       inQueue: new Set(uids),
       headUid: uids.length ? uids[0] : null,
     };
@@ -84,8 +96,13 @@
     return out;
   }
 
+  // 也接受人员键在存储里的原样 { people: {...} }（plan Global Constraints 的 wb_task_* 形状）：
+  // 微博 uid 是数字串，不会有名为 people 的人；值上没有 status 才认作外壳，避免误拆
   function _peopleEntries(people) {
     if (!people || typeof people !== 'object') return [];
+    if (hasOwn(people, 'people') && people.people && typeof people.people === 'object' && !hasOwn(people.people, 'status')) {
+      people = people.people;
+    }
     return Object.keys(people).map((k) => [N(k), people[k] || {}]);
   }
 
@@ -127,6 +144,7 @@
     // 可拉 = queued(含待核对) + done + already + failed；skipped/cleared/dup 不进分母（spec §10.1）
     const reachable = c.pending + c.unverified + blocked + c.failed;
 
+    // 待核对的人没确定处理完：不能落到「可见部分已拉完」（spec §2「全部处理完」才写；反目标 2）
     let state, stateText;
     if (c.pending > 0) {
       if (qv.status === 'paused') { state = 'paused'; stateText = '已暂停'; }
@@ -134,6 +152,8 @@
       else { state = 'waiting'; stateText = '排队中'; }
     } else if (c.failed > 0) {
       state = 'failed'; stateText = `有 ${c.failed} 人失败`;
+    } else if (c.unverified > 0) {
+      state = 'unverified'; stateText = `有 ${c.unverified} 人待核对`;
     } else if (c.cleared > 0) {
       state = 'cleared'; stateText = `已清空，${c.cleared} 人未拉`;
     } else {
@@ -166,27 +186,38 @@
       pauseText = hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user;
     }
 
-    // 今天已拉黑：所有任务人员里 done/already 且 at ≥ 本地零点
-    const t0 = todayStart(now);
-    let todayBlocked = 0;
-    for (const id of Object.keys(byTask)) {
-      for (const [, rec] of _peopleEntries(byTask[id])) {
-        if ((rec.status === 'done' || rec.status === 'already') && Number(rec.at) >= t0) todayBlocked++;
+    const live = metas.filter((m) => m && m.id);
+    const peopleOf = (id) => (hasOwn(byTask, id) ? byTask[id] : null);
+
+    // 今天已拉黑的人数：索引里各任务人员中 done/already 且 at 落在 [本地零点, 次日零点)，按 uid 去重
+    const t0 = todayStart(Number.isFinite(Number(now)) && now != null ? Number(now) : Date.now());
+    const t1 = _tomorrowStart(t0);
+    const today = new Set();
+    // 队列里有、但没有任何任务记为待拉的人（看板上线前入队的残留、记录写失败等）
+    const claimed = new Set();
+    for (const m of live) {
+      for (const [uid, rec] of _peopleEntries(peopleOf(m.id))) {
+        const at = Number(rec.at);
+        if ((rec.status === 'done' || rec.status === 'already') && at >= t0 && at < t1) today.add(uid);
+        if (rec.status === 'queued' && qv.inQueue.has(uid)) claimed.add(uid);
       }
     }
+    let untracked = 0;
+    for (const uid of qv.uids) if (!claimed.has(uid)) untracked++;
 
-    const tasks = metas
-      .filter((m) => m && m.id)
-      .map((m) => _taskRow(m, hasOwn(byTask, m.id) ? byTask[m.id] : null, qv));
+    const tasks = live.map((m) => _taskRow(m, peopleOf(m.id), qv));
     tasks.sort((a, b) => (STATE_ORDER[a.state] - STATE_ORDER[b.state]) || (b.updatedAt - a.updatedAt));
 
     return {
       status: qv.status,
       pauseText,
       remaining: qv.itemCount,
-      todayBlocked,
+      untracked,
+      todayBlocked: today.size,
       etaText: qv.status === 'running' ? formatEta(qv.itemCount) : '',   // 每秒 1 个
       failedTotal: qv.failedCount,
+      // 传给 personRows 的 headUid：只有队列在跑时队头才是「处理中」，暂停/空闲为 null
+      activeHeadUid: qv.status === 'running' ? qv.headUid : null,
       tasks,
     };
   }
@@ -200,7 +231,7 @@
     return status === filter;
   }
 
-  // headUid：队列队头的 uid（由调用方传入；队头属于本任务且为 queued 时那一行显示「处理中」）
+  // headUid：传 summarize(...).activeHeadUid（队列暂停/空闲时为 null）；队头属于本任务且为 queued 时那一行显示「处理中」
   // filter 缺省为 'all'；label 为空时原样给空串，由渲染层决定显示 UID
   function personRows(people, queueItemUids, headUid, filter) {
     const inQueue = _uidSet(queueItemUids);
@@ -209,10 +240,10 @@
     const rows = [];
     for (const [uid, rec] of _peopleEntries(people)) {
       const status = _effectiveStatus(rec, uid, inQueue);
-      if (!_matches(status, f)) continue;
+      if (!KNOWN_STATUS.has(status) || !_matches(status, f)) continue;
       let statusText;
       if (status === 'queued') statusText = (head && uid === head) ? '处理中' : '待拉';
-      else statusText = hasOwn(PERSON_STATUS_TEXT, status) ? PERSON_STATUS_TEXT[status] : String(status || '');
+      else statusText = PERSON_STATUS_TEXT[status];
       rows.push({ uid, label: String(rec.label || ''), status, statusText, at: Number(rec.at) || 0 });
     }
     rows.sort((a, b) => b.at - a.at);   // 稳定排序：同一时间保持原顺序
@@ -225,6 +256,7 @@
     for (const f of FILTERS) out[f] = 0;
     for (const [uid, rec] of _peopleEntries(people)) {
       const status = _effectiveStatus(rec, uid, inQueue);
+      if (!KNOWN_STATUS.has(status)) continue;
       for (const f of FILTERS) if (_matches(status, f)) out[f]++;
     }
     return out;

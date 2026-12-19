@@ -170,17 +170,20 @@ test('wb-open-dashboard 只接受本扩展的微博页面', async () => {});
   - `formatCount(n) -> string`：千分位，`1834 → '1,834'`（自己实现，不依赖 `toLocaleString`）。
   - `formatEta(seconds) -> string`：`0 → ''`，`<60 → '不到 1 分钟'`，`<3600 → '约 N 分钟'`（向上取整），否则 `'约 H 小时 M 分钟'`。
   - `summarize({ queue, index, peopleByTask, now }) -> Summary`：
-    `Summary = { status: 'running'|'paused'|'idle', pauseText: string, remaining, todayBlocked, etaText, failedTotal, tasks: TaskRow[] }`
+    `Summary = { status: 'running'|'paused'|'idle', pauseText: string, remaining, untracked, todayBlocked, etaText, failedTotal, activeHeadUid, tasks: TaskRow[] }`
     - `remaining = queue.items.length`；`failedTotal = queue.failed.length`；`etaText = status==='running' ? formatEta(remaining) : ''`。
-    - `todayBlocked` = 所有任务人员中 `status ∈ {done, already}` 且 `at >= todayStart(now)` 的人数。
+    - `todayBlocked` = 索引里各任务人员中 `status ∈ {done, already}` 且 `todayStart(now) <= at < 次日零点` 的人数（按 uid 去重）；`now` 缺省取 `Date.now()`。
+    - `untracked`（对抗审查补充）= `queue.items` 里不是任何任务 `pending` 的人数（看板上线前入队的残留、记录写失败等），防止「队列剩 68、任务卡全是已拉完」时用户无从察觉。
+    - `activeHeadUid`（对抗审查补充）= 队列 `running` 时为队头 uid，否则 `null`；Task 4 把它作为 `personRows` 的 `headUid`，暂停时队头不显示「处理中」。
+    - `peopleByTask[taskId]` 应传人员表本身；传了存储原样 `{ people: {...} }` 也能读。
     - `pauseText`：沿用 `ui.js` 的 `QUEUE_PAUSE_TEXT` 五条文案（逐字复制，注释注明来源），未知 code 用 `已暂停`。
   - `TaskRow = { id, title, kindLabel, state, stateText, blocked, reachable, pending, unverified, failed, skipped, cleared, dup, wallText, updatedAt }`：
     - `pending` = `queued` 且 uid 在 `queue.items` 里；`unverified` = `queued` 且不在。`reachable = queued(含 unverified) + done + already + failed`；`blocked = done + already`。
-    - `state` 判定（spec §10.1）：`pending>0` → 队列 `paused` 为 `'paused'`（已暂停）；队列 `running` 且队头 uid 属于本任务的 `queued` → `'running'`（进行中）；否则 `'waiting'`（排队中）。`pending===0` → `failed>0` 为 `'failed'`（`有 ${failed} 人失败`）；否则 `cleared>0` 为 `'cleared'`（`已清空，${cleared} 人未拉`）；否则 `'done'`（`可见部分已拉完`）。
+    - `state` 判定（spec §10.1）：`pending>0` → 队列 `paused` 为 `'paused'`（已暂停）；队列 `running` 且队头 uid 属于本任务的 `queued` → `'running'`（进行中）；否则 `'waiting'`（排队中）。`pending===0` → `failed>0` 为 `'failed'`（`有 ${failed} 人失败`）；否则 `unverified>0` 为 `'unverified'`（`有 ${unverified} 人待核对`，对抗审查补充：待核对的人没确定处理完，不能写「已拉完」，spec §2 / 反目标 2；待 spec 作者确认）；否则 `cleared>0` 为 `'cleared'`（`已清空，${cleared} 人未拉`）；否则 `'done'`（`可见部分已拉完`）。
     - `kindLabel`：`follows → '的关注'`，`likers → '点赞者'`，`source → '来源'`。
     - `wallText`：`totalCount`、`fetchedCount` 都有且 `totalCount > fetchedCount` 时，关注类 `` `TA 共 ${formatCount(total)} 个关注，平台只开放 ${formatCount(fetched)} 个，其余无法获取` ``，点赞类 `` `这条微博共 ${formatCount(total)} 个赞，平台只开放 ${formatCount(fetched)} 个，其余无法获取` ``；否则 `null`。
-    - 排序：`running, waiting, paused, failed, cleared, done`，同组 `updatedAt` 倒序。
-  - `personRows(people, queueItemUids, headUid, filter) -> PersonRow[]`：`PersonRow = { uid, label, status, statusText, at }`；`status` 为 `queued` 且不在队列里时改为 `'unverified'`。`statusText`：`queued` → 队头为 `处理中`、其余 `待拉`；`done → 已拉黑`；`already → 已拉黑（此前已拉）`；`skipped → 跳过 · 我关注的`；`failed → 失败`；`dup → 已在其他任务`；`cleared → 已清空`；`unverified → 待核对`。`filter ∈ all|pending|blocked|skipped|failed|cleared|dup|unverified`（`pending` = queued，`blocked` = done+already）。按 `at` 倒序。
+    - 排序：`running, waiting, paused, failed, unverified, cleared, done`，同组 `updatedAt` 倒序。
+  - `personRows(people, queueItemUids, headUid, filter) -> PersonRow[]`：`PersonRow = { uid, label, status, statusText, at }`；`status` 为 `queued` 且不在队列里时改为 `'unverified'`。`statusText`：`queued` → 队头为 `处理中`、其余 `待拉`；`done → 已拉黑`；`already → 已拉黑（此前已拉）`；`skipped → 跳过 · 我关注的`；`failed → 失败`；`dup → 已在其他任务`；`cleared → 已清空`；`unverified → 待核对`。无法识别的状态在 `personRows` 与 `filterCounts`（含 `all`）里一律排除，与 `summarize` 的计数口径一致。`filter ∈ all|pending|blocked|skipped|failed|cleared|dup|unverified`（`pending` = queued，`blocked` = done+already）。按 `at` 倒序。
   - `filterCounts(people, queueItemUids) -> { all, pending, blocked, skipped, failed, cleared, dup, unverified }`。
 
 - [ ] **Step 1: 写失败测试 `test/dashview.test.js`**
@@ -237,9 +240,9 @@ test('未知暂停原因用「已暂停」', () => {});
 看板页面行为（spec §6.4 + §10，视觉照用户选定的 B 版示意图 `$HOME/Downloads/开发与代码/weibo-blocker/.superpowers/brainstorm/89623-1797658179/content/layout.html` 中 `#vb`，配色变量照抄该文件 `:root`）：
 - 账号：`chrome.storage.local.get(null)` 找出所有 `wb_queue_*` / `wb_tasks_*` 的 uid，默认 `wb_last_uid`（不在其中时取第一个）；多于一个时顶栏显示下拉切换。
 - 读当前账号的 `wb_queue_${uid}`、`wb_tasks_${uid}` 与其中每个任务的 `wb_task_${uid}_${id}`；`chrome.storage.onChanged` 中键名以这三种前缀之一开头时，200 ms 防抖后重读重绘；另每 30 秒重绘一次。
-- 顶栏：品牌名「拉黑任务看板」、状态药丸（运行中 / 已暂停 / 空闲）、`剩 {remaining} · 今天已拉 {todayBlocked}` + 运行中时 ` · 预计 {etaText}`；暂停时第二行显示 `pauseText`；按钮：运行中「暂停」，暂停中「继续」，失败列表非空时「失败的重新入队（全部 N 人）」。按钮点击后禁用直到下次重绘，不做乐观更新；点「继续」后顶栏提示「需要至少开着一个微博页面，约 10 秒内开始」。
-- 左列表：每行 名字（`title`）、状态药丸（`stateText`，颜色：running 绿、waiting 灰、paused 琥珀、failed 红、cleared 灰、done 蓝）、`kindLabel · 已拉 {blocked} / 可拉 {reachable}`、进度条（蓝段 = blocked/reachable，红段 = failed/reachable）。默认选中第一行。
-- 右详情：标题、`createdAt` 入队时间；`wallText` 非空时琥珀提示条；四格数字 已拉黑 / 待拉 / 跳过（我关注的）/ 失败，若 `cleared`、`dup`、`unverified` 非零则在下方补一行小字；筛选标签用 `filterCounts`（数为 0 的标签不显示，`全部` 始终显示）；人员表 昵称（空则显示 UID）/ UID / 状态药丸 / 时间（今天显示 `HH:mm`，否则 `MM-DD HH:mm`），超过 200 行分页，每页 200。`pending === 0` 时显示「移除这个任务的记录」，`confirm()` 后发 `removeTask`，回复 `removed:false` 时显示 `reason`。
+- 顶栏：品牌名「拉黑任务看板」、状态药丸（运行中 / 已暂停 / 空闲）、`剩 {remaining} · 今天已拉 {todayBlocked}` + 运行中时 ` · 预计 {etaText}`；暂停时第二行显示 `pauseText`；`untracked > 0` 时另显示一行「队列中有 {untracked} 人不属于任何任务（看板上线前入队）」；按钮：运行中「暂停」，暂停中「继续」，失败列表非空时「失败的重新入队（全部 N 人）」。按钮点击后禁用直到下次重绘，不做乐观更新；点「继续」后顶栏提示「需要至少开着一个微博页面，约 10 秒内开始」。
+- 左列表：每行 名字（`title`）、状态药丸（`stateText`，颜色：running 绿、waiting 灰、paused 琥珀、failed 红、unverified 琥珀、cleared 灰、done 蓝）、`kindLabel · 已拉 {blocked} / 可拉 {reachable}`、进度条（蓝段 = blocked/reachable，红段 = failed/reachable）。默认选中第一行。
+- 右详情：标题、`createdAt` 入队时间；`wallText` 非空时琥珀提示条；四格数字 已拉黑 / 待拉 / 跳过（我关注的）/ 失败，若 `cleared`、`dup`、`unverified` 非零则在下方补一行小字；筛选标签用 `filterCounts`（数为 0 的标签不显示，`全部` 始终显示）；人员名单 `personRows(people, queueItemUids, summary.activeHeadUid, filter)`，`people` 取存储值的 `.people`；人员表 昵称（空则显示 UID）/ UID / 状态药丸 / 时间（今天显示 `HH:mm`，否则 `MM-DD HH:mm`），超过 200 行分页，每页 200。`pending === 0` 时显示「移除这个任务的记录」，`confirm()` 后发 `removeTask`，回复 `removed:false` 时显示 `reason`。
 - 空状态：没有任何任务时，左右合并显示「在微博个人主页或微博操作栏把名单加入队列后，这里会出现任务」。
 - 存储读取失败或无账号时显示一行说明，不抛错。
 - 不用 emoji 做图标；状态靠药丸文字区分。

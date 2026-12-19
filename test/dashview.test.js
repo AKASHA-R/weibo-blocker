@@ -178,9 +178,11 @@ test('待核对的人不计入待拉也不计入已拉', () => {
   assert.strictEqual(r.unverified, 1);
   assert.strictEqual(r.blocked, 1);               // 只有 2
   assert.strictEqual(r.reachable, 2);             // 待核对的人仍在分母里
-  // 没有 pending：不是进行中/排队中；也不是失败/清空 → 已拉完
-  assert.strictEqual(r.state, 'done');
+  // 没有 pending，但还有没确定处理完的人：不能写「已拉完」（spec §2「全部处理完」才写；反目标 2）
+  assert.strictEqual(r.state, 'unverified');
+  assert.strictEqual(r.stateText, '有 1 人待核对');
 });
+
 
 test('进度口径：skipped/cleared/dup 不进 reachable', () => {
   const index = IDX(meta('follows:A'));
@@ -339,4 +341,109 @@ test('filterCounts 各项计数', () => {
   // 与 personRows 的筛选结果一致
   const c = V.filterCounts(PEOPLE, INQ);
   for (const f of Object.keys(c)) assert.strictEqual(V.personRows(PEOPLE, INQ, '1', f).length, c[f], f);
+});
+
+// ── 对抗审查补充 ───────────────────────────────────────────
+test('只剩待核对的人：state unverified，进度 0/3 时也不写「可见部分已拉完」', () => {
+  const index = IDX(meta('follows:A'));
+  const s = V.summarize({ queue: Q([]), index, peopleByTask: { 'follows:A': { 1: P('queued'), 2: P('queued'), 3: P('queued') } }, now: NOW });
+  const r = row(s, 'follows:A');
+  assert.deepStrictEqual({ state: r.state, stateText: r.stateText, blocked: r.blocked, reachable: r.reachable },
+    { state: 'unverified', stateText: '有 3 人待核对', blocked: 0, reachable: 3 });
+});
+
+test('待核对的优先级：失败优先于待核对，待核对优先于清空', () => {
+  const index = IDX(meta('follows:A'), meta('follows:B'));
+  const s = V.summarize({ queue: Q([]), index, peopleByTask: {
+    'follows:A': { 1: P('queued'), 2: P('failed') },
+    'follows:B': { 3: P('queued'), 4: P('cleared') },
+  }, now: NOW });
+  assert.strictEqual(row(s, 'follows:A').state, 'failed');
+  assert.strictEqual(row(s, 'follows:B').state, 'unverified');
+  assert.strictEqual(row(s, 'follows:B').stateText, '有 1 人待核对');
+});
+
+test('排序：待核对排在有失败之后、已清空之前', () => {
+  const index = IDX(
+    meta('follows:D', { updatedAt: 100 }), meta('follows:C', { updatedAt: 90 }),
+    meta('follows:U', { updatedAt: 1 }), meta('follows:F', { updatedAt: 0 }));
+  const peopleByTask = {
+    'follows:D': { 1: P('done') }, 'follows:C': { 2: P('cleared') },
+    'follows:U': { 3: P('queued') }, 'follows:F': { 4: P('failed') },
+  };
+  const s = V.summarize({ queue: Q([]), index, peopleByTask, now: NOW });
+  assert.deepStrictEqual(s.tasks.map((t) => t.id), ['follows:F', 'follows:U', 'follows:C', 'follows:D']);
+});
+
+test('还有待拉的人时，状态取决于队列，不被失败/清空抢先（spec §10.1 优先级）', () => {
+  for (const other of ['failed', 'cleared']) {
+    const index = IDX(meta('follows:A'), meta('follows:B'));
+    const peopleByTask = { 'follows:A': { 1: P('queued'), 2: P(other) }, 'follows:B': { 3: P('queued') } };
+    const st = (queue) => {
+      const r = row(V.summarize({ queue, index, peopleByTask, now: NOW }), 'follows:A');
+      assert.ok(!/失败|清空/.test(r.stateText), other + ': ' + r.stateText);
+      return r.state;
+    };
+    assert.strictEqual(st(Q(['1', '3'], 'running')), 'running', other);
+    assert.strictEqual(st(Q(['1', '3'], 'paused', { pause: { code: 'user', at: 1 } })), 'paused', other);
+    assert.strictEqual(st(Q(['3', '1'], 'running')), 'waiting', other);
+  }
+});
+
+test('summarize：untracked = 队列里不是任何任务待拉的人数（看板上线前入队的残留等）', () => {
+  const uids = Array.from({ length: 68 }, (_, i) => String(i + 100));
+  const index = IDX(meta('follows:A'), meta('follows:B'));
+  const s = V.summarize({ queue: Q(['1', ...uids, '2'], 'running'), index, peopleByTask: {
+    'follows:A': { 1: P('queued'), 5: P('done') },
+    'follows:B': { 2: P('queued'), 100: P('dup') },   // dup 不算认领
+    'follows:GONE': { 101: P('queued') },              // 不在索引里的任务不算
+  }, now: NOW });
+  assert.strictEqual(s.remaining, 70);
+  assert.strictEqual(s.untracked, 68);
+  assert.strictEqual(V.summarize({ queue: Q([]), index, peopleByTask: {}, now: NOW }).untracked, 0);
+  assert.strictEqual(V.summarize({ now: NOW }).untracked, 0);
+});
+
+test('summarize：activeHeadUid 只在队列运行中给出队头，暂停/空闲为 null', () => {
+  const index = IDX(meta('follows:A'));
+  const peopleByTask = { 'follows:A': { 1: P('queued'), 2: P('queued') } };
+  assert.strictEqual(V.summarize({ queue: Q([' 1', '2'], 'running'), index, peopleByTask, now: NOW }).activeHeadUid, '1');
+  assert.strictEqual(V.summarize({ queue: Q(['1', '2'], 'paused', { pause: { code: 'user', at: 1 } }), index, peopleByTask, now: NOW }).activeHeadUid, null);
+  assert.strictEqual(V.summarize({ queue: Q([]), index, peopleByTask, now: NOW }).activeHeadUid, null);
+});
+
+test('todayBlocked：只算索引里的任务、不算未来时间、同一人只算一次', () => {
+  const index = IDX(meta('follows:A'), meta('follows:B'));
+  const TOMORROW = new Date(2026, 11, 20).getTime();
+  const s = V.summarize({ queue: Q([]), index, peopleByTask: {
+    'follows:A': { 1: P('done', NOW), 2: P('done', TOMORROW), 3: P('done', TOMORROW - 1) },
+    'follows:B': { 1: P('already', NOW), ' 3': P('already', NOW) },
+    'follows:GONE': { 9: P('done', NOW) },
+  }, now: NOW });
+  // 1（A、B 各一条）与 3（A、B 各一条）→ 2 人；2 在明天零点不算；GONE 不在索引
+  assert.strictEqual(s.todayBlocked, 2);
+});
+
+test('summarize：不传 now 时按当前时间算今天', () => {
+  const index = IDX(meta('follows:A'));
+  const s = V.summarize({ queue: Q([]), index, peopleByTask: { 'follows:A': { 1: P('done', Date.now()) } } });
+  assert.strictEqual(s.todayBlocked, 1);
+});
+
+test('人员键的存储原样 { people: {...} } 也能读（wb_task_* 的值形状）', () => {
+  const index = IDX(meta('follows:A'));
+  const s = V.summarize({ queue: Q(['1'], 'running'), index, peopleByTask: { 'follows:A': { people: { 1: P('queued'), 2: P('done') } } }, now: NOW });
+  const r = row(s, 'follows:A');
+  assert.deepStrictEqual({ state: r.state, pending: r.pending, reachable: r.reachable }, { state: 'running', pending: 1, reachable: 2 });
+  assert.deepStrictEqual(V.personRows({ people: { 1: P('queued', 5, '甲') } }, ['1'], '1', 'all').map((x) => x.uid), ['1']);
+  assert.strictEqual(V.filterCounts({ people: { 1: P('done') } }, []).blocked, 1);
+});
+
+test('无法识别的人员状态：名单与筛选计数里同样排除，「全部」等于各类之和', () => {
+  const people = { 1: P('transient', 5), 2: P('done', 4), 3: { label: '', at: 0 }, 4: P('queued', 3) };
+  const rows = V.personRows(people, ['4'], null, 'all');
+  assert.deepStrictEqual(rows.map((r) => r.uid), ['2', '4']);
+  const c = V.filterCounts(people, ['4']);
+  assert.strictEqual(c.all, 2);
+  assert.strictEqual(c.all, c.pending + c.blocked + c.skipped + c.failed + c.cleared + c.dup + c.unverified);
 });
