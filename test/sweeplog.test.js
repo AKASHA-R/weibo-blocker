@@ -39,7 +39,34 @@ test('sanitizeRecord：坏输入一律 null 或被丢弃', () => {
   assert.strictEqual(odd.friendsCount, null);
 });
 
-test('sanitizeRecord：likes 非数字给 null；mblogid / path 截断；mid 非数字或超长的来源丢弃；不修改入参', () => {
+test('sanitizeRecord：mid 不是字符串（数组 / 带 toString 的对象 / 数字，含超过 2^53 已丢精度的）一律丢弃，不强转；带空白的 mid 不改写、丢弃', () => {
+  const r = SL.sanitizeRecord(raw({ sources: [
+    { key: 'likers:5001', kind: 'likers', mid: [5001] },
+    { key: 'likers:5001', kind: 'likers', mid: { toString: () => '5001' } },
+    { key: 'likers:5001', kind: 'likers', mid: 5001 },
+    { key: 'likers:5012345678901235000', kind: 'likers', mid: 5012345678901234567 },
+    { key: 'likers: 5003 ', kind: 'likers', mid: ' 5003 ' },
+    { key: 'likers:5004', kind: 'likers', mid: ' 5004 ' },
+    { key: 'likers:5002', kind: 'likers', mid: '5002' },
+  ] }), NOW);
+  assert.deepStrictEqual(r.sources.map((s) => [s.key, s.mid]), [['likers:5002', '5002']]);
+});
+
+test('sanitizeRecord：mblogid 只收 1–40 位字母数字的字符串，原样保存不截断；不合规给 null 但来源保留', () => {
+  const src = (mblogid) => ({ key: 'likers:5001', kind: 'likers', mid: '5001', mblogid });
+  const one = (v) => SL.sanitizeRecord(raw({ sources: [src(v)] }), NOW).sources[0];
+  assert.strictEqual(one('B5001').mblogid, 'B5001');
+  assert.strictEqual(one('Q'.repeat(40)).mblogid, 'Q'.repeat(40));
+  for (const bad of ['M'.repeat(41), { a: 1 }, ['B5001'], 12345, '../../<img src=x>', 'B 5001', '']) {
+    const s = one(bad);
+    assert.strictEqual(s.mblogid, null, JSON.stringify(bad));
+    assert.strictEqual(s.key, 'likers:5001');
+    assert.strictEqual(s.mid, '5001');
+  }
+  assert.strictEqual(one(undefined).mblogid, null);
+});
+
+test('sanitizeRecord：likes 非数字给 null；path 截断；mid 非数字或超长的来源丢弃；不修改入参', () => {
   const input = raw({
     paths: ['/' + 'p'.repeat(500)],
     sources: [
@@ -53,7 +80,7 @@ test('sanitizeRecord：likes 非数字给 null；mblogid / path 截断；mid 非
   const r = SL.sanitizeRecord(input, NOW);
   assert.deepStrictEqual(r.sources.map((s) => s.key), ['likers:5001', 'follows']);
   assert.strictEqual(r.sources[0].likes, null);
-  assert.strictEqual(r.sources[0].mblogid.length, 40);
+  assert.strictEqual(r.sources[0].mblogid, null);   // 超过 40 位：不截断，给 null
   // 关注来源不带帖子字段；入参里夹带的 status / fails 不被采信，一律从 pending / 0 开始
   assert.deepStrictEqual(r.sources[1], { key: 'follows', kind: 'follows', mid: null, mblogid: null, likes: null, status: 'pending', fails: 0 });
   assert.strictEqual(r.paths[0].length, 200);
@@ -129,6 +156,15 @@ test('liveRecords：过期（超过 7 天）与没有 pending 来源的记录不
   assert.deepStrictEqual(SL.liveRecords({ x: 'garbage', y: { sources: 'no' } }, NOW), {});
 });
 
+test('liveRecords：过期按 createdAt 算——之后 mark 过（updatedAt 新）也照样过期', () => {
+  const OLD = NOW - SL.SWEEP_TTL_MS - 10;
+  let m = SL.beginRecord({}, raw(), OLD);
+  m = SL.markSources(m, '8100000004', [{ key: 'follows', result: 'done' }], NOW);
+  assert.strictEqual(m['8100000004'].createdAt, OLD);
+  assert.strictEqual(m['8100000004'].updatedAt, NOW);
+  assert.deepStrictEqual(SL.liveRecords(m, NOW), {});
+});
+
 test('liveRecords：全部 done / given-up 的、键与 targetUid 对不上的记录不返回', () => {
   const rec = SL.sanitizeRecord(raw(), NOW);
   const finished = { ...rec, sources: rec.sources.map((s, i) => ({ ...s, status: i ? 'given-up' : 'done' })) };
@@ -197,6 +233,24 @@ test('服务：dismiss 之后迟到的 mark 不复活记录', async () => {
   assert.deepStrictEqual(Object.keys(store.data[KEY]), ['111222333']);
   const got = await svc.handle({ op: 'get', myUid: ME });
   assert.deepStrictEqual(Object.keys(got.records), ['111222333']);
+});
+
+test('服务：dismiss 与 mark 并发（两种提交顺序）都串行处理，被忽略的记录不复活', async () => {
+  const tick = () => new Promise((r) => setImmediate(r));
+  for (const dismissFirst of [true, false]) {
+    const slow = memStore();
+    const { get, set } = slow;
+    slow.get = async (k) => { await tick(); await tick(); return get(k); };
+    slow.set = async (o) => { await tick(); return set(o); };
+    const svc = SL.createSweepLog({ store: slow, now: () => NOW });
+    await svc.handle({ op: 'begin', myUid: ME, record: raw() });
+    const dis = () => svc.dismiss(ME, '8100000004');
+    const mark = () => svc.handle({ op: 'mark', myUid: ME, targetUid: '8100000004',
+      updates: [{ key: 'likers:5001', result: 'error' }] });
+    const replies = await Promise.all(dismissFirst ? [dis(), mark()] : [mark(), dis()]);
+    assert.deepStrictEqual(replies.map((r) => r.ok), [true, true], `dismissFirst=${dismissFirst}`);
+    assert.deepStrictEqual(slow.data[KEY], {}, `dismissFirst=${dismissFirst}`);
+  }
 });
 
 test('服务：myUid 为空 / 未知 op → error，不写存储', async () => {

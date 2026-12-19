@@ -23,6 +23,7 @@
   const LEN_NAME = 60;
   const LEN_ID = 40;
   const LEN_PATH = 200;
+  const MBLOGID_RE = new RegExp(`^[A-Za-z0-9]{1,${LEN_ID}}$`);
 
   const isUid = (u) => /^\d+$/.test(u);
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -45,19 +46,20 @@
   }
 
   // 单个来源：key 必须与 kind / mid 对得上，否则丢弃（返回 null）。
-  // mid 要给点赞接口用，只收纯数字（同 likers.js）；超过 40 位的丢弃而不是截断——截断出的 mid 指向别的帖子。
+  // mid 决定续抓时抓哪条帖子的点赞者，只收原样的纯数字字符串（scanRecentPosts 产出的就是字符串；同 likers.js）：
+  // 不强转（数组 / 带 toString 的对象 / 超过 2^53 已丢精度的数字都会变成别的帖子）、不 trim、超过 40 位不截断，一律丢弃。
+  // mblogid 不参与抓取：只收 1–40 位字母数字的字符串，原样保存；不合规给 null，来源照留（2026-12-19 Task 4 审查，
+  // 推翻 brief 的「mblogid 截断到 40」——记录里不能存一个与提交值不同的帖子 id）。
   function cleanSource(s) {
     if (!s || typeof s !== 'object' || typeof s.key !== 'string') return null;
     if (s.kind === 'follows' && s.key === 'follows') {
       return { key: 'follows', kind: 'follows', mid: null, mblogid: null, likes: null, status: 'pending', fails: 0 };
     }
-    if (s.kind === 'likers' && s.mid != null) {
-      const mid = String(s.mid).trim();
-      if (!/^\d+$/.test(mid) || mid.length > LEN_ID || s.key !== `likers:${mid}`) return null;
-      return {
-        key: s.key, kind: 'likers', mid, mblogid: s.mblogid == null ? null : cut(s.mblogid, LEN_ID),
-        likes: nonNegNum(s.likes), status: 'pending', fails: 0,
-      };
+    if (s.kind === 'likers') {
+      const mid = s.mid;
+      if (typeof mid !== 'string' || !/^\d+$/.test(mid) || mid.length > LEN_ID || s.key !== `likers:${mid}`) return null;
+      const mblogid = (typeof s.mblogid === 'string' && MBLOGID_RE.test(s.mblogid)) ? s.mblogid : null;
+      return { key: s.key, kind: 'likers', mid, mblogid, likes: nonNegNum(s.likes), status: 'pending', fails: 0 };
     }
     return null;
   }
