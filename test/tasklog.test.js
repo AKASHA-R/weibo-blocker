@@ -545,3 +545,110 @@ test('recordEnqueue：同来源再入队没带昵称时，不用空昵称与兜�
   const r3 = T.recordEnqueue(r2.index, r2.people, { task: t3, source: 's3', entries: ent('3'), inQueueBefore: [] }, 3);
   assert.strictEqual(r3.index.tasks[0].targetName, '博主甲');
 });
+
+// ── 2026-12-19 补拉：取出一个任务里没拉成的人（spec §5.4）──
+test('resumeCandidates：failed / cleared / 记为 queued 但不在队列里的人入选，其余不选', () => {
+  const index = { tasks: [{ id: A_ID, kind: 'follows', title: '@X 的关注', targetUid: '8100000003' }], owner: {} };
+  const people = {
+    1: { label: 'a', status: 'failed', at: 1 }, 2: { label: 'b', status: 'cleared', at: 1 },
+    3: { label: 'c', status: 'queued', at: 1 }, 4: { label: 'd', status: 'queued', at: 1 },
+    5: { label: 'e', status: 'done', at: 1 }, 6: { label: 'f', status: 'already', at: 1 },
+    7: { label: 'g', status: 'skipped', at: 1 }, 8: { label: 'h', status: 'dup', at: 1 }, 9: { label: 'i', status: 'weird', at: 1 },
+  };
+  const r = T.resumeCandidates(index, people, A_ID, ['4']);          // 4 仍在队列里
+  assert.deepStrictEqual(r.entries, [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }, { uid: '3', label: 'c' }]);
+  assert.strictEqual(r.meta.id, A_ID);
+});
+
+test('resumeCandidates：任务不存在 → error；人员为空 → entries 为空；不修改入参', () => {
+  assert.deepStrictEqual(T.resumeCandidates(T.emptyIndex(), {}, A_ID, []), { error: '任务不存在或已被移除' });
+  const index = { tasks: [{ id: A_ID, kind: 'follows', title: 't', targetUid: '1' }], owner: {} };
+  const snap = deepCopy(index);
+  assert.deepStrictEqual(T.resumeCandidates(index, null, A_ID, []).entries, []);
+  assert.deepStrictEqual(index, snap);
+});
+
+test('resumeCandidates：队列 uid 过 normalizeUid；缺 label 给空串；返回的 meta 不是索引里的同一对象', () => {
+  const index = { tasks: [{ id: A_ID, kind: 'follows', title: 't', targetUid: '1' }], owner: {} };
+  const people = { 3: { status: 'queued', at: 1 }, 4: { label: 'd', status: 'queued', at: 1 } };
+  const snapPeople = deepCopy(people);
+  const q = [' 4 '];
+  const r = T.resumeCandidates(index, people, A_ID, q);
+  assert.deepStrictEqual(r.entries, [{ uid: '3', label: '' }]);
+  assert.notStrictEqual(r.meta, index.tasks[0]);
+  r.meta.title = 'changed';
+  assert.strictEqual(index.tasks[0].title, 't');
+  assert.deepStrictEqual(people, snapPeople);
+  assert.deepStrictEqual(q, [' 4 ']);
+  // 数字 uid 的队列也能对上
+  assert.deepStrictEqual(T.resumeCandidates(index, people, A_ID, [4]).entries.map((e) => e.uid), ['3']);
+});
+
+test('resumeEnqueueArgs：三种任务都落回同一个任务 id', () => {
+  const metas = [
+    { id: 'follows:8100000003', kind: 'follows', title: '@示例 的关注', targetUid: '8100000003', targetName: '示例', postId: null },
+    { id: 'likers:Qrs1', kind: 'likers', title: '@博主 的一条微博', targetUid: '123', targetName: '博主', postId: 'Qrs1' },
+    { id: 'source:@X 的关注', kind: 'source', title: '@X 的关注', targetUid: null, targetName: null, postId: null },
+  ];
+  for (const m of metas) {
+    const a = T.resumeEnqueueArgs(m);
+    assert.strictEqual(T.taskIdFor(a.task, a.source), m.id, m.id);
+  }
+  assert.strictEqual(T.resumeEnqueueArgs(metas[2]).task, undefined);
+  assert.strictEqual(T.resumeEnqueueArgs(metas[2]).source, '@X 的关注');
+  assert.strictEqual(T.resumeEnqueueArgs(metas[0]).source, '@示例 的关注');
+  // 计数字段不带，mergeMeta 才会保留旧值
+  for (const k of ['totalCount', 'fetchedCount', 'excludedWhitelist', 'excludedBlocked']) {
+    assert.strictEqual(k in T.resumeEnqueueArgs(metas[0]).task, false, k);
+  }
+});
+
+test('补拉走一遍真实链路：入队 → 清空 → 取候选 → 再入队，人回到 queued 且 owner 归本任务，元数据计数不被改小', () => {
+  let { index, peopleByTask } = enq(T.emptyIndex(), {}, task, ent('1', '2', '3'), [], 10);
+  ({ index, peopleByTask } = T.recordClear(index, peopleByTask, 20));
+  const c = T.resumeCandidates(index, peopleByTask[A_ID], A_ID, []);
+  assert.deepStrictEqual(c.entries.map((x) => x.uid), ['1', '2', '3']);
+  const a = T.resumeEnqueueArgs(c.meta);
+  const r = T.recordEnqueue(index, peopleByTask[A_ID], { task: a.task, source: a.source, entries: c.entries, inQueueBefore: [] }, 30);
+  assert.strictEqual(r.taskId, A_ID);
+  assert.deepStrictEqual(Object.values(r.people).map((p) => p.status), ['queued', 'queued', 'queued']);
+  assert.strictEqual(r.people['1'].label, 'n1');
+  assert.strictEqual(T.ownerOf(r.index, '2'), A_ID);
+  const m = r.index.tasks.find((x) => x.id === A_ID);
+  assert.strictEqual(m.totalCount, 2840);
+  assert.strictEqual(m.fetchedCount, 192);
+});
+
+test('服务 resumeCandidates：读存储、按队列状态判断待核对，不写存储', async () => {
+  const store = memStore();
+  store.data[IDX] = { tasks: [{ id: A_ID, kind: 'follows', title: '@X 的关注', targetUid: '8100000003' }],
+    owner: { 1: A_ID, 2: A_ID, 3: A_ID } };
+  store.data[PK(A_ID)] = { people: {
+    1: { label: 'a', status: 'failed', at: 1 }, 2: { label: 'b', status: 'queued', at: 1 }, 3: { label: 'c', status: 'queued', at: 1 },
+  } };
+  const snap = deepCopy(store.data);
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
+  const r = await log.resumeCandidates(' 9 ', A_ID, { items: [{ uid: 3 }], failed: [{ uid: '1' }] });
+  assert.deepStrictEqual(r.entries.map((e) => e.uid), ['1', '2']);
+  assert.deepStrictEqual(r.entries[0], { uid: '1', label: 'a' });
+  assert.strictEqual(r.meta.id, A_ID);
+  // 队列状态缺失时按空队列处理：3 也入选
+  const r2 = await log.resumeCandidates('9', A_ID, null);
+  assert.deepStrictEqual(r2.entries.map((e) => e.uid), ['1', '2', '3']);
+  // 任务不存在
+  assert.deepStrictEqual(await log.resumeCandidates('9', B_ID, { items: [] }), { error: '任务不存在或已被移除' });
+  // myUid 为空
+  assert.deepStrictEqual(await log.resumeCandidates('', A_ID, { items: [] }), { error: 'myUid 为空' });
+  assert.deepStrictEqual(await log.resumeCandidates(null, A_ID, { items: [] }), { error: 'myUid 为空' });
+  assert.strictEqual(store.sets, 0);
+  assert.deepStrictEqual(store.data, snap);
+  assert.deepStrictEqual(warns, []);
+  // 读存储抛错：回 error 并告警，不 reject
+  store.get = async () => { throw new Error('gone'); };
+  const bad = await log.resumeCandidates('9', A_ID, { items: [] });
+  assert.match(bad.error, /^读取任务记录失败：/);
+  assert.match(bad.error, /gone/);
+  assert.strictEqual(warns.length, 1);
+  assert.strictEqual(store.sets, 0);
+});
