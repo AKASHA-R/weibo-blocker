@@ -106,21 +106,65 @@ test('extractMblogidFromPost 是 extractPostPermalink 的薄包装，只返回 m
   assert.strictEqual(extractMblogidFromPost(node), 'Qrs1DefGh');
 });
 
-test('resolveNumericMid 按 mblogid 匹配返回数字 id', async () => {
-  const fakeGet = async () => ({
-    data: { list: [
-      { id: 1111111111111111, mblogid: 'AAAAAAAAA' },
-      { id: 4900000000000002, mblogid: 'Qrs1DefGh' },
-    ] },
+// 原「resolveNumericMid 按 mblogid 匹配 / 匹配不到返回 null」两条测试断言的是旧的 mymblog 第 1 页查找，已删改：
+// docs/observations.md A.6.3 实测 GET /ajax/statuses/show?id={mblogid} 直接返回 {ok:1, idstr:数字mid, user:{idstr}}，
+// 与帖子在博主时间线的位置无关；旧逻辑帖子不在 mymblog 第 1 页就解析失败。
+function withWarnSpy(fn) {
+  const originalWarn = core.warn;
+  const warnCalls = [];
+  core.warn = (...args) => { warnCalls.push(args); };
+  return Promise.resolve().then(() => fn(warnCalls)).finally(() => { core.warn = originalWarn; });
+}
+
+test('resolveNumericMid 改用 statuses/show?id=mblogid，返回 idstr（A.6.3），且不再请求 mymblog', async () => {
+  await withWarnSpy(async (warnCalls) => {
+    const calls = [];
+    const fakeGet = async (path) => {
+      calls.push(path);
+      return { ok: 1, idstr: '4900000000000002', id: 4900000000000002, user: { idstr: '8100000005' } };
+    };
+    const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet });
+    assert.strictEqual(mid, '4900000000000002');
+    assert.deepStrictEqual(calls, ['/ajax/statuses/show?id=Qrs1DefGh']);
+    assert.ok(!calls.some((c) => c.includes('mymblog')));
+    assert.strictEqual(warnCalls.length, 0);
   });
-  const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet });
-  assert.strictEqual(mid, '4900000000000002');
 });
 
-test('resolveNumericMid 匹配不到时返回 null（不抛错）', async () => {
-  const fakeGet = async () => ({ data: { list: [{ id: 1, mblogid: 'other' }] } });
-  const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet });
-  assert.strictEqual(mid, null);
+test('resolveNumericMid：idstr 缺失时用 id', async () => {
+  const fakeGet = async () => ({ ok: 1, id: 4900000000000002, user: { idstr: '8100000005' } });
+  assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet }), '4900000000000002');
+});
+
+test('resolveNumericMid：owner 不一致（转发卡片）warn 一次但仍返回 mid', async () => {
+  await withWarnSpy(async (warnCalls) => {
+    const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { idstr: '1234567890' } });
+    const mid = await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet });
+    assert.strictEqual(mid, '4900000000000002');
+    assert.strictEqual(warnCalls.length, 1);
+  });
+});
+
+test('resolveNumericMid：owner 比较经 normalizeUid（number 与 string 一致时不 warn）', async () => {
+  await withWarnSpy(async (warnCalls) => {
+    const fakeGet = async () => ({ ok: 1, idstr: '4900000000000002', user: { id: 8100000005 } });
+    assert.strictEqual(await resolveNumericMid(8100000005, 'Qrs1DefGh', { weiboGet: fakeGet }), '4900000000000002');
+    assert.strictEqual(warnCalls.length, 0);
+  });
+});
+
+test('resolveNumericMid：返回非数字 mid / 缺字段 / 空响应 → null（不抛错）', async () => {
+  for (const resp of [{ ok: 1, idstr: 'Qrs1DefGh' }, { ok: 1 }, null, { ok: 1, idstr: '' }]) {
+    const fakeGet = async () => resp;
+    assert.strictEqual(await resolveNumericMid('8100000005', 'Qrs1DefGh', { weiboGet: fakeGet }), null, JSON.stringify(resp));
+  }
+});
+
+test('resolveNumericMid：mblogid 会被 encodeURIComponent', async () => {
+  const calls = [];
+  const fakeGet = async (path) => { calls.push(path); return { ok: 1, idstr: '1', user: {} }; };
+  await resolveNumericMid('8100000005', 'a b', { weiboGet: fakeGet });
+  assert.deepStrictEqual(calls, ['/ajax/statuses/show?id=a%20b']);
 });
 
 test('fetchPostLikers 默认套用 LIKERS_DEFAULT_MAX 上限', async () => {
