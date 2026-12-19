@@ -83,12 +83,37 @@
     catch (e) { WB.warn && WB.warn('读取已拉黑记录失败', e); return new Set(); }
   }
 
+  // 入队消息里的任务信息（看板按来源记进度，见 docs/superpowers/specs/2026-12-19-task-dashboard-design.md §6.2）。
+  // 纯函数。队列服务忽略它；后台任务记录（tasklog.js）按 kind + targetUid / postId 归到同一个任务。
+  // title 不给时按入口生成：关注「@昵称 的关注」，点赞「@博主昵称 的一条微博」；无昵称时用「UID xxx …」。
+  // totalCount 取抓取结果的 total（关注数 / 点赞数），拿不到为 null（看板就不显示「平台只开放」提示条）。
+  function buildTaskMeta({ kind, targetUid, targetName, postId, title, fetched, inWl, inBlocked } = {}) {
+    const uid = core.normalizeUid(targetUid) || null;
+    const name = targetName ? String(targetName) : '';
+    const suffix = kind === 'likers' ? ' 的一条微博' : ' 的关注';
+    const f = fetched || {};
+    return {
+      kind,
+      targetUid: uid,
+      targetName: name,
+      postId: postId != null && String(postId) ? String(postId) : null,
+      title: title ? String(title) : (name ? '@' + name : `UID ${uid || ''}`) + suffix,
+      totalCount: f.total ?? null,
+      fetchedCount: Array.isArray(f.ids) ? f.ids.length : 0,
+      excludedWhitelist: inWl || 0,
+      excludedBlocked: inBlocked || 0,
+    };
+  }
+
   // 审核确认后的名单入后台队列（取代旧的当场拉黑）。label 从审核名单按 uid 取回。
   // 不在这里拉黑：由持有执行权的标签页执行器（queuerunner.js）按每秒 1 个在后台跑。
-  async function enqueueReviewed(reviewList, finalIds, subject) {
+  // task：buildTaskMeta 的结果，原样放进 enqueue 消息（不带时后台按 source 建任务）。
+  async function enqueueReviewed(reviewList, finalIds, subject, task) {
     const labelOf = new Map(reviewList.map((c) => [c.uid, c.label]));
     const entries = finalIds.map((uid) => ({ uid, label: labelOf.get(uid) || '' }));
-    const reply = await WB.queueCall('enqueue', { entries, source: subject });
+    const args = { entries, source: subject };
+    if (task) args.task = task;
+    const reply = await WB.queueCall('enqueue', args);
     WB.maybeRunQueue();
     refreshQueueBar();
     return describeEnqueue(reply);
@@ -247,7 +272,8 @@
         if (!confirmed) { status.textContent = '已取消'; return; }
 
         status.textContent = `正在加入队列 ${finalIds.length} 人…`;
-        status.textContent = await enqueueReviewed(reviewList, finalIds, subject);
+        const task = buildTaskMeta({ kind: 'follows', targetUid, targetName: target.screenName, fetched, inWl, inBlocked });
+        status.textContent = await enqueueReviewed(reviewList, finalIds, subject, task);
       } catch (err) {
         status.textContent = `❌ ${err.message}`;
       } finally {
@@ -280,7 +306,10 @@
       if (!myUid) { sink.set('❌ 无法获取我的 UID，白名单不可用，已中止'); return; }
 
       sink.set('解析微博 mid…');
-      const numericMid = await WB.resolveNumericMid(ownerUid, mblogid);
+      let ownerName = '';   // 博主昵称：只用于看板任务标题，拿不到就用 UID
+      const numericMid = await WB.resolveNumericMid(ownerUid, mblogid, {
+        onOwner: (o) => { ownerName = (o && o.screenName) || ''; },
+      });
       if (!numericMid) { sink.set('❌ 无法解析这条微博的 mid，已中止'); return; }
 
       sink.set('构建白名单（拉我的关注）…');
@@ -320,7 +349,8 @@
       // 「中断」只管抓取阶段：入队前收起，入队后的拉黑由队列小条暂停
       if (stopHint) stopHint();
       sink.set(`正在加入队列 ${finalIds.length} 人…`);
-      sink.set(await enqueueReviewed(reviewList, finalIds, subject));
+      const task = buildTaskMeta({ kind: 'likers', targetUid: ownerUid, targetName: ownerName, postId: mblogid, fetched, inWl, inBlocked });
+      sink.set(await enqueueReviewed(reviewList, finalIds, subject, task));
     } catch (err) {
       sink.set(`❌ ${err.message}`);
     } finally {
@@ -516,6 +546,23 @@
     bar.append(l1, l2, btnRow);
     getDock().prepend(bar);
 
+    // 「看板」：内容脚本不能直接开扩展页面，请后台代开（wb-open-dashboard，后台只接受微博页面发来）
+    const dashBtn = document.createElement('button');
+    dashBtn.textContent = '看板';
+    dashBtn.title = '打开拉黑任务看板（按任务看进度）';
+    dashBtn.style.cssText = 'border:none;background:none;color:#1E5EC8;padding:3px 4px;cursor:pointer;font-size:12px;'
+      + 'text-decoration:underline;margin-left:auto;';
+    dashBtn.addEventListener('click', () => {
+      try {
+        chrome.runtime.sendMessage({ type: 'wb-open-dashboard' }, (r) => {
+          const le = chrome.runtime.lastError;
+          if (le || !r || r.error) l2.textContent = `❌ 打开看板失败：${(le && le.message) || (r && r.error) || '后台无回复'}`;
+        });
+      } catch (e) {
+        l2.textContent = '❌ 打开看板失败（扩展可能已重载，请刷新页面）';
+      }
+    });
+
     let lastState = null;
     let busy = false;
     function render(state) {
@@ -533,6 +580,7 @@
         b.addEventListener('click', () => act(kind));
         btnRow.appendChild(b);
       }
+      btnRow.appendChild(dashBtn);   // 「看板」文字按钮始终在按钮行末尾
       bar.style.display = 'block';
     }
     async function refresh() {
@@ -593,9 +641,17 @@
     });
   }
 
+  // 仅供单测：Node 里 root 是孤立对象，拿不到 queuerunner.js 的 queueCall 等，经此注入；返回还原函数
+  function _setDeps(deps) {
+    const prev = {};
+    for (const k of Object.keys(deps)) { prev[k] = WB[k]; WB[k] = deps[k]; }
+    return () => { for (const k of Object.keys(prev)) WB[k] = prev[k]; };
+  }
+
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
-    describeQueue, queueBarVisible, describeEnqueue, mountQueueBar, refreshQueueBar };
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+    describeQueue, queueBarVisible, describeEnqueue, mountQueueBar, refreshQueueBar,
+    buildTaskMeta, enqueueReviewed };
+  if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

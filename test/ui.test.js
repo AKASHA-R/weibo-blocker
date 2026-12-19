@@ -192,11 +192,11 @@ test('queueBarVisible：队列非空、或暂停、或失败列表非空时显�
   assert.strictEqual(queueBarVisible(null), false);
 });
 
-test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.3.0', () => {
+test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.4.0', () => {
   const m = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
   assert.deepStrictEqual(m.content_scripts[1].js, ['core.js', 'uid.js', 'whitelist.js', 'blockedcache.js', 'blocker.js',
     'likers.js', 'queuerunner.js', 'ui.js', 'content.js']);
-  assert.strictEqual(m.version, '2.3.0');
+  assert.strictEqual(m.version, '2.4.0');
 });
 
 test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数）；队列暂停中时提示要点继续', () => {
@@ -207,4 +207,154 @@ test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数
   assert.ok(paused.startsWith('已加入队列 5 人（重复 0 人），后台每秒拉黑 1 个'));
   assert.match(paused, /暂停/);
   assert.match(paused, /继续/);
+});
+
+// ── 看板（2026-12-19，docs/superpowers/plans/2026-12-19-task-dashboard.md Task 4）──
+
+test('manifest：看板不新增权限，看板脚本不进内容脚本', () => {
+  const m = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
+  assert.deepStrictEqual(m.permissions, ['cookies', 'storage']);
+  assert.deepStrictEqual(m.host_permissions, ['https://weibo.com/*', 'https://*.weibo.com/*', 'https://m.weibo.cn/*']);
+  const all = m.content_scripts.flatMap((c) => c.js);
+  assert.ok(!all.includes('dashboard.js') && !all.includes('dashview.js') && !all.includes('tasklog.js'));
+});
+
+test('buildTaskMeta：关注入口——标题「@昵称 的关注」，数字取自抓取结果与排除数', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const meta = buildTaskMeta({
+    kind: 'follows', targetUid: 8100000005, targetName: '示例博主丁',
+    fetched: { ids: ['1', '2', '3'], total: 2840 }, inWl: 2, inBlocked: 1,
+  });
+  assert.deepStrictEqual(meta, {
+    kind: 'follows', targetUid: '8100000005', targetName: '示例博主丁', postId: null,
+    title: '@示例博主丁 的关注', totalCount: 2840, fetchedCount: 3, excludedWhitelist: 2, excludedBlocked: 1,
+  });
+});
+
+test('buildTaskMeta：点赞入口——postId 为 mblogid，标题「@博主昵称 的一条微博」', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const meta = buildTaskMeta({
+    kind: 'likers', targetUid: '8100000006', targetName: '示例博主戊', postId: 'Qrs2DefGh',
+    fetched: { ids: ['9', '8'], total: 391 }, inWl: 0, inBlocked: 0,
+  });
+  assert.strictEqual(meta.kind, 'likers');
+  assert.strictEqual(meta.postId, 'Qrs2DefGh');
+  assert.strictEqual(meta.targetUid, '8100000006');
+  assert.strictEqual(meta.title, '@示例博主戊 的一条微博');
+  assert.strictEqual(meta.totalCount, 391);
+  assert.strictEqual(meta.fetchedCount, 2);
+  assert.strictEqual(meta.excludedWhitelist, 0);
+  assert.strictEqual(meta.excludedBlocked, 0);
+});
+
+test('buildTaskMeta：无昵称时标题用 UID（关注与点赞各一）', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const f = buildTaskMeta({ kind: 'follows', targetUid: '123', targetName: '', fetched: { ids: [], total: 0 }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(f.title, 'UID 123 的关注');
+  assert.strictEqual(f.targetName, '');
+  const l = buildTaskMeta({ kind: 'likers', targetUid: '456', postId: 'Abc123', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(l.title, 'UID 456 的一条微博');
+  assert.strictEqual(l.targetName, '');
+  // 显式给了 title 时用给的
+  const t = buildTaskMeta({ kind: 'follows', targetUid: '1', title: '自定义', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(t.title, '自定义');
+});
+
+test('buildTaskMeta：fetched.total 缺失（undefined/null）时 totalCount 为 null，不是 0 或 NaN', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  for (const fetched of [{ ids: ['1'] }, { ids: ['1'], total: null }]) {
+    const meta = buildTaskMeta({ kind: 'follows', targetUid: '1', targetName: 'a', fetched, inWl: 0, inBlocked: 0 });
+    assert.strictEqual(meta.totalCount, null, JSON.stringify(fetched));
+    assert.strictEqual(meta.fetchedCount, 1);
+  }
+  // total 为 0 是真实值（不是缺失），保留
+  assert.strictEqual(buildTaskMeta({ kind: 'follows', targetUid: '1', fetched: { ids: [], total: 0 }, inWl: 0, inBlocked: 0 }).totalCount, 0);
+});
+
+test('buildTaskMeta 产出的任务信息能被 tasklog 归到正确的任务 id', () => {
+  const { buildTaskMeta } = require('../ui.js');
+  const tasklog = require('../tasklog.js');
+  const f = buildTaskMeta({ kind: 'follows', targetUid: 8100000005, targetName: 'a', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(tasklog.taskIdFor(f, 'x'), 'follows:8100000005');
+  const l = buildTaskMeta({ kind: 'likers', targetUid: '1', postId: 'Qrs2DefGh', fetched: { ids: [] }, inWl: 0, inBlocked: 0 });
+  assert.strictEqual(tasklog.taskIdFor(l, 'x'), 'likers:Qrs2DefGh');
+});
+
+test('enqueueReviewed：把 task 放进 enqueue 消息，entries/source 不变', async () => {
+  const ui = require('../ui.js');
+  const core = require('../core.js');
+  // ui.js 在 Node 里的 root 是孤立对象：经导出的 _setDeps 注入 queueCall 等依赖
+  const calls = [];
+  const restore = ui._setDeps({
+    queueCall: async (op, args) => { calls.push({ op, args }); return { added: 1, dupes: 0, state: { status: 'running', items: [] } }; },
+    maybeRunQueue: () => {},
+  });
+  try {
+    const task = { kind: 'follows', targetUid: '7', title: '@a 的关注' };
+    const text = await ui.enqueueReviewed([{ uid: '1', label: '甲' }, { uid: '2', label: '' }], ['1', '2'], '主题', task);
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].op, 'enqueue');
+    assert.deepStrictEqual(calls[0].args, { entries: [{ uid: '1', label: '甲' }, { uid: '2', label: '' }], source: '主题', task });
+    assert.match(text, /已加入队列 1 人/);
+  } finally { restore(); }
+  void core;
+});
+
+// ── dashboard.js 的纯函数（DOM 部分只能在 test/preview/dashboard-preview.html 目检）──
+const dash = require('../dashboard.js');
+
+test('看板 accountsFromKeys：从存储键找出账号，默认最近活跃账号，不在其中时取第一个', () => {
+  const keys = ['wb_queue_111', 'wb_tasks_222', 'wb_task_222_follows:9', 'wb_queue_222', 'wb_last_uid', 'wb_whitelist_333', 'other'];
+  assert.deepStrictEqual(dash.accountsFromKeys(keys, '222'), { uids: ['111', '222'], current: '222' });
+  assert.deepStrictEqual(dash.accountsFromKeys(keys, '999'), { uids: ['111', '222'], current: '111' });
+  assert.deepStrictEqual(dash.accountsFromKeys(keys, undefined), { uids: ['111', '222'], current: '111' });
+  assert.deepStrictEqual(dash.accountsFromKeys(['x'], '1'), { uids: [], current: null });
+  // 人员键 wb_task_ 不能被当成账号键 wb_tasks_ 误认
+  assert.deepStrictEqual(dash.accountsFromKeys(['wb_task_5_follows:1'], null), { uids: [], current: null });
+  // 数字 uid 经 normalizeUid
+  assert.deepStrictEqual(dash.accountsFromKeys(['wb_queue_42'], 42), { uids: ['42'], current: '42' });
+});
+
+test('看板 isWatchedKey：只对当前账号的队列/索引/人员键重读', () => {
+  assert.strictEqual(dash.isWatchedKey('wb_queue_1', '1'), true);
+  assert.strictEqual(dash.isWatchedKey('wb_tasks_1', '1'), true);
+  assert.strictEqual(dash.isWatchedKey('wb_task_1_likers:Ab', '1'), true);
+  assert.strictEqual(dash.isWatchedKey('wb_queue_12', '1'), false);
+  assert.strictEqual(dash.isWatchedKey('wb_task_12_x', '1'), false);
+  assert.strictEqual(dash.isWatchedKey('wb_whitelist_1', '1'), false);
+  // 账号列表变化（新账号首次入队）也要重读
+  assert.strictEqual(dash.isWatchedKey('wb_queue_99', '1', { anyAccount: true }), true);
+  assert.strictEqual(dash.isWatchedKey('wb_last_uid', '1'), true);
+});
+
+test('看板 formatPersonTime：今天 HH:mm，其他日子 MM-DD HH:mm，无时间为空', () => {
+  const now = new Date(2026, 11, 19, 15, 0).getTime();
+  assert.strictEqual(dash.formatPersonTime(new Date(2026, 11, 19, 9, 5).getTime(), now), '09:05');
+  assert.strictEqual(dash.formatPersonTime(new Date(2026, 11, 18, 23, 59).getTime(), now), '12-18 23:59');
+  assert.strictEqual(dash.formatPersonTime(new Date(2025, 0, 3, 7, 8).getTime(), now), '01-03 07:08');
+  assert.strictEqual(dash.formatPersonTime(0, now), '');
+  assert.strictEqual(dash.formatPersonTime(undefined, now), '');
+});
+
+test('看板 paginate：每页 200，页码越界夹到有效范围', () => {
+  const rows = Array.from({ length: 450 }, (_, i) => i);
+  let p = dash.pageOf(rows, 0);
+  assert.deepStrictEqual([p.page, p.pages, p.rows.length, p.rows[0]], [0, 3, 200, 0]);
+  p = dash.pageOf(rows, 2);
+  assert.deepStrictEqual([p.page, p.rows.length, p.rows[0]], [2, 50, 400]);
+  p = dash.pageOf(rows, 9);
+  assert.strictEqual(p.page, 2);
+  p = dash.pageOf(rows, -3);
+  assert.strictEqual(p.page, 0);
+  p = dash.pageOf([], 0);
+  assert.deepStrictEqual([p.page, p.pages, p.rows.length], [0, 1, 0]);
+  assert.strictEqual(dash.PAGE_SIZE, 200);
+});
+
+test('看板 progressWidths：蓝段 blocked/reachable、红段 failed/reachable，分母为 0 时都为 0', () => {
+  assert.deepStrictEqual(dash.progressWidths({ blocked: 120, failed: 1, reachable: 188 }), { ok: 63.83, fail: 0.53 });
+  assert.deepStrictEqual(dash.progressWidths({ blocked: 0, failed: 0, reachable: 0 }), { ok: 0, fail: 0 });
+  // 越界保护：两段合计不超过 100
+  const w = dash.progressWidths({ blocked: 5, failed: 5, reachable: 5 });
+  assert.ok(w.ok + w.fail <= 100);
 });

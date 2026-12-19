@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="only light" />
+  <title>拉黑任务看板 · 预览（示意数据）</title>
+  <!--
+    人工目检用：浏览器 file:// 直接打开。不进 manifest，不是扩展的一部分。
+    在加载 dashboard.js 之前注入假的 chrome.storage.local / chrome.storage.onChanged / chrome.runtime，
+    内置示意数据（全部是虚构的 UID 与昵称）。chrome.runtime.sendMessage 只 console.log，不改数据。
+    页面右下角的小面板可切换场景（运行中 / 已暂停 / 空闲 / 无任务 / 无账号 / 读取失败），用来看各种状态。
+    URL 加 #paused / #idle / #empty / #none / #error 可直接以该场景打开（便于 headless 截图）。
+  -->
+  <link rel="stylesheet" href="../../dashboard.css" />
+  <style>
+    #preview-ctl { position: fixed; right: 12px; bottom: 12px; z-index: 10; background: #fff; border: 1px dashed #9CA3AF;
+      border-radius: 8px; padding: 8px 10px; font-size: 12px; color: #4B5563; display: flex; gap: 6px; align-items: center;
+      flex-wrap: wrap; max-width: 520px; }
+    #preview-ctl button { font-size: 12px; border: 1px solid #E5E7EB; background: #fff; border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  </style>
+  <script>
+  (function () {
+    'use strict';
+    const ME = '1000000001';
+    const ME2 = '1000000002';
+    const DAY = 86400000;
+    const now = Date.now();
+    // 「今天 h:m」按比例压进 [今天零点, 现在]，保证任何时刻打开都是今天且不晚于现在
+    const t0 = (() => { const d = new Date(now); d.setHours(0, 0, 0, 0); return d.getTime(); })();
+    const today = (h, m) => t0 + Math.floor((now - t0) * (h * 60 + m) / 1440);
+    const daysAgo = (n, h, m) => { const d = new Date(now - n * DAY); d.setHours(h, m, 0, 0); return d.getTime(); };
+
+    let seq = 0;
+    const nextUid = () => String(5000000000 + (seq++) * 7919);
+    const NAMES = ['示例用户', '路过的猫', '夜航船', 'Sample_User', '青山不改', '晚风', '一只小羊', '北方的雪'];
+    const nameOf = (i) => NAMES[i % NAMES.length] + (i + 1);
+
+    // 每个任务：people = { uid: { label, status, at } }
+    function addPeople(people, n, status, atFn, labelFn) {
+      const uids = [];
+      for (let i = 0; i < n; i++) {
+        const uid = nextUid();
+        people[uid] = { label: labelFn ? labelFn(i, uid) : nameOf(seq), status, at: atFn(i) };
+        uids.push(uid);
+      }
+      return uids;
+    }
+
+    function buildAccount1(status) {
+      const tasks = [];
+      const owner = {};
+      const peopleByTask = {};
+      const queueItems = [];
+      const queueFailed = [];
+      const own = (taskId, uids) => uids.forEach((u) => { owner[u] = taskId; });
+      const enq = (people, uids) => uids.forEach((u) => queueItems.push({ uid: u, label: people[u].label, source: 'x', addedAt: people[u].at }));
+
+      // 1) 运行中（队头属于它），超过 200 人需要分页，带平台墙提示；含空昵称与 HTML 特殊字符昵称
+      {
+        const id = 'follows:2000000001';
+        const p = {};
+        const queued = addPeople(p, 96, 'queued', (i) => today(9, 0) - i * 1000);
+        // 队头放第一个（运行中显示「处理中」）
+        enq(p, queued); own(id, queued);
+        addPeople(p, 70, 'done', (i) => today(14, 59) - i * 61000);
+        addPeople(p, 50, 'done', (i) => daysAgo(1, 22, 30) - i * 60000);
+        addPeople(p, 3, 'already', (i) => today(10, 0) - i * 60000);
+        addPeople(p, 5, 'skipped', (i) => today(10, 30) - i * 60000);
+        const f = addPeople(p, 1, 'failed', () => today(11, 0));
+        own(id, f); f.forEach((u) => queueFailed.push({ uid: u, label: p[u].label, failedAt: p[u].at }));
+        // 特殊昵称：放在最近，第一页就能看到（内联脚本里不能直接写闭合 script 标签，拆开拼）
+        const odd = addPeople(p, 3, 'done', (i) => today(15, 0) + i, (i) => ['', '<script>alert("xss")<' + '/script>', 'Tom & "Jerry" <b>粗体</b> \' 引号'][i]);
+        void odd;
+        tasks.push({ id, kind: 'follows', title: '@示例博主丁 的关注', targetUid: '2000000001', targetName: '示例博主丁', postId: null,
+          totalCount: 2840, fetchedCount: 232, excludedWhitelist: 4, excludedBlocked: 0,
+          createdAt: daysAgo(1, 14, 2), updatedAt: now - 1000 });
+        peopleByTask[id] = p;
+      }
+      // 2) 点赞类，排队中，带平台墙；含 2 个「已在其他任务」
+      {
+        const id = 'likers:Qrs2DefGh';
+        const p = {};
+        const queued = addPeople(p, 40, 'queued', (i) => today(12, 0) - i * 1000);
+        enq(p, queued); own(id, queued);
+        addPeople(p, 2, 'dup', () => today(12, 0));
+        tasks.push({ id, kind: 'likers', title: '@示例博主戊 的一条微博', targetUid: '2000000002', targetName: '示例博主戊', postId: 'Qrs2DefGh',
+          totalCount: 391, fetchedCount: 200, excludedWhitelist: 1, excludedBlocked: 3,
+          createdAt: today(12, 0), updatedAt: today(12, 0) });
+        peopleByTask[id] = p;
+      }
+      // 3) 可见部分已拉完
+      {
+        const id = 'follows:2000000003';
+        const p = {};
+        addPeople(p, 188, 'done', (i) => daysAgo(2, 20, 0) - i * 60000);
+        addPeople(p, 3, 'already', () => daysAgo(2, 19, 0));
+        addPeople(p, 1, 'skipped', () => daysAgo(2, 19, 0));
+        tasks.push({ id, kind: 'follows', title: '@示例博主乙 的关注', targetUid: '2000000003', targetName: '示例博主乙', postId: null,
+          totalCount: 192, fetchedCount: 192, excludedWhitelist: 0, excludedBlocked: 0,
+          createdAt: daysAgo(3, 9, 0), updatedAt: daysAgo(2, 20, 0) });
+        peopleByTask[id] = p;
+      }
+      // 4) 有失败（无待拉）
+      {
+        const id = 'follows:2000000004';
+        const p = {};
+        addPeople(p, 30, 'done', (i) => today(8, 0) - i * 60000);
+        const f = addPeople(p, 2, 'failed', () => today(8, 10));
+        own(id, f); f.forEach((u) => queueFailed.push({ uid: u, label: p[u].label, failedAt: p[u].at }));
+        tasks.push({ id, kind: 'follows', title: 'UID 2000000004 的关注', targetUid: '2000000004', targetName: '', postId: null,
+          totalCount: null, fetchedCount: 32, excludedWhitelist: 0, excludedBlocked: 0,
+          createdAt: today(7, 0), updatedAt: today(8, 10) });
+        peopleByTask[id] = p;
+      }
+      // 5) 待核对：记录为 queued，但已不在队列里
+      {
+        const id = 'follows:2000000005';
+        const p = {};
+        addPeople(p, 12, 'done', (i) => daysAgo(1, 9, 0) - i * 60000);
+        const q = addPeople(p, 2, 'queued', () => daysAgo(1, 9, 5));
+        own(id, q);
+        tasks.push({ id, kind: 'follows', title: '@示例博主辛 的关注', targetUid: '2000000005', targetName: '示例博主辛', postId: null,
+          totalCount: 14, fetchedCount: 14, excludedWhitelist: 0, excludedBlocked: 0,
+          createdAt: daysAgo(1, 8, 0), updatedAt: daysAgo(1, 9, 5) });
+        peopleByTask[id] = p;
+      }
+      // 6) 已清空
+      {
+        const id = 'likers:Qrs1DefGh';
+        const p = {};
+        addPeople(p, 20, 'done', (i) => daysAgo(4, 10, 0) - i * 60000);
+        addPeople(p, 33, 'cleared', () => daysAgo(4, 10, 30));
+        tasks.push({ id, kind: 'likers', title: '@某博主 的一条微博', targetUid: '2000000006', targetName: '某博主', postId: 'Qrs1DefGh',
+          totalCount: 53, fetchedCount: 53, excludedWhitelist: 0, excludedBlocked: 0,
+          createdAt: daysAgo(4, 9, 0), updatedAt: daysAgo(4, 10, 30) });
+        peopleByTask[id] = p;
+      }
+      // 7) 没带任务信息的旧消息（source 任务），已拉完
+      {
+        const id = 'source:UID 2000000007 的微博 Abc（mid 1）的点赞者';
+        const p = {};
+        addPeople(p, 6, 'done', (i) => daysAgo(5, 10, 0) - i * 60000);
+        tasks.push({ id, kind: 'source', title: 'UID 2000000007 的微博 Abc（mid 1）的点赞者', targetUid: null, targetName: null, postId: null,
+          totalCount: null, fetchedCount: null, excludedWhitelist: null, excludedBlocked: null,
+          createdAt: daysAgo(5, 9, 0), updatedAt: daysAgo(5, 10, 0) });
+        peopleByTask[id] = p;
+      }
+      // 队列里有 5 个不属于任何任务的人（看板上线前入队）
+      for (let i = 0; i < 5; i++) queueItems.push({ uid: nextUid(), label: '旧队列' + i, source: '旧', addedAt: daysAgo(6, 9, 0) });
+
+      const queue = {
+        items: queueItems, status,
+        pause: status === 'paused' ? { code: 'trial', at: now } : null,
+        counts: { done: 0, already: 0, failed: 0, skipped: 0 }, failed: queueFailed, consecutiveFail: 0,
+        trial: { sent: 0, passed: true },
+      };
+      const out = { [`wb_queue_${ME}`]: queue, [`wb_tasks_${ME}`]: { tasks, owner } };
+      for (const t of tasks) out[`wb_task_${ME}_${t.id}`] = { people: peopleByTask[t.id] };
+      return out;
+    }
+
+    function buildAccount2() {
+      const id = 'follows:3000000001';
+      const p = {};
+      const queued = addPeople(p, 8, 'queued', (i) => today(6, 0) - i * 1000);
+      const owner = {};
+      queued.forEach((u) => { owner[u] = id; });
+      return {
+        [`wb_queue_${ME2}`]: { items: queued.map((u) => ({ uid: u, label: p[u].label })), status: 'paused',
+          pause: { code: 'ratelimited', at: now }, counts: {}, failed: [], consecutiveFail: 0, trial: { sent: 0, passed: true } },
+        [`wb_tasks_${ME2}`]: { tasks: [{ id, kind: 'follows', title: '@第二个账号的目标 的关注', targetUid: '3000000001',
+          createdAt: today(5, 0), updatedAt: today(6, 0), totalCount: 8, fetchedCount: 8 }], owner },
+        [`wb_task_${ME2}_${id}`]: { people: p },
+      };
+    }
+
+    function scenario(name) {
+      seq = 0;
+      if (name === 'none') return { wb_whitelist_x: { ids: [] } };
+      if (name === 'empty') {
+        return { wb_last_uid: ME, [`wb_queue_${ME}`]: { items: [], status: 'idle', pause: null, counts: {}, failed: [] },
+          [`wb_tasks_${ME}`]: { tasks: [], owner: {} } };
+      }
+      const status = name === 'paused' ? 'paused' : name === 'idle' ? 'idle' : 'running';
+      return { wb_last_uid: ME, wb_whitelist_x: { ids: [] }, ...buildAccount1(status), ...buildAccount2() };
+    }
+
+    let store = {};
+    let failReads = false;
+    const listeners = [];
+    const clone = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
+
+    function pick(keys) {
+      if (keys == null) return clone(store);
+      const list = typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
+      const out = {};
+      for (const k of list) if (Object.prototype.hasOwnProperty.call(store, k)) out[k] = clone(store[k]);
+      return out;
+    }
+
+    window.chrome = {
+      runtime: {
+        id: 'preview',
+        lastError: undefined,
+        getURL: (p) => p,
+        // 只打印，不改数据：看板的写操作都应经这里交给后台
+        sendMessage: (msg, cb) => {
+          console.log('[预览] chrome.runtime.sendMessage', JSON.stringify(msg));
+          if (typeof cb === 'function') setTimeout(() => cb(msg && msg.op === 'removeTask'
+            ? { removed: false, reason: '预览页不执行移除（示意）' } : { ok: true }), 50);
+        },
+      },
+      storage: {
+        local: {
+          get: (keys, cb) => {
+            setTimeout(() => {
+              if (failReads) { window.chrome.runtime.lastError = { message: '模拟的存储读取失败' }; cb({}); window.chrome.runtime.lastError = undefined; return; }
+              cb(pick(keys));
+            }, 0);
+          },
+          set: () => { throw new Error('看板不应写存储'); },
+          remove: () => { throw new Error('看板不应删存储'); },
+        },
+        onChanged: { addListener: (fn) => listeners.push(fn) },
+      },
+    };
+
+    window.__preview = {
+      load(name) {
+        const old = store;
+        failReads = name === 'error';
+        store = scenario(name === 'error' ? 'running' : name);
+        const changes = {};
+        for (const k of new Set([...Object.keys(old), ...Object.keys(store)])) changes[k] = { oldValue: old[k], newValue: store[k] };
+        listeners.forEach((fn) => fn(changes, 'local'));
+      },
+    };
+    const initial = (location.hash || '#running').slice(1);
+    failReads = initial === 'error';
+    store = scenario(initial === 'error' ? 'running' : initial);
+  })();
+  </script>
+</head>
+<body>
+  <div id="app" class="app"></div>
+  <div id="preview-ctl">预览场景：
+    <button onclick="__preview.load('running')">运行中</button>
+    <button onclick="__preview.load('paused')">已暂停</button>
+    <button onclick="__preview.load('idle')">空闲</button>
+    <button onclick="__preview.load('empty')">无任务</button>
+    <button onclick="__preview.load('none')">无账号</button>
+    <button onclick="__preview.load('error')">读取失败</button>
+  </div>
+  <script src="../../core.js"></script>
+  <script src="../../dashview.js"></script>
+  <script src="../../dashboard.js"></script>
+</body>
+</html>
