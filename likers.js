@@ -64,6 +64,8 @@
     return paginate(spec, {
       arg: numericMid, max: opts.max != null ? opts.max : core.LIMITS.LIKERS_DEFAULT_MAX,
       shouldStop: opts.shouldStop, onProgress: opts.onProgress,
+      // 透传给 paginate：抓取阶段 418 冷却时 UI 能提示；可注入 throttle（第二轮审查 F）。
+      onCooldown: opts.onCooldown, throttle: opts.throttle,
     });
   }
 

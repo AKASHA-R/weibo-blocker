@@ -92,3 +92,14 @@ test('buildMyWhitelist + 真 paginate：本人列表第 11 页为空、12–50 �
   assert.strictEqual(wl.size, 980 + 1);
   assert.ok(wl.has('50019') && wl.has('12000'));
 });
+
+// ── 第二轮审查 F：白名单抓取阶段 418 冷却也要能提示 UI；throttle 可注入 ──
+test('buildMyWhitelist 透传 onCooldown 与 throttle 给 paginate', async () => {
+  let seenOpts;
+  const spyPaginate = async (spec, opts) => { seenOpts = opts; return { ids: [], total: 0, endReason: 'exhausted' }; };
+  const onCooldown = () => {};
+  const throttle = { run: async (fn) => fn() };
+  await buildMyWhitelist({ myUid: '999', paginate: spyPaginate, spec: {}, onCooldown, throttle });
+  assert.strictEqual(seenOpts.onCooldown, onCooldown);
+  assert.strictEqual(seenOpts.throttle, throttle);
+});

@@ -617,3 +617,24 @@ test('非 noWall 有墙分支：total=4e8 → 漏出页超出硬顶不抓，endR
   assert.strictEqual(res.endReason, 'hardcap');
   assert.ok(api.requested.length <= 12);
 });
+
+// ── 第二轮审查 F：抓取阶段 418 冷却时状态栏最长静默数分钟——paginate 的默认 throttle 必须带上 opts.onCooldown ──
+test('paginate 未注入 throttle 时把 opts.onCooldown 传给默认 throttle：418→冷却→成功，onCooldown 被调用', async () => {
+  const core = require('../core.js');
+  const originalBase = core.COOLDOWN.baseMs;
+  core.COOLDOWN.baseMs = 20;   // 临时调小，避免真实等待数分钟
+  try {
+    let calls = 0;
+    const fetchJson = async () => {
+      calls++;
+      if (calls === 1) throw new core.RateLimitedError('418', 418);
+      return { data: { users: [{ id: 1 }, { id: 2 }], total_number: 2 } };
+    };
+    const cooldowns = [];
+    const res = await paginate(pageSpec, { fetchJson, onCooldown: (ms, nth) => cooldowns.push([ms, nth]) });
+    assert.deepStrictEqual(res.ids, ['1', '2']);
+    assert.deepStrictEqual(cooldowns, [[20, 1]]);
+  } finally {
+    core.COOLDOWN.baseMs = originalBase;
+  }
+});

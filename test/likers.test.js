@@ -193,3 +193,14 @@ test('fetchPostLikers 透传 shouldStop 与自定义 max', async () => {
   assert.strictEqual(seen.max, 50);
   assert.strictEqual(typeof seen.shouldStop, 'function');
 });
+
+// ── 第二轮审查 F：点赞者抓取阶段 418 冷却也要能提示 UI；throttle 可注入 ──
+test('fetchPostLikers 透传 onCooldown 与 throttle 给 paginate', async () => {
+  let seen;
+  const fakePaginate = async (spec, opts) => { seen = opts; return { ids: [], total: 0, endReason: 'exhausted' }; };
+  const onCooldown = () => {};
+  const throttle = { run: async (fn) => fn() };
+  await fetchPostLikers('4900000000000002', { paginate: fakePaginate, spec: {}, onCooldown, throttle });
+  assert.strictEqual(seen.onCooldown, onCooldown);
+  assert.strictEqual(seen.throttle, throttle);
+});

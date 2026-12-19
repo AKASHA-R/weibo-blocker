@@ -313,10 +313,12 @@
   //     偶然为空会被误判"有墙"，只拿到一部分却报 exhausted，绕过白名单完整性检查 = 误伤。
   //     改为按页号分批（每批 WALL_PAGES 页）从 2 抓到 lastPage，某一整批全空就停（防 total 异常跑飞）。
   //  7. 无墙抓全（noWall 或第 WALL_PAGES+1 页非空）都走分批 + 整批全空即停；lastPage 先截到硬顶。
+  //  8. opts.onCooldown 只在未注入 opts.throttle 时传给默认 throttle——抓取阶段 418 冷却也要能提示 UI
+  //     （第二轮审查 F：否则状态栏会静默数分钟）。注入了 throttle 时冷却回调由注入方负责。
   async function paginatePages(spec, opts) {
     const { onProgress, shouldStop, max = Infinity } = opts;
     const doFetch = opts.fetchJson || weiboGet;
-    const throttle = opts.throttle || createThrottle({ ...FETCH_PACING, shouldStop });
+    const throttle = opts.throttle || createThrottle({ ...FETCH_PACING, shouldStop, onCooldown: opts.onCooldown });
     const isStopped = () => !!(shouldStop && shouldStop());
     const CAP = LIMITS.PAGINATE_HARD_PAGE_CAP;
     const W = LIMITS.WALL_PAGES;
