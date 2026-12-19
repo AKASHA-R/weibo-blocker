@@ -152,6 +152,9 @@
   // ── 后台服务（本文件下半）：持久化 + 执行权租约 + 消息处理 ─────────────
   // 只在扩展后台（service worker）里实例化一份；内容脚本经 chrome.runtime 消息访问。
   // 执行权（租约）只存内存：后台被休眠重启后租约丢失，由原执行标签页的下一条消息重新取得。
+  // 吊销：暂停/清空/自动暂停/跑空会打断当前这次开跑。被打断的标签页即使之后队列又变回 running，
+  // 也只能经新的 claim 重新开跑（执行器每次开跑都强制刷新白名单），旧执行器的 next/sleep/report
+  // 不再授予它执行权。吊销同样只存内存：后台重启后清空，不妨碍原标签页续跑。
 
   const AUTO_PAUSE_CODES = new Set(['ratelimited', 'whitelist']);
   const MAX_SLEEP_MS = 1000;
@@ -178,6 +181,8 @@
     const states = new Map();   // myUid -> State（已从存储加载的）
     const leases = new Map();   // myUid -> { tabId, until }
     const chains = new Map();   // myUid -> Promise（同一账号的消息串行处理）
+    const holders = new Map();  // myUid -> Set<tabId>：本次运行以来取得过执行权的标签页
+    const revoked = new Map();  // myUid -> Set<tabId>：被打断的标签页，须重新 claim 才能再取得执行权
 
     function holder(myUid) {
       const l = leases.get(myUid);
@@ -185,13 +190,28 @@
       if (now() > l.until) { leases.delete(myUid); return null; }
       return l.tabId;
     }
-    function grant(myUid, tabId) { leases.set(myUid, { tabId, until: now() + LEASE_MS }); }
+    const setOf = (m, myUid) => { if (!m.has(myUid)) m.set(myUid, new Set()); return m.get(myUid); };
+    function grant(myUid, tabId) {
+      leases.set(myUid, { tabId, until: now() + LEASE_MS });
+      setOf(holders, myUid).add(tabId);
+    }
     function release(myUid) { leases.delete(myUid); }
+    // 停止型释放：释放执行权，并吊销本次运行里取得过执行权的所有标签页（含租约已过期但执行器可能还活着的）
+    function revoke(myUid) {
+      leases.delete(myUid);
+      const r = setOf(revoked, myUid);
+      for (const t of setOf(holders, myUid)) r.add(t);
+      holders.delete(myUid);
+    }
+    const isRevoked = (myUid, tabId) => revoked.has(myUid) && revoked.get(myUid).has(tabId);
     const runnable = (s) => s.status === 'running' && s.items.length > 0;
-    // 持有者续约；无人持有（含后台重启后）且队列可跑时授予给 tabId。返回当前持有者
+    // 持有者续约；无人持有（含后台重启后）且队列可跑、且该标签页未被吊销时授予给 tabId。返回当前持有者
     function touch(myUid, tabId, s) {
       const h = holder(myUid);
-      if (h === tabId || (h === null && tabId != null && runnable(s))) { grant(myUid, tabId); return tabId; }
+      if (h === tabId || (h === null && tabId != null && runnable(s) && !isRevoked(myUid, tabId))) {
+        grant(myUid, tabId);
+        return tabId;
+      }
       return h;
     }
 
@@ -203,11 +223,23 @@
       states.set(myUid, s);
       return s;
     }
-    // 先落盘再提交到内存：落盘失败则内存不前进，保持两者一致
+    // 让队列前进的操作：先落盘再提交到内存，落盘失败则内存不前进，保持两者一致
     async function commit(myUid, next) {
       await store.set({ [storeKey(myUid)]: next });
       states.set(myUid, next);
       return next;
+    }
+    // 让队列停下的操作（暂停/自动暂停/清空）：先改内存并吊销执行权，再落盘。
+    // 落盘失败也照样停（否则用户点了暂停执行器还在跑），只在回复里附 persistError。
+    async function commitStop(myUid, next) {
+      states.set(myUid, next);
+      revoke(myUid);
+      try {
+        await store.set({ [storeKey(myUid)]: next });
+        return { state: next };
+      } catch (e) {
+        return { state: next, persistError: String((e && e.message) || e) };
+      }
     }
 
     function serial(myUid, fn) {
@@ -227,24 +259,21 @@
           await commit(myUid, r.state);
           return { state: r.state, added: r.added, dupes: r.dupes };
         }
-        case 'pause': {
-          const next = await commit(myUid, pauseQueue(s, 'user', now()));
-          release(myUid);
-          return { state: next };
-        }
+        case 'pause':
+          return commitStop(myUid, pauseQueue(s, 'user', now()));
         case 'resume':
           return { state: await commit(myUid, resumeQueue(s)) };
-        case 'clear': {
-          const next = await commit(myUid, clearQueue(s));
-          release(myUid);
-          return { state: next };
-        }
+        case 'clear':
+          return commitStop(myUid, clearQueue(s));
         case 'requeueFailed':
           return { state: await commit(myUid, requeueFailed(s, now())) };
         case 'claim': {
           const h = holder(myUid);
           const ok = runnable(s) && (h === null || h === tabId) && tabId != null;
-          if (ok) grant(myUid, tabId);
+          if (ok) {                                        // 新一次开跑：解除该标签页的吊销
+            if (revoked.has(myUid)) revoked.get(myUid).delete(tabId);
+            grant(myUid, tabId);
+          }
           return { ok, state: s };
         }
         case 'next': {
@@ -260,14 +289,15 @@
           if (h !== null && h !== tabId) return { stop: 'lock' };
           const next = applyResult(s, msg.uid, msg.result, now());
           if (next !== s) await commit(myUid, next);
-          touch(myUid, tabId, next);
+          // 本次上报让队列停下（自动暂停 fails/trial，或跑空转 idle）：本次运行到此结束，
+          // 之后即使用户点继续/再入队，也要走新的 claim 开跑
+          if (s.status === 'running' && next.status !== 'running') revoke(myUid);
+          else touch(myUid, tabId, next);
           return { state: next };
         }
         case 'autoPause': {
           if (!AUTO_PAUSE_CODES.has(msg.code)) return { error: `未知的自动暂停原因：${msg.code}` };
-          const next = await commit(myUid, pauseQueue(s, msg.code, now()));
-          release(myUid);
-          return { state: next };
+          return commitStop(myUid, pauseQueue(s, msg.code, now()));
         }
         case 'sleepCheck':
           return { keepGoing: touch(myUid, tabId, s) === tabId && s.status === 'running' };
@@ -299,6 +329,7 @@
 
     function tabRemoved(tabId) {
       for (const [myUid, l] of leases) if (l.tabId === tabId) leases.delete(myUid);
+      for (const m of [holders, revoked]) for (const set of m.values()) set.delete(tabId);
     }
 
     return { handle, tabRemoved };

@@ -347,3 +347,166 @@ test('store.set 失败时返回 error，内存状态不前进', async () => {
   assert.ok(r.error);
   assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.items.map((i) => i.uid), ['1']);
 });
+
+// ── 对抗审查补充：sleep 续约、旧执行器吊销、停止型操作落盘失败 ─────────────
+
+test('冷却期间只靠 sleep 续约：连续 40 秒只发 sleep，别的标签页仍接不了手', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  for (let i = 0; i < 40; i++) {
+    now.advance(1000);
+    assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: true });
+  }
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '1');
+});
+
+// 可手动唤醒的 sleep，用来模拟"睡眠期间发生了别的事"
+function setupWakeable() {
+  const store = memStore();
+  const now = clock();
+  const wakers = [];
+  const sleep = () => new Promise((r) => { wakers.push(r); });
+  const svc = createQueueService({ store, now, sleep });
+  const tick = () => new Promise((r) => setImmediate(r));
+  return { store, now, svc, wakers, tick };
+}
+
+test('睡眠期间被暂停又继续：旧执行器醒来回 keepGoing:false，不能接着跑；别的标签页可立即 claim', async () => {
+  const { svc, wakers, tick } = setupWakeable();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const pending = svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1);
+  await tick();
+  await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  wakers[0]();
+  assert.deepStrictEqual(await pending, { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('被吊销的标签页重新 claim（新一次开跑）后可正常取人', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'pause', myUid: '9' }, 1);
+  await svc.handle({ op: 'resume', myUid: '9' }, 1);
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, true);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '1');
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: true });
+  // 吊销已随新 claim 解除：租约过期后（例如请求卡住超过 30 秒）原标签页的下一条消息仍可重新取得执行权
+  now.advance(30001);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '1');
+});
+
+test('租约过期被接手的旧执行器，在暂停+继续后同样不能复活', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);          // tab 1 发出请求后卡住
+  now.advance(30001);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+  await svc.handle({ op: 'pause', myUid: '9' }, 3);
+  await svc.handle({ op: 'resume', myUid: '9' }, 3);
+  // tab 1 的旧执行器终于回来：上报照记，但不能取得执行权
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 2), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 3)).ok, true);
+});
+
+test('在途请求期间被暂停又继续：结果照记，但旧执行器不再取得执行权', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  const rep = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.deepStrictEqual(rep.state.items.map((i) => i.uid), ['2']);   // 拉黑确实发生了，照记
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('睡眠期间被清空又重新入队：旧执行器停下，新名单由新一次 claim 开跑', async () => {
+  const { svc, wakers, tick } = setupWakeable();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const pending = svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1);
+  await tick();
+  await svc.handle({ op: 'clear', myUid: '9' }, 2);
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(50), source: 'new' }, 2);
+  wakers[0]();
+  assert.deepStrictEqual(await pending, { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('report 触发连续失败自动暂停：立即释放执行权，继续后旧执行器不能接着跑', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  let last;
+  for (let i = 0; i < 3; i++) {
+    await svc.handle({ op: 'next', myUid: '9' }, 1);
+    last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient' }, 1);
+  }
+  assert.strictEqual(last.state.pause.code, 'fails');
+  await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('report 让队列跑空转 idle：释放执行权，之后新入队由新一次 claim 开跑', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  const rep = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.strictEqual(rep.state.status, 'idle');
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(2), source: 's' }, 2);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('store.set 失败时 pause 仍立即生效：执行器 sleep 回 false、next 得 not-running', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  store.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+  const p = await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  assert.strictEqual(p.state.status, 'paused');
+  assert.strictEqual(p.state.pause.code, 'user');
+  assert.match(p.persistError, /QUOTA_BYTES/);
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'not-running' });
+  assert.strictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.status, 'paused');
+});
+
+test('store.set 失败时 autoPause 仍立即生效并释放执行权', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  store.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+  const a = await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  assert.strictEqual(a.state.pause.code, 'ratelimited');
+  assert.ok(a.persistError);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'not-running' });
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+});
+
+test('store.set 失败时 clear 仍立即生效：执行器取不到人', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  store.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+  const c = await svc.handle({ op: 'clear', myUid: '9' }, 2);
+  assert.deepStrictEqual(c.state.items, []);
+  assert.ok(c.persistError);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'empty' });
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+});
