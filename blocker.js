@@ -19,8 +19,11 @@
     // ok 非 1 的情况 A.6.5 未采样到，下面的文本判据仍是启发式兜底。
     // message 字段名从同站 A.2/A.4 的兄弟接口错误响应推断沿用；msg/error 作兜底。
     const msg = String((data && (data.message || data.msg || data.error)) || '');
-    if (/已|already|重复/i.test(msg)) return 'already';
-    if (/频繁|限制|验证|risk|abnormal/i.test(msg)) return 'ratelimited';
+    // 顺序很重要：先判风控/上限，再判"已拉黑"。旧版宽正则 /已/ 会把"已达到今日屏蔽上限""已被限制"
+    // 这类失败判成 already → 计入成功、清零连续失败计数、还被写进 30 天的已拉黑缓存（2026-12-18 对抗审查）。
+    // 真正的"已拉黑"实测是 ok:1 + is_new:false（A.6.5，上面已处理）；这里只留窄匹配作兜底。
+    if (/频繁|限制|上限|验证|风控|稍后|risk|abnormal|frequen|limit/i.test(msg)) return 'ratelimited';
+    if (/已(经)?(被你)?(拉黑|屏蔽)|already\s+(blocked|filtered)/i.test(msg)) return 'already';
     return 'fail';
   }
 

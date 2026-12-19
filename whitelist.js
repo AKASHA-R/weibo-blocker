@@ -38,7 +38,15 @@
 
     // max: WHITELIST_MAX 是绝不能是 Infinity 的最后一道防线（本人关注数极大时也不能卡死，
     // 宁可白名单不完整也要正常返回）；shouldStop 透传给中断按钮，让用户能在这一步就喊停。
-    const { ids } = await paginate(spec, { arg: self, onProgress, shouldStop, max: WHITELIST_MAX });
+    const res = await paginate(spec, { arg: self, onProgress, shouldStop, max: WHITELIST_MAX });
+    // 2026-12-18：paginate 遇限流/中断/硬顶会返回"部分结果"而不是抛错。白名单不完整 = 我关注的人
+    // 会被当成陌生人拉黑，而且会被缓存 24 小时——所以这里必须中止，且绝不写缓存。
+    // 'max'（达 WHITELIST_MAX）是既有的已知权衡（宁可不全也不能卡死），保持原行为。
+    if (res.endReason === 'ratelimited' || res.endReason === 'stopped' || res.endReason === 'hardcap') {
+      const why = { ratelimited: '触发微博限流', stopped: '被中断', hardcap: '翻页达到硬性上限' }[res.endReason];
+      throw new Error(`白名单（我的关注）${why}，只拉到 ${res.ids.length} 人，不完整，已中止以防误伤你关注的人；请稍后重试`);
+    }
+    const { ids } = res;
     const set = new Set(ids.map(N));
     set.add(self);   // 防御性：绝不拉黑自己
     await saveWhitelistCache(self, set, opts).catch(() => {});

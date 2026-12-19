@@ -51,3 +51,20 @@ test('抓到 WHITELIST_MAX 上限也正常返回已抓到的这些人作为白�
   assert.ok(wl.has('1') && wl.has('2') && wl.has('3'));
   assert.ok(wl.has('999'));
 });
+
+// ── 2026-12-18 对抗审查 Critical：paginate 现在会返回部分结果（限流/中断），白名单不完整 = 已关注的人被拉黑 ──
+function memStore() { const m = {}; return { m, get: async (k) => ({ [k]: m[k] }), set: async (o) => { Object.assign(m, o); } }; }
+for (const endReason of ['ratelimited', 'stopped', 'hardcap']) {
+  test(`白名单抓取 endReason=${endReason}（不完整）时必须中止抛错，且不写缓存`, async () => {
+    const store = memStore();
+    const partial = async () => ({ ids: ['100'], total: 300, endReason });
+    await assert.rejects(() => buildMyWhitelist({ myUid: '999', paginate: partial, spec: {}, store }), /白名单/);
+    assert.deepStrictEqual(Object.keys(store.m), [], '不完整的白名单不得被缓存 24 小时');
+  });
+}
+
+test('白名单抓取完整（exhausted）时照常缓存', async () => {
+  const store = memStore();
+  await buildMyWhitelist({ myUid: '999', paginate: fakePaginate, spec: {}, store });
+  assert.deepStrictEqual(Object.keys(store.m), ['wb_whitelist_999']);
+});

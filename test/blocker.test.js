@@ -489,3 +489,20 @@ test('默认 throttle 的 shouldStop 在 fails 中止后也返回 true（让冷�
   assert.strictEqual(r.abortReason, 'fails', '内部中止导致的 StoppedError 不能把 abortReason 改写成 stopped');
   assert.deepStrictEqual(r.remaining, ['2', '3']);
 });
+
+// ── 2026-12-18 对抗审查 Critical：/已/ 宽正则把"已达到今日屏蔽上限"等失败判成 already（计入成功、清零连续失败计数）──
+const { blockUid: blockUid2 } = require('../blocker.js');
+for (const msg of ['已达到今日屏蔽上限', '你的操作已被限制', '已触发安全验证', '操作过于频繁']) {
+  test(`blockUid：ok:0 + "${msg}" → ratelimited，不是 already`, async () => {
+    const r = await blockUid2('123', { weiboPost: async () => ({ ok: 0, msg }) });
+    assert.strictEqual(r, 'ratelimited');
+  });
+}
+test('blockUid：ok:0 + 含"已"但与拉黑无关的未知错误 → fail，不是 already', async () => {
+  const r = await blockUid2('123', { weiboPost: async () => ({ ok: 0, msg: '参数已失效' }) });
+  assert.strictEqual(r, 'fail');
+});
+test('blockUid：ok:0 + 明确"已拉黑/已屏蔽" → already', async () => {
+  assert.strictEqual(await blockUid2('1', { weiboPost: async () => ({ ok: 0, msg: '你已经拉黑了该用户' }) }), 'already');
+  assert.strictEqual(await blockUid2('1', { weiboPost: async () => ({ ok: 0, message: '已屏蔽' }) }), 'already');
+});
