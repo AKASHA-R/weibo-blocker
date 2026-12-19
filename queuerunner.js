@@ -18,6 +18,10 @@
   // 与 queue.js 的 WHITELIST_MAX_AGE_MS 同值（queue.js 只在后台加载，内容脚本拿不到，单测保证两者一致）
   const WHITELIST_MAX_AGE_MS = 3600000;
   const REPORTABLE = new Set(['ok', 'already', 'fail', 'transient']);
+  // 查"账号是否存在"（blocker.checkGone，GET，不经节流器）的预算：滚动 5 分钟内最多 100 次，超出的人不查、按普通失败处理。
+  // 失败就跳过之后，高失败率时这个 GET 最多约每秒 1 次（5 分钟 270 次），叠加白名单全量（关注 3180 人约 159 次）
+  // 会自己撞上 418（A.6.4：约 300 次 GET / 5 分钟）。100 + 159 留有余量。
+  const GONE_CHECK_BUDGET = { max: 100, windowMs: 5 * 60 * 1000 };
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   // 发一条队列消息给后台。无 chrome.runtime（扩展已重载/卸载）、lastError、{error}、空回复、抛错一律 reject。
@@ -66,6 +70,7 @@
     }));
     const checkGone = deps.checkGone || ((uid) => (blocker.checkGone ? blocker.checkGone(uid) : ''));
     const goneChecked = new Set();                         // 每人只查 1 次资料接口
+    let goneCheckTimes = [];                               // 最近几次查询的时刻（预算用）
     let goneCheckOff = false;                              // 查的时候撞过限流：本次开跑不再查（这个 GET 不经节流器）
     const lastError = deps.lastError || (() => (blocker.getLastBlockError ? blocker.getLastBlockError() : ''));
     const saveBlocked = deps.saveBlocked || ((uids) => blockedcache.addToBlockedCache(myUid, uids));
@@ -178,25 +183,33 @@
             return { stopReason: 'ratelimited' };
           }
           warn('队列执行：拉黑出现意外错误，按失败计（不重试）', uid, e);
-          result = 'transient';
+          result = 'fail';
           unexpected = String((e && e.message) || e || '意外错误');   // 这次错误自己的原因，不读 blocker 的模块级旧值
         }
         if (!REPORTABLE.has(result)) {
           warn('队列执行：未知拉黑结果，按失败计（不重试）', uid, result);
-          result = 'transient';
+          result = 'fail';
         }
 
-        // 拉黑失败（每人只发 1 次拉黑请求，不重试）：查一次这个人是不是账号不存在 / 已注销（A.6.9）——
-        // 是就记为 gone（不进失败列表、不计连续失败），否则进失败列表。两种都是直接跳过，队列接着拉下一个
+        // 微博答复了但没拉黑成功（fail，不重试）：查一次这个人是不是账号不存在 / 已注销（A.6.9）——
+        // 是就记为 gone（不进失败列表、不计连续失败），否则进失败列表。两种都是直接跳过，队列接着拉下一个。
+        // 没收到回应（transient）不查：网都不通，再发读请求没有意义。超出预算（GONE_CHECK_BUDGET）也不查。
         let goneWhy = '';
-        if ((result === 'fail' || result === 'transient') && !goneCheckOff && !goneChecked.has(uid)) {
-          goneChecked.add(uid);
-          try { goneWhy = String((await checkGone(uid)) || ''); } catch (e) {
-            if (e && e.code === 'RATE_LIMITED') goneCheckOff = true;
-            warn('队列执行：查询账号是否存在失败（按原失败流程处理）', uid, e && e.message);
+        if (result === 'fail' && !goneCheckOff && !goneChecked.has(uid)) {
+          const t = now();
+          goneCheckTimes = goneCheckTimes.filter((x) => t - x < GONE_CHECK_BUDGET.windowMs);
+          if (goneCheckTimes.length >= GONE_CHECK_BUDGET.max) {
+            warn('队列执行：查询账号是否存在的次数已到 5 分钟上限，这个人按普通失败处理', uid);
+          } else {
+            goneCheckTimes.push(t);
+            goneChecked.add(uid);
+            try { goneWhy = String((await checkGone(uid)) || ''); } catch (e) {
+              if (e && e.code === 'RATE_LIMITED') goneCheckOff = true;
+              warn('队列执行：查询账号是否存在失败（按原失败流程处理）', uid, e && e.message);
+            }
+            if (bgDown) return BG_UNAVAILABLE;
+            if (goneWhy) { (core.log || console.log)('队列执行：跳过（账号不存在）', uid, goneWhy); result = 'gone'; }
           }
-          if (bgDown) return BG_UNAVAILABLE;
-          if (goneWhy) { (core.log || console.log)('队列执行：跳过（账号不存在）', uid, goneWhy); result = 'gone'; }
         }
         const args = { uid, result };
         if (goneWhy) args.detail = goneWhy;
@@ -240,7 +253,7 @@
       .finally(() => { activeRun = null; });
   }
 
-  const api = { WHITELIST_MAX_AGE_MS, queueCall, runQueue, maybeRunQueue, isQueueHost };
+  const api = { WHITELIST_MAX_AGE_MS, GONE_CHECK_BUDGET, queueCall, runQueue, maybeRunQueue, isQueueHost };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

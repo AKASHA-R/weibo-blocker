@@ -709,19 +709,24 @@ test('onCommit：在串行链内按提交顺序调用（并发 enqueue）', asyn
   assert.strictEqual(calls[1].before, calls[0].after);
 });
 
-test('report：transient（请求出错）一次就移入失败列表，onCommit 收到的结果是 fail（任务看板据此记失败），并带 detail', async () => {
+test('report：没收到回应（transient）第 1 次排到队尾，onCommit 收到的仍是 transient（任务记录不动）；第 2 次进失败列表时是 fail，并带 detail', async () => {
   const evts = [];
   const store = memStore();
   const svc = createQueueService({ store, now: () => 1000, sleep: async () => {}, onCommit: (e) => { evts.push(e); } });
   await svc.handle({ op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, 1);
   await svc.handle({ op: 'claim', myUid: '9' }, 1);
-  const last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '接口返回 HTTP 400' }, 1);
-  assert.deepStrictEqual(last.state.items.map((i) => i.uid), ['2']);
-  assert.strictEqual(last.state.failed[0].reason, '接口返回 HTTP 400');
-  // 同一个人迟到的第二次上报：已不在队头，被忽略、不提交
-  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '接口返回 HTTP 400' }, 1);
+  const first = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '没收到微博的回应' }, 1);
+  assert.deepStrictEqual(first.state.items.map((i) => i.uid), ['2', '1']);
+  assert.deepStrictEqual(first.state.failed, []);
+  // 同一个人迟到的重复上报：已不在队头，被忽略、不提交
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '没收到微博的回应' }, 1);
+  await svc.handle({ op: 'report', myUid: '9', uid: '2', result: 'ok' }, 1);
+  const last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient', detail: '没收到微博的回应' }, 1);
+  assert.deepStrictEqual(last.state.items, []);
+  assert.strictEqual(last.state.failed[0].reason, '没收到微博的回应');
   const reports = evts.filter((e) => e.op === 'report');
-  assert.deepStrictEqual(reports.map((e) => [e.msg.result, e.msg.detail]), [['fail', '接口返回 HTTP 400']]);
+  assert.deepStrictEqual(reports.map((e) => [e.msg.uid, e.msg.result]), [['1', 'transient'], ['2', 'ok'], ['1', 'fail']]);
+  assert.strictEqual(reports[2].msg.detail, '没收到微博的回应');
 });
 
 test('旧数据没有 batch：读出后补成当前剩余人数；空队列不补', async () => {

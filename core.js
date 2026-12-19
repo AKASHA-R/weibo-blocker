@@ -280,17 +280,27 @@
   }
 
   async function weiboPost(path, bodyObj) {
-    const res = await fetch(ORIGIN + path, {
-      method: 'POST', credentials: 'include',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'X-XSRF-TOKEN': getXsrfToken(),
-        'X-Requested-With': 'XMLHttpRequest',
-        'client-version': '3.0.0',
-      },
-      body: new URLSearchParams(bodyObj).toString(),
-    });
-    const text = await res.text();
+    let res, text;
+    try {
+      res = await fetch(ORIGIN + path, {
+        method: 'POST', credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-XSRF-TOKEN': getXsrfToken(),
+          'X-Requested-With': 'XMLHttpRequest',
+          'client-version': '3.0.0',
+        },
+        body: new URLSearchParams(bodyObj).toString(),
+      });
+      text = await res.text();
+    } catch (e) {
+      // fetch 被拒绝（断网、DNS、连接被掐）或读响应体时中断：压根没拿到微博的答复，打 code=NO_RESPONSE。
+      // 这和"微博答复了但不成功"（下面的 HTTP 错误 / 非 JSON）不是一回事：后者队列直接记失败，前者排到队尾再试 1 次。
+      warn('weiboPost 没收到回应', path, e && e.message);
+      const err = new Error(`没收到微博的回应（${(e && e.message) || e}）`);
+      err.code = 'NO_RESPONSE';
+      throw err;
+    }
     // 418 = 平台限流（A.6.4），必须在 !res.ok 通用分支之前识别，交给 throttle 冷却重试。
     if (res.status === 418) {
       warn('weiboPost 触发限流 HTTP 418', path);

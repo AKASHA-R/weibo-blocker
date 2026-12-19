@@ -8,12 +8,16 @@
   const N = core.normalizeUid;
 
   const TRIAL_LIMIT = 300;               // 首次试跑闸门：累计发出 300 个拉黑请求自动暂停
-  // 拉黑失败就直接跳过（2026-12-19 用户要求）：每个人最多发 1 次拉黑请求，失败（微博明确拒绝 fail，或请求出错 transient）
-  // 立刻移入失败列表，队列接着拉下一个——不对同一个人重试（重试多半还是失败，每次都白占一次请求）。
-  // 只留一道整体性故障保险：连续 FAIL_STREAK 个人失败、中间没有任何人成功（ok / already）才自动暂停 fails——
-  // 登录失效 / 断网 / 微博对谁都拒绝时，不把整条队列一口气打成失败。零星失败、成片但夹着成功的失败都不暂停。
-  // 之前的"同一人试 3 次""连续 3 人""最近 10 人里 5 人""最近 20 次请求里 10 次"四条规则已全部去掉：
-  // 后两条是为了封住"每人重试 3 次时请求数无上限"，现在每人只发 1 次，请求总数不会超过队列人数。
+  // 拉黑失败就直接跳过（2026-12-19 用户要求：「每 fail 一次都占一次额度」「拉黑失败就直接跳过」）：
+  //  - fail（微博给了答复但没成功）：这个人只发 1 次请求，立刻移入失败列表，队列接着拉下一个。不对同一个人重试。
+  //  - transient（压根没收到微博回应：断网、连接中断）：不是"这个人失败"——排到队尾，等别人拉完再试 1 次，
+  //    第 2 次还没回应才进失败列表（对抗审查 51c192a：否则网络每掉一次线都悄悄丢几个人）。每人最多 2 次请求。
+  // 只留一道整体性故障保险：连续 FAIL_STREAK 个人没拉黑成功、中间没有任何人**新拉黑成功**（ok）才自动暂停 fails——
+  // 登录失效 / 断网 / 微博对谁都拒绝时，不把整条队列一口气打成失败。重复拉黑（already）不清零：它说明不了新拉黑还行不行。
+  // 零星失败、成片但夹着新拉黑成功的失败都不暂停。
+  // 之前的"同一人试 3 次""连续 3 人""最近 10 人里 5 人""最近 20 次请求里 10 次"四条规则已全部去掉。
+  // 已知代价（用户已被告知）：微博若只拒绝一部分人（夹着成功），队列很晚才停——随机拒绝 60% 时平均约 400 人停一次，
+  // 30% 时基本不停，剩下的人会被逐个试一遍、失败的进失败列表。
   const FAIL_STREAK = core.QUEUE_FAIL_STREAK;
   // 整体性暂停的自动重试（2026-12-19 用户同意）：限流 / 连续 FAIL_STREAK 人失败 / 白名单核对失败 这三种暂停，
   // 隔 10 分钟 → 30 分钟 → 1 小时自动恢复一次；连续 3 次自动恢复之间没有任何人拉黑成功，就不再自动恢复，等用户点继续。
@@ -98,7 +102,7 @@
     bumpBatch(s, wasEmpty, added);
     // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
     if (s.status === 'idle' && s.items.length) {           // 新一批：各计数与窗口重新来，不带上一批的旧账
-      s.status = 'running'; s.autoRetries = 0; s.recent = []; s.goneOk = false;
+      s.status = 'running'; s.autoRetries = 0; s.recent = []; s.goneOk = false; s.consecutiveFail = 0;
     }
     return { state: s, added, dupes };
   }
@@ -140,7 +144,7 @@
   const countOf = (arr, v) => (Array.isArray(arr) ? arr.filter((x) => x === v).length : 0);
 
   function toFailed(item, now, detail) {
-    const { tries, ...rest } = item;                       // eslint-disable-line no-unused-vars
+    const { tries, deferred, ...rest } = item;             // eslint-disable-line no-unused-vars
     const f = { ...rest, failedAt: now };
     if (detail != null && String(detail)) f.reason = String(detail).slice(0, 120);
     return f;
@@ -158,8 +162,8 @@
       s.items.shift();
       s.counts.done++;                                     // done = 成功总数，already 是其子集
       if (result === 'already') s.counts.already++;
-      s.consecutiveFail = 0;
-      if (result === 'ok') s.autoRetries = 0;              // 新拉黑成功才算恢复；already 不走风控，不清
+      // 新拉黑成功才算"还能拉"：清连续失败与自动重试计数。already（重复拉黑）不走风控，说明不了问题，两个都不清
+      if (result === 'ok') { s.consecutiveFail = 0; s.autoRetries = 0; }
       s.lastError = null;
       pushRecent(s, 0);
     } else if (result === 'skipped') {
@@ -171,6 +175,13 @@
       s.items.shift();
       s.counts.gone = (s.counts.gone || 0) + 1;
       pushRecent(s, 2);
+    } else if (result === 'transient' && !h.deferred) {
+      // 没收到微博的回应、且是这个人第 1 次：排到队尾再试 1 次（不进失败列表、不计失败数）。
+      // 计 1 个连续失败——断网时连续 FAIL_STREAK 次就整体暂停，人都还在队列里。
+      const { tries, ...rest } = h;                        // eslint-disable-line no-unused-vars
+      s.items.shift();
+      s.items.push({ ...rest, deferred: true });
+      s.consecutiveFail++;
     } else if (result === 'fail' || result === 'transient') {
       // 失败就跳过：不留队头、不重试（旧数据里队头可能带 tries，toFailed 会去掉）
       s.items.shift();
@@ -252,7 +263,7 @@
     for (const f of s.failed) {
       if (inQueue.has(f.uid)) continue;
       inQueue.add(f.uid);
-      const { failedAt, reason, tries, ...item } = f;      // eslint-disable-line no-unused-vars
+      const { failedAt, reason, tries, deferred, ...item } = f;   // eslint-disable-line no-unused-vars
       s.items.push({ ...item, addedAt: now });
       added++;
     }
@@ -425,7 +436,8 @@
           // applyResult 自己会忽略不在队头的 uid，不会复活或重复计数
           if (h !== null && h !== tabId) return { stop: 'lock' };
           const next = applyResult(s, msg.uid, msg.result, now(), msg.detail);
-          // 请求出错的人也是直接进失败列表：对旁路（任务看板 tasklog 读 msg.result）来说这就是一次 fail
+          // 没收到回应的人第 2 次仍失败、被移入失败列表：对旁路（任务看板 tasklog 读 msg.result）来说这就是一次 fail。
+          // 第 1 次（只是排到队尾）保持 transient，任务记录不动
           if (msg.result === 'transient' && next.failed.length > s.failed.length) msg.result = 'fail';
           if (next !== s) await commit(myUid, next, ctx);
           // 本次上报让队列停下（自动暂停 fails/trial，或跑空转 idle）：本次运行到此结束，

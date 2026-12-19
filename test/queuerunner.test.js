@@ -226,7 +226,7 @@ test('blockOne 持续 ratelimited → 冷却用尽后暂停 ratelimited', async 
 });
 
 test('一个人拉黑出错：只发 1 次请求就移入失败列表（带错误原因），不重试、不暂停，接着拉下一个人', async () => {
-  const h = setup({ blockResult: (uid) => (uid === '1' ? 'transient' : 'ok') });
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'fail' : 'ok') });
   await h.enqueue([1, 2, 3]);
   const r = await R.runQueue(h.deps(1, { lastError: () => '接口返回 HTTP 400' }));
   assert.deepStrictEqual(h.blocked, ['1', '2', '3']);             // 每人恰好 1 次请求
@@ -241,10 +241,10 @@ test('一个人拉黑出错：只发 1 次请求就移入失败列表（带错�
   assert.deepStrictEqual(h.saved, ['2', '3']);
 });
 
-test('所有人都出错（全局性故障）：连续 10 个人失败后暂停 fails，共发 10 次请求，不再往下打', async () => {
-  const h = setup({ blockResult: () => 'transient' });
+test('所有人都被拒绝（登录失效等全局性故障）：连续 10 个人失败后暂停 fails，共发 10 次请求，不再往下打', async () => {
+  const h = setup({ blockResult: () => 'fail' });
   await h.enqueue([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);   // 不用 9：那是测试里"我自己"的 uid，在白名单里
-  const r = await R.runQueue(h.deps(1, { lastError: () => 'Failed to fetch' }));
+  const r = await R.runQueue(h.deps(1, { lastError: () => '接口返回 HTTP 403' }));
   assert.deepStrictEqual(h.blocked, ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20']);
   const s = await h.getState();
   assert.strictEqual(s.pause.code, 'fails');
@@ -252,7 +252,42 @@ test('所有人都出错（全局性故障）：连续 10 个人失败后暂停 
   assert.notStrictEqual(r.stopReason, 'empty');
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['21', '22']);
   assert.strictEqual(s.failed.length, 10);
-  assert.strictEqual(s.lastError.message, 'Failed to fetch');
+  assert.strictEqual(s.lastError.message, '接口返回 HTTP 403');
+});
+
+test('断网（谁都没收到回应）：发 10 次请求后暂停 fails，没有人进失败列表，12 个人都还在队列里；不去查账号是否存在', async () => {
+  const h = setup({ blockResult: () => 'transient' });
+  await h.enqueue([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
+  const checked = [];
+  await R.runQueue(h.deps(1, { lastError: () => '没收到微博的回应（Failed to fetch）', checkGone: async (uid) => { checked.push(uid); return ''; } }));
+  assert.deepStrictEqual(h.blocked, ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20']);
+  const s = await h.getState();
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.deepStrictEqual(s.failed, []);
+  assert.strictEqual(s.items.length, 12);
+  assert.deepStrictEqual(checked, []);                          // 网都不通，再发读请求没有意义
+  assert.strictEqual(s.lastError.message, '没收到微博的回应（Failed to fetch）');
+});
+
+test('短暂掉线：没收到回应的人排到队尾，别人拉完后再试 1 次——网络恢复后成功，谁也没进失败列表', async () => {
+  const h = setup({ blockResult: (uid, nth) => ((uid === '1' || uid === '2') && nth <= 2 ? 'transient' : 'ok') });
+  await h.enqueue([1, 2, 3, 4]);
+  const r = await R.runQueue(h.deps());
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3', '4', '1', '2']);
+  assert.strictEqual(r.stopReason, 'empty');
+  const s = await h.getState();
+  assert.deepStrictEqual([s.status, s.counts.done, s.failed.length], ['idle', 4, 0]);
+  assert.deepStrictEqual(h.saved, ['3', '4', '1', '2']);
+});
+
+test('同一个人两次都没收到回应：第 2 次进失败列表（带原因），一共只发 2 次', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'transient' : 'ok') });
+  await h.enqueue([1, 2, 3]);
+  await R.runQueue(h.deps(1, { lastError: () => '没收到微博的回应' }));
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3', '1']);
+  const s = await h.getState();
+  assert.deepStrictEqual(s.failed.map((x) => [x.uid, x.reason]), [['1', '没收到微博的回应']]);
+  assert.strictEqual(s.status, 'idle');
 });
 
 test('fail 出队进失败列表，不写已拉黑缓存，继续下一个', async () => {
@@ -276,7 +311,7 @@ test('已拉黑缓存写入失败只告警，不影响队列前进', async () =>
   assert.strictEqual((await h.getState()).counts.done, 2);
 });
 
-test('blockOne 抛出意外错误按 transient 上报：这个人直接进失败列表（带这次错误自己的原因），不重试', async () => {
+test('blockOne 抛出意外错误按 fail 上报：这个人直接进失败列表（带这次错误自己的原因），不重试', async () => {
   const h = setup();
   await h.enqueue([1]);
   const blockOne = async (uid) => { h.blocked.push(uid); throw new Error('意外'); };
@@ -668,7 +703,7 @@ test('端到端：限流暂停 → 10 分钟内再开跑不发请求 → 到点�
 });
 
 test('拉黑失败的人若账号不存在：只查 1 次资料接口，直接跳过（不进失败列表），接着拉下一个', async () => {
-  const h = setup({ blockResult: (uid) => (uid === '1' ? 'transient' : 'ok') });
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'fail' : 'ok') });
   await h.enqueue([1, 2]);
   const checked = [];
   const checkGone = async (uid) => { checked.push(uid); return uid === '1' ? '用户不存在' : ''; };
@@ -682,7 +717,7 @@ test('拉黑失败的人若账号不存在：只查 1 次资料接口，直接�
   assert.strictEqual(s.status, 'idle');
 });
 test('拉黑失败但账号存在：资料接口每人只查 1 次，拉黑请求也只发 1 次，直接进失败列表', async () => {
-  const h = setup({ blockResult: () => 'transient' });
+  const h = setup({ blockResult: () => 'fail' });
   await h.enqueue([1, 2]);
   const checked = [];
   await R.runQueue(h.deps(1, { checkGone: async (uid) => { checked.push(uid); return ''; }, lastError: () => 'HTTP 500' }));
@@ -705,4 +740,24 @@ test('查账号是否存在时撞限流：本次开跑不再查（不拿 GET 去
   await R.runQueue(h.deps(1, { checkGone }));
   assert.strictEqual(checks, 1);
   assert.strictEqual((await h.getState()).failed.length, 3);
+});
+
+// 对抗审查 51c192a：每个失败的人查 1 次资料接口（GET，不经节流器）。失败就跳过之后，高失败率时最多约每秒 1 次，
+// 5 分钟 270 次，叠加白名单全量（约 159 次）会自己撞上 418（A.6.4：约 300 次 GET / 5 分钟）。给它一个预算。
+test('查账号是否存在有预算：5 分钟内最多 100 次，超出的人不查、按普通失败进失败列表；窗口过去后恢复', async () => {
+  assert.deepStrictEqual(R.GONE_CHECK_BUDGET, { max: 100, windowMs: 5 * 60 * 1000 });
+  const h = setup({ blockResult: (uid) => (Number(uid) % 2 ? 'fail' : 'ok') });   // 一半人失败，夹着成功，不触发连续失败保险
+  const ids = Array.from({ length: 280 }, (_, i) => 1000 + i);
+  await h.enqueue(ids);
+  const s0 = await h.getState(); s0.trial.passed = true; await h.store.set({ [`wb_queue_${MY}`]: s0 });
+  const checkedAt = [];
+  await R.runQueue(h.deps(1, { checkGone: async () => { checkedAt.push(h.now()); return ''; } }));
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'idle');
+  assert.strictEqual(s.failed.length, 140);                     // 没查的人照样进失败列表
+  for (const t of checkedAt) {
+    const inWindow = checkedAt.filter((x) => x <= t && t - x < 5 * 60 * 1000).length;
+    assert.ok(inWindow <= 100, `5 分钟窗口内查了 ${inWindow} 次`);
+  }
+  assert.ok(checkedAt.length >= 100 && checkedAt.length < 140, `共查 ${checkedAt.length} 次`);
 });
