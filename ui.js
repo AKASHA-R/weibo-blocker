@@ -208,7 +208,6 @@
     btnFollow.style.cssText = makeButtonStyle('#ff8140');
 
     // 一键抓取 TA 的受众：关注 + 最近 N 条本人微博中有赞帖子的点赞者，合并审核一次、按来源分组入队
-    const SWEEP_TEXT = '一键抓取 TA 的受众';
     const btnSweep = document.createElement('button');
     btnSweep.textContent = SWEEP_TEXT;
     btnSweep.style.cssText = makeButtonStyle('#e6162d');
@@ -303,11 +302,13 @@
       const reply = await sweepCallSafe('get', { myUid });
       const path = panel.dataset.path;
       sweepRecord = reply ? findSweepRecord(reply.records, WB.parseProfilePath(path), path) : null;
-      btnSweep.textContent = sweepRecord ? `续抓 TA 的受众（还剩 ${sweepPending(sweepRecord).length} 个来源）` : SWEEP_TEXT;
-      btnRestart.style.display = sweepRecord ? 'block' : 'none';
+      const btnState = sweepButtonState(sweepRecord);
+      btnSweep.textContent = btnState.label;
+      btnRestart.style.display = btnState.showRestart ? 'block' : 'none';
     }
+    const refreshSweepButtonSafe = () => refreshSweepButton().catch((e) => { WB.warn && WB.warn('刷新续抓按钮失败', e && e.message); });
 
-    async function startSweep(resume) {
+    async function startSweep(shown) {
       if (location.pathname !== panel.dataset.path) {
         // 同「屏蔽 TA 的所有关注」：页面已站内跳转，重建面板让用户在新页面上确认目标再点
         panel.remove(); if (isProfilePage()) mountPanel();
@@ -319,6 +320,7 @@
 
       setRunning(true);
       try {
+        const { resume } = await resolveSweepStart(myUid, WB.parseProfilePath(panel.dataset.path), panel.dataset.path, shown);
         await runProfileSweepEntry(myUid, { set: (t) => { status.textContent = t; } }, () => stopFlag, (target) => {
           targetLine.textContent = `目标：${target.screenName ? '@' + target.screenName + ' ' : ''}（UID ${target.uid}）`;
         }, resume ? { resume } : undefined);
@@ -326,7 +328,7 @@
         status.textContent = `❌ ${err.message}`;
       } finally {
         setRunning(false);
-        refreshSweepButton();
+        refreshSweepButtonSafe();
       }
     }
     btnSweep.addEventListener('click', () => startSweep(sweepRecord));
@@ -346,7 +348,7 @@
     document.addEventListener('mouseup', () => { dragging = false; });
 
     document.body.appendChild(panel);
-    refreshSweepButton();
+    refreshSweepButtonSafe();
   }
 
   // 审核弹窗经 WB 取：浏览器里就是本文件的 showBlockReviewModal（Object.assign 挂上去的），单测经 _setDeps 换成桩
@@ -478,9 +480,23 @@
   }
 
   // 续抓记录的消息失败只告警，一键抓取照常跑完、状态行不变（spec §5.5 X3）。WB.sweepCall 缺失（Node / 旧页面）同样只是没记录。
+  // 后台不回复（handler 抛错时端口一直开着）也不能卡住抓取：与 SWEEP_CALL_TIMEOUT_MS 赛跑，超时同样只告警。
+  // 计时器在调用先返回时清掉。WB.sweepCallTimeoutMs 只给单测注入（免真等 3 秒）。
+  const SWEEP_CALL_TIMEOUT_MS = 3000;
   async function sweepCallSafe(op, args) {
-    try { return await WB.sweepCall(op, args); }
-    catch (e) { WB.warn && WB.warn(`续抓记录 ${op} 失败（不影响本次抓取）`, e && e.message); return null; }
+    let timer = null;
+    try {
+      const ms = WB.sweepCallTimeoutMs ?? SWEEP_CALL_TIMEOUT_MS;
+      const call = Promise.resolve().then(() => WB.sweepCall(op, args));
+      call.catch(() => {});   // 超时之后才 reject 的不算未处理
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`后台 ${ms}ms 未回复（超时）`)), ms); });
+      return await Promise.race([call, timeout]);
+    } catch (e) {
+      WB.warn && WB.warn(`续抓记录 ${op} 失败（不影响本次抓取）`, e && e.message);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // 纯函数。begin 用的原始记录（不含 status / 时间戳，由后台补）；来源顺序 = [关注, …picked]，即抓取顺序。
@@ -511,13 +527,37 @@
     return out;
   }
 
-  const sweepPending = (rec) => (rec && Array.isArray(rec.sources) ? rec.sources.filter((s) => s && s.status === 'pending') : []);
+  // 纯函数。续抓计划：只留 pending 且形状合法的来源——关注（kind/key 都是 follows，至多一个）、
+  // 帖子（kind likers、mid 为数字字符串、key === 'likers:' + mid）；其余丢弃并计数。
+  // 后台只在 begin 时清洗，存储里读回的记录不再校验；这里是 mid 被用来决定「拉黑谁的点赞者」之前的最后一道检查。
+  // 按钮文字、确认框、预计人数、是否续抓都只看过滤后的计划。
+  function resumePlan(rec) {
+    const plan = [];
+    const seen = new Set();
+    let dropped = 0;
+    for (const s of (rec && Array.isArray(rec.sources) ? rec.sources : [])) {
+      if (!s || s.status !== 'pending') continue;
+      const ok = (s.kind === 'follows' && s.key === 'follows')
+        || (s.kind === 'likers' && typeof s.mid === 'string' && /^\d+$/.test(s.mid) && s.key === 'likers:' + s.mid);
+      if (!ok || seen.has(s.key)) { dropped++; continue; }
+      seen.add(s.key);
+      plan.push(s);
+    }
+    return { plan, dropped };
+  }
+
+  // 纯函数。面板「一键抓取」按钮的文字与「重新开始」是否显示
+  const SWEEP_TEXT = '一键抓取 TA 的受众';
+  function sweepButtonState(record) {
+    const m = resumePlan(record).plan.length;
+    return m ? { label: `续抓 TA 的受众（还剩 ${m} 个来源）`, showRestart: true } : { label: SWEEP_TEXT, showRestart: false };
+  }
 
   // 纯函数。parsed 是 parseProfilePath 的结果：uid 主页按 uid 匹配；昵称 / 个性域名主页按发起抓取时记下的路径匹配
   // （路径匹配只决定按钮文字，认人仍只认 resolveTargetUser 的解析结果）。只返回还有 pending 来源的记录。
   function findSweepRecord(records, parsed, pathname) {
     for (const rec of Object.values(records || {})) {
-      if (!sweepPending(rec).length) continue;
+      if (!resumePlan(rec).plan.length) continue;
       const hit = parsed && parsed.kind === 'uid'
         ? core.normalizeUid(rec.targetUid) === core.normalizeUid(parsed.value)
         : Array.isArray(rec.paths) && rec.paths.includes(pathname);
@@ -530,7 +570,16 @@
   function effectiveResume(target, opts) {
     const rec = opts && opts.resume;
     if (!rec || core.normalizeUid(target && target.uid) !== core.normalizeUid(rec.targetUid)) return null;
-    return sweepPending(rec).length ? rec : null;
+    return resumePlan(rec).plan.length ? rec : null;
+  }
+
+  // 面板点击时决定续不续抓。shown：按钮当时显示的记录（「重新开始」或普通文字时为 null → 不续抓、不发 get）。
+  // 不复用挂载时读到的旧记录：重读一次（看板里忽略了、或别的标签页已抓完的不能再续，spec X3），只用最新的；
+  // 读失败 / 超时 / 记录没了 → 不续抓，走原流程。
+  async function resolveSweepStart(myUid, parsed, pathname, shown) {
+    if (!shown) return { resume: null };
+    const reply = await sweepCallSafe('get', { myUid: core.normalizeUid(myUid) });
+    return { resume: reply ? findSweepRecord(reply.records, parsed, pathname) : null };
   }
 
   // 解析出目标之后的一键抓取流程。sink.set 写状态行，shouldStop 是「中断」，n 是已经过 resolveSweepN 的条数。
@@ -578,7 +627,9 @@
     // 续抓的帖子 mid 是上次扫描时已按 user.id === 目标 uid 过滤过的（A.6.8），且 effectiveResume 已核对过目标 uid。
     let plan;
     if (resume) {
-      plan = sweepPending(resume);
+      const rp = resumePlan(resume);
+      plan = rp.plan;
+      if (rp.dropped) WB.warn && WB.warn(`续抓记录有 ${rp.dropped} 个无效来源，已忽略`);
       const postsLeft = plan.filter((s) => s.kind === 'likers');
       const followsLeft = plan.some((s) => s.kind === 'follows');
       const est = likersMod.estimateSweep(resume.friendsCount, postsLeft);
@@ -1113,7 +1164,7 @@
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
     describeQueue, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
     whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry,
-    sweepCall, buildSweepRecord, sweepMarks, findSweepRecord };
+    sweepCall, buildSweepRecord, sweepMarks, findSweepRecord, sweepButtonState, resolveSweepStart };
   if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

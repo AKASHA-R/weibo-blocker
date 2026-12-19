@@ -745,3 +745,132 @@ test('续抓的帖子来源 title / subject 与普通流程同口径（同一条
   assert.strictEqual(rf.source, normal.calls[0].args.source);
   assert.deepStrictEqual(rf.task, normal.calls[0].args.task);
 });
+
+// ── 续抓 fix round 1：sweepCall 超时、续抓计划不信任记录形状、点击时重读记录、按钮文字 ──
+
+const activeTimeouts = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+
+test('sweepCall 永不返回：超时后只告警，照常抓取、审核、入队并写出正常的最终状态行', { timeout: 5000 }, async () => {
+  const ok = await runSweepR();
+  const hung = await runSweepR({ sweepCall: () => new Promise(() => {}), sweepCallTimeoutMs: 5 });
+  assert.deepStrictEqual(hung.msgs, ok.msgs);
+  assert.deepStrictEqual(hung.calls, ok.calls);
+  assert.strictEqual(hung.modal.length, 1);
+  assert.match(hung.last, /已加入队列 3 人/);
+  // begin、mark 各超时一次，各告警一次
+  assert.strictEqual(hung.warns.length, 2);
+  assert.ok(hung.warns.every((w) => /超时/.test(w.join(' '))), JSON.stringify(hung.warns));
+
+  // 续抓路径同样不被卡住
+  const hungR = await runSweepR({ sweepCall: () => new Promise(() => {}), sweepCallTimeoutMs: 5 }, { entry: true, sweepOpts: { resume: RESUME } });
+  assert.match(hungR.last, /已加入队列 2 人/);
+});
+
+test('sweepCall 先返回：超时计时器被清掉，不留悬挂的定时器', async () => {
+  const before = activeTimeouts();
+  const log = await runSweepR({ sweepCallTimeoutMs: 60000 });   // 没清掉的话会挂着 60 秒的定时器
+  assert.deepStrictEqual(log.ops, ['begin', 'mark']);
+  assert.strictEqual(activeTimeouts(), before);
+  // reject 先到也一样
+  const log2 = await runSweepR({ sweepCall: async () => { throw new Error('x'); }, sweepCallTimeoutMs: 60000 });
+  assert.strictEqual(log2.warns.length, 2);
+  assert.strictEqual(activeTimeouts(), before);
+});
+
+const BAD_SHAPES = {
+  ...RESUME, friendsCount: 50,
+  sources: [
+    { key: 'follows', kind: 'follows', status: 'pending', fails: 0 },
+    { key: 'follows', kind: 'follows', status: 'pending', fails: 0 },                       // 第二个关注
+    { key: 'likers:', kind: 'likers', status: 'pending', fails: 0 },                         // 没有 mid
+    { key: 'fans:42', kind: 'fans', mid: '42', status: 'pending', fails: 0 },                // 未知 kind
+    { key: 'likers:5x', kind: 'likers', mid: '5x', likes: 9, status: 'pending', fails: 0 },  // mid 非数字
+    { key: 'likers:9', kind: 'likers', mid: '8', likes: 9, status: 'pending', fails: 0 },    // key 与 mid 不符
+    { key: 'likers:6', kind: 'likers', mid: 6, likes: 9, status: 'pending', fails: 0 },      // mid 不是字符串
+    { key: 'follows', kind: 'likers', mid: '3', likes: 9, status: 'pending', fails: 0 },     // key 与 kind 不符
+    { key: 'likers:7', kind: 'likers', mid: '7', mblogid: null, likes: 30, status: 'pending', fails: 0 },
+    { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'B5001', likes: 1570, status: 'done', fails: 0 },
+  ],
+};
+
+test('续抓计划不信任记录形状：只留合法的关注（至多一个）与数字 mid 的帖子，确认框与预计人数按过滤后的算，丢弃只告警一次', async () => {
+  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: BAD_SHAPES } });
+  assert.deepStrictEqual(log.prompts, []);
+  assert.deepStrictEqual(log.paginate, ['8100000004']);
+  assert.deepStrictEqual(log.likers.map((l) => l.mid), ['7']);
+  assert.deepStrictEqual(log.confirms, ['上次没抓完：还剩关注、1 条帖子，预计最多约 80 人。继续抓取？']);
+  assert.deepStrictEqual(log.calls.map((c) => [c.args.task.kind, c.args.task.postId]), [['follows', null], ['likers', '7']]);
+  const dropWarns = log.warns.filter((w) => /续抓记录.*无效来源/.test(w.join(' ')));
+  assert.strictEqual(dropWarns.length, 1, JSON.stringify(log.warns));
+  assert.deepStrictEqual(log.marks, [[done('follows'), done('likers:7')]]);
+});
+
+test('续抓：mblogid 为空的帖子来源，task.postId 与入队标题用 mid（与普通流程 p.mblogid || p.mid 同口径）', async () => {
+  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: BAD_SHAPES } });
+  const p = log.calls.find((c) => c.args.task.kind === 'likers').args;
+  assert.strictEqual(p.task.postId, '7');
+  assert.strictEqual(p.source, 'UID 8100000004 的微博 7（mid 7）的点赞者');
+  // 普通流程同口径：扫描结果没有 mblogid 时也用 mid
+  const normal = await runSweepR({
+    scanRecentPosts: async () => { const picked = [{ mid: '7', mblogid: '', likes: 30, isTop: false }]; return { own: picked, picked, pages: 1, endReason: 'enough' }; },
+  });
+  const np = normal.calls.find((c) => c.args.task.kind === 'likers').args;
+  assert.deepStrictEqual([np.task.postId, np.source], [p.task.postId, p.source]);
+});
+
+test('续抓：过滤后一个合法来源都不剩 → 当作没有记录，走普通流程（问 N、扫描、begin）', async () => {
+  const allBad = { ...BAD_SHAPES, sources: BAD_SHAPES.sources.filter((s) => !(s.kind === 'follows' && s.key === 'follows') && s.mid !== '7') };
+  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: allBad } });
+  assert.strictEqual(log.prompts.length, 1);
+  assert.strictEqual(log.scan.length, 1);
+  assert.deepStrictEqual(log.ops, ['begin', 'mark']);
+  assert.match(log.confirms[0], /^@示例博主丙：/);
+  // 面板匹配同样认不出：只有无效 pending 来源的记录不算未完成
+  assert.strictEqual(ui.findSweepRecord({ 8100000004: allBad }, { kind: 'uid', value: '8100000004' }, '/u/8100000004'), null);
+});
+
+test('sweepButtonState：按过滤后的 pending 来源数出文字；无记录 / 全部无效 → 普通文字', () => {
+  assert.deepStrictEqual(ui.sweepButtonState(null), { label: '一键抓取 TA 的受众', showRestart: false });
+  assert.deepStrictEqual(ui.sweepButtonState(RESUME), { label: '续抓 TA 的受众（还剩 2 个来源）', showRestart: true });
+  assert.deepStrictEqual(ui.sweepButtonState(BAD_SHAPES), { label: '续抓 TA 的受众（还剩 2 个来源）', showRestart: true });
+  const allBad = { ...BAD_SHAPES, sources: BAD_SHAPES.sources.filter((s) => !(s.kind === 'follows' && s.key === 'follows') && s.mid !== '7') };
+  assert.deepStrictEqual(ui.sweepButtonState(allBad), { label: '一键抓取 TA 的受众', showRestart: false });
+});
+
+async function withSweepCall(sweepCall, fn, extra) {
+  const gets = [];
+  const warns = [];
+  const restore = ui._setDeps({
+    sweepCall: async (op, args) => { gets.push({ op, args }); return sweepCall(op, args); },
+    warn: (...a) => warns.push(a), sweepCallTimeoutMs: 5, ...extra,
+  });
+  try { return { result: await fn(), gets, warns }; } finally { restore(); }
+}
+
+test('resolveSweepStart：点「续抓」时重读记录，只用最新的；记录没了 / 读失败 / 点「重新开始」都不续抓', async () => {
+  const parsed = { kind: 'uid', value: '8100000004' };
+  const path = '/u/8100000004';
+  const stale = { ...RESUME };
+  const fresh = { ...RESUME, updatedAt: 99 };
+  // 新记录在：用新记录，不用按钮挂着的旧对象
+  const a = await withSweepCall(async () => ({ records: { 8100000004: fresh } }), () => ui.resolveSweepStart('100', parsed, path, stale));
+  assert.strictEqual(a.result.resume, fresh);
+  assert.deepStrictEqual(a.gets, [{ op: 'get', args: { myUid: '100' } }]);
+  // 记录已被忽略 / 在别的标签页抓完：不续抓
+  const b = await withSweepCall(async () => ({ records: {} }), () => ui.resolveSweepStart('100', parsed, path, stale));
+  assert.strictEqual(b.result.resume, null);
+  // 新记录的来源已全部完成：不续抓
+  const allDone = { ...RESUME, sources: RESUME.sources.map((s) => ({ ...s, status: s.status === 'pending' ? 'done' : s.status })) };
+  const b2 = await withSweepCall(async () => ({ records: { 8100000004: allDone } }), () => ui.resolveSweepStart('100', parsed, path, stale));
+  assert.strictEqual(b2.result.resume, null);
+  // get 失败 / 超时：不续抓，只告警
+  const c = await withSweepCall(async () => { throw new Error('后台不可达'); }, () => ui.resolveSweepStart('100', parsed, path, stale));
+  assert.strictEqual(c.result.resume, null);
+  assert.strictEqual(c.warns.length, 1);
+  const c2 = await withSweepCall(() => new Promise(() => {}), () => ui.resolveSweepStart('100', parsed, path, stale));
+  assert.strictEqual(c2.result.resume, null);
+  // 「重新开始」/ 按钮没显示续抓：不发 get
+  const d = await withSweepCall(async () => ({ records: { 8100000004: fresh } }), () => ui.resolveSweepStart('100', parsed, path, null));
+  assert.strictEqual(d.result.resume, null);
+  assert.deepStrictEqual(d.gets, []);
+});
