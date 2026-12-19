@@ -3,69 +3,143 @@
   const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
   const N = core.normalizeUid;
 
-  // 单个拉黑：返回 'ok' | 'already' | 'ratelimited' | 'fail'（判据来自 docs/observations.md A.5）
+  // 单个拉黑：返回 'ok' | 'already' | 'ratelimited' | 'fail'
+  // 判据：docs/observations.md A.6.5 实测——新拉黑与重复拉黑都是 ok:1，重复拉黑带 is_new:false。
   async function blockUid(uid, deps = {}) {
     const post = deps.weiboPost || core.weiboPost;
     let data;
     try {
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
     } catch (e) {
-      // weiboPost 对 HTML 回退会抛错；HTML 回退常见于风控/未登录
+      // 保守：weiboPost 抛任何错（HTTP 418 限流、HTML 回退＝风控/未登录、网络错误）一律按限流处理，
+      // 交给 throttle 冷却重试，而不是当成该用户"拉黑失败"。
       return 'ratelimited';
     }
-    if (data && data.ok === 1) return 'ok';
-    // A.5（filterUser 本身）未采样，已知/风控/失败的判据仍是未经验证的启发式猜测。
-    // message 字段名不是 A.5 实测得来的——是从同站 A.2/A.4 的兄弟接口错误响应（如
-    // {"ok":0,"message":"..."}）推断沿用；msg/error 保留作兜底，以防 filterUser 实际用别的字段名。
+    if (data && data.ok === 1) return data.is_new === false ? 'already' : 'ok';
+    // ok 非 1 的情况 A.6.5 未采样到，下面的文本判据仍是启发式兜底。
+    // message 字段名从同站 A.2/A.4 的兄弟接口错误响应推断沿用；msg/error 作兜底。
     const msg = String((data && (data.message || data.msg || data.error)) || '');
     if (/已|already|重复/i.test(msg)) return 'already';
     if (/频繁|限制|验证|risk|abnormal/i.test(msg)) return 'ratelimited';
     return 'fail';
   }
 
-  // 兜底常量：A.5 未实测采样，ratelimited 正则可能识别不出真实风控——连续失败达到这个次数
-  // 也一律视同风控退避，避免"判据不准+固定间隔硬打"的组合风险。
+  // 兜底常量：ok 非 1 的判据未经实测，ratelimited 正则可能识别不出真实风控——按完成顺序连续失败
+  // 达到这个次数也一律视同风控退避，避免"判据不准+并发硬打"的组合风险。
   const CONSECUTIVE_FAIL_ABORT = 3;
 
+  function makeRateLimitedError(msg) {
+    const RL = core.RateLimitedError;
+    const err = typeof RL === 'function' ? new RL(msg) : new Error(msg);
+    if (err.code !== 'RATE_LIMITED') err.code = 'RATE_LIMITED';   // throttle 只认 err.code
+    return err;
+  }
+
+  // core.createThrottle / SPEED_PRESETS 运行时查找（浏览器里 core 就是 window.WB）。
+  function resolvePacing(opts) {
+    const presets = core.SPEED_PRESETS;
+    let pacing;
+    if (presets) pacing = presets[opts.speed || 'normal'] || presets.normal;
+    // 预设缺失时退回最保守的串行 + 旧 BLOCK_MS 间隔
+    if (!pacing) pacing = { concurrency: 1, minIntervalMs: core.RATE.BLOCK_MS };
+    const out = { concurrency: pacing.concurrency, minIntervalMs: pacing.minIntervalMs };
+    if (opts.blockMs != null) out.minIntervalMs = opts.blockMs;   // 兼容旧调用：blockMs 覆盖间隔
+    return out;
+  }
+
+  const SKIPPED_RUN = Symbol('not-sent');
+
   async function blockWithWhitelist(ids, whitelist, opts = {}) {
+    if (!(whitelist instanceof Set)) throw new Error('blockWithWhitelist 需要一个有效的 whitelist Set，不能为空');
+    const wl = whitelist;
     const blockOne = opts.blockOne || ((u) => blockUid(u, opts));
     const shouldStop = opts.shouldStop || (() => false);
     const onProgress = opts.onProgress || (() => {});
-    const sleep = opts.sleep || core.sleep;
-    const blockMs = opts.blockMs != null ? opts.blockMs : core.RATE.BLOCK_MS;
     const consecutiveFailAbort = opts.consecutiveFailAbort != null ? opts.consecutiveFailAbort : CONSECUTIVE_FAIL_ABORT;
-    if (!(whitelist instanceof Set)) throw new Error('blockWithWhitelist 需要一个有效的 whitelist Set，不能为空');
-    const wl = whitelist;
+    const log = core.log || console.log;
+    const warn = core.warn || console.warn;
 
-    let success = 0, skipped = 0, fail = 0, aborted = false, consecutiveFail = 0;
-    const failedIds = [];
     const total = ids.length;
+    const list = ids.map(N);
+    // 每个 id 的最终状态：'skipped' | 'ok' | 'already' | 'fail' | undefined（= remaining：未发出 / 被限流放弃 / 被中断）
+    const status = new Array(total);
+    let success = 0, already = 0, skipped = 0, fail = 0, done = 0, consecutiveFail = 0;
+    let abortReason = null;
+    const abort = (reason) => { if (abortReason === null) abortReason = reason; };
+    const progress = () => onProgress(++done, total, success, skipped, fail);
 
+    // 白名单（含自己）直接跳过，不发请求
+    const todo = [];
     for (let i = 0; i < total; i++) {
-      if (shouldStop()) { aborted = true; break; }
-      const id = N(ids[i]);
-      if (wl.has(id)) {
-        skipped++;
-        (core.log || console.log)('跳过（已关注）：', id);
-        onProgress(i + 1, total, success, skipped, fail);
-        continue;
+      if (wl.has(list[i])) {
+        status[i] = 'skipped'; skipped++;
+        log('跳过（白名单）：', list[i]);
+        progress();
+      } else {
+        todo.push(i);
       }
-      const status = await blockOne(id);
-      if (status === 'ok' || status === 'already') { success++; consecutiveFail = 0; }
-      else if (status === 'ratelimited') { aborted = true; (core.warn || console.warn)('命中风控，退避停机于', id); onProgress(i + 1, total, success, skipped, fail); break; }
-      else {
-        fail++; failedIds.push(id); consecutiveFail++;
-        if (consecutiveFail >= consecutiveFailAbort) {
-          aborted = true;
-          (core.warn || console.warn)(`连续失败达到${consecutiveFailAbort}次，判据可能未识别出风控，主动退避停机于`, id);
-          onProgress(i + 1, total, success, skipped, fail);
-          break;
-        }
-      }
-      onProgress(i + 1, total, success, skipped, fail);
-      if (i < total - 1) await sleep(blockMs);
     }
-    return { success, skipped, fail, failedIds, aborted };
+
+    if (todo.length) {
+      const stopAll = () => abortReason !== null || shouldStop();
+      let throttle = opts.throttle;
+      if (!throttle) {
+        if (typeof core.createThrottle !== 'function') throw new Error('core.createThrottle 不可用，无法限速拉黑');
+        const tOpts = { ...resolvePacing(opts), shouldStop: stopAll };
+        if (opts.onCooldown) tOpts.onCooldown = opts.onCooldown;
+        if (opts.sleep) tOpts.sleep = opts.sleep;
+        if (opts.now) tOpts.now = opts.now;
+        throttle = core.createThrottle(tOpts);
+      }
+
+      const runOne = async (i) => {
+        const id = list[i];
+        let st;
+        try {
+          st = await throttle.run(async () => {
+            // 每次真正发请求前再检查：已中止（fails/ratelimited/stopped）就不发新请求
+            if (abortReason !== null) return SKIPPED_RUN;
+            if (shouldStop()) { abort('stopped'); return SKIPPED_RUN; }
+            const s = await blockOne(id);
+            if (s === 'ratelimited') throw makeRateLimitedError(`拉黑 ${id} 命中风控/限流`);
+            return s;
+          });
+        } catch (e) {
+          if (e && e.code === 'RATE_LIMITED') {
+            warn('限流冷却重试仍失败，退避停机于', id);
+            abort('ratelimited');
+            return;
+          }
+          if (e && e.code === 'STOPPED') { abort('stopped'); return; }
+          warn('拉黑出现意外错误，计为失败：', id, e);
+          st = 'fail';
+        }
+        if (st === SKIPPED_RUN) return;
+        if (st === 'ok' || st === 'already') {
+          status[i] = st; success++; consecutiveFail = 0;
+          if (st === 'already') already++;
+        } else {
+          status[i] = 'fail'; fail++; consecutiveFail++;
+          if (consecutiveFail >= consecutiveFailAbort && abortReason === null) {
+            warn(`连续失败达到${consecutiveFailAbort}次，判据可能未识别出风控，主动退避停机于`, id);
+            abort('fails');
+          }
+        }
+        progress();
+      };
+
+      await Promise.all(todo.map(runOne));
+    }
+
+    const pick = (pred) => list.filter((_, i) => pred(status[i]));
+    return {
+      success, already, skipped, fail,
+      failedIds: pick((s) => s === 'fail'),
+      blockedIds: pick((s) => s === 'ok' || s === 'already'),
+      aborted: abortReason !== null,
+      abortReason,
+      remaining: pick((s) => s === undefined),
+    };
   }
 
   const api = { blockUid, blockWithWhitelist };
