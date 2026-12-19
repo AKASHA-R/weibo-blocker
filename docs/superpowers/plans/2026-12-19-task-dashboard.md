@@ -149,7 +149,7 @@ test('wb-open-dashboard 只接受本扩展的微博页面', async () => {});
 
 - [ ] **Step 2: 跑测试，确认新增的失败、原有的通过**
 
-- [ ] **Step 3: 实现**——`queue.js` 只加回调，不改任何既有分支的判断；`background.js` 在 chrome 接线处 `const tasklog = Q.createTaskLog({ store, warn: (...a) => console.warn(...a) })`，`createQueueService({ ..., onCommit: (evt) => tasklog.onQueueCommit(evt) })`。
+- [ ] **Step 3: 实现**——`queue.js` 只加回调，不改任何既有分支的判断；`background.js` 在 chrome 接线处 `const tasklog = Q.createTaskLog({ store, warn: (...a) => console.warn(...a) })`，`createQueueService({ ..., onCommit: (evt) => tasklog.onQueueCommit(evt) })`。后台 `store` 包装补上 `remove: (k) => chrome.storage.local.remove(k)`（tasklog 移除任务时删人员键用；没有它只会留下孤立键并告警）。`removeTask` 把完整队列状态交给 `tasklog.removeTask`（它同时看 `items` 与 `failed`）。
 
 - [ ] **Step 4: 全量测试通过**
 
@@ -242,7 +242,7 @@ test('未知暂停原因用「已暂停」', () => {});
 - 读当前账号的 `wb_queue_${uid}`、`wb_tasks_${uid}` 与其中每个任务的 `wb_task_${uid}_${id}`；`chrome.storage.onChanged` 中键名以这三种前缀之一开头时，200 ms 防抖后重读重绘；另每 30 秒重绘一次。
 - 顶栏：品牌名「拉黑任务看板」、状态药丸（运行中 / 已暂停 / 空闲）、`剩 {remaining} · 今天已拉 {todayBlocked}` + 运行中时 ` · 预计 {etaText}`；暂停时第二行显示 `pauseText`；`untracked > 0` 时另显示一行「队列中有 {untracked} 人不属于任何任务（看板上线前入队）」；按钮：运行中「暂停」，暂停中「继续」，失败列表非空时「失败的重新入队（全部 N 人）」。按钮点击后禁用直到下次重绘，不做乐观更新；点「继续」后顶栏提示「需要至少开着一个微博页面，约 10 秒内开始」。
 - 左列表：每行 名字（`title`）、状态药丸（`stateText`，颜色：running 绿、waiting 灰、paused 琥珀、failed 红、unverified 琥珀、cleared 灰、done 蓝）、`kindLabel · 已拉 {blocked} / 可拉 {reachable}`、进度条（蓝段 = blocked/reachable，红段 = failed/reachable）。默认选中第一行。
-- 右详情：标题、`createdAt` 入队时间；`wallText` 非空时琥珀提示条；四格数字 已拉黑 / 待拉 / 跳过（我关注的）/ 失败，若 `cleared`、`dup`、`unverified` 非零则在下方补一行小字；筛选标签用 `filterCounts`（数为 0 的标签不显示，`全部` 始终显示）；人员名单 `personRows(people, queueItemUids, summary.activeHeadUid, filter)`，`people` 取存储值的 `.people`；人员表 昵称（空则显示 UID）/ UID / 状态药丸 / 时间（今天显示 `HH:mm`，否则 `MM-DD HH:mm`），超过 200 行分页，每页 200。`pending === 0` 时显示「移除这个任务的记录」，`confirm()` 后发 `removeTask`，回复 `removed:false` 时显示 `reason`。
+- 右详情：标题、`createdAt` 入队时间；`wallText` 非空时琥珀提示条；四格数字 已拉黑 / 待拉 / 跳过（我关注的）/ 失败，若 `cleared`、`dup`、`unverified` 非零则在下方补一行小字；筛选标签用 `filterCounts`（数为 0 的标签不显示，`全部` 始终显示）；人员名单 `personRows(people, queueItemUids, summary.activeHeadUid, filter)`，`people` 取存储值的 `.people`；人员表 昵称（空则显示 UID）/ UID / 状态药丸 / 时间（今天显示 `HH:mm`，否则 `MM-DD HH:mm`），超过 200 行分页，每页 200。`pending === 0 && failed === 0` 时显示「移除这个任务的记录」，`confirm()` 后发 `removeTask`，回复 `removed:false` 时显示 `reason`。
 - 空状态：没有任何任务时，左右合并显示「在微博个人主页或微博操作栏把名单加入队列后，这里会出现任务」。
 - 存储读取失败或无账号时显示一行说明，不抛错。
 - 不用 emoji 做图标；状态靠药丸文字区分。
