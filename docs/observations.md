@@ -95,3 +95,57 @@
 - 成功响应（**沿用历史假设，未经本次重新采样验证**）：`data.ok === 1`
 - **已拉黑响应 / 认证失败响应 / 风控响应：未采样**——`blocker.js` 里对这三种情况的判据（`already`/`ratelimited`）目前只能用基于消息文本的启发式正则猜测（如 `/已|already|重复/i`、`/频繁|限制|验证|risk|abnormal/i`），**这些正则未经真实样本验证**。
 - **已知风险（记入 Task 13 对抗性自审 §8 静默失败审查）**：若真实的"已拉黑"或"限流"响应文案不匹配这些猜测的正则，会被归类为 `fail` 而不是 `already`/`ratelimited`——这是偏保守的失败模式（不会把失败误判成功），但会导致"成功数"被低估、或风控发生时没有被正确识别为需要退避（继续按正常间隔发下一个请求，而不是提前停止）。**Task 13 审查应重点检查**：`blockWithWhitelist` 在连续多次 `fail` 时是否应该也触发退避（而不是只在明确识别出 `ratelimited` 时才停），作为对"响应判据本身可能不准"的兜底。
+
+## A.6 2026-12-18 真机复测（Claude-in-Chrome 已能直连 weibo.com，用户登录态）
+
+> 本节由 Claude-in-Chrome 在用户已登录的 Chrome 里直接执行只读探测得到（7 月时这条路走不通，12-18 已恢复）。线上主 bundle 已更新为 `index-DjHfz9i3.js`，但下列相关代码段与 7 月的 `index-B5WoL3JW.js` 逐字一致：路由表、官方关注页 `fetchFollow`、`profile/info` 参数、`likeShow` 参数、`statuses/show` 用法。
+
+### A.6.1 目标 UID：`/n/昵称` 与个性域名主页（"纯汉字用户名识别不出来"的根因）
+
+- 前端路由表（bundle 实测）有三种个人主页：`u/:id`、`n/:name`、`/:custom`（另有 `/p/:custom` 重定向到 customProfile）。官方 Profile 组件统一用 `GET /ajax/profile/info?uid=&screen_name=&custom=&scene=profile` 解析用户。
+- 测试对象 `https://weibo.com/n/示例博主甲`（用户指定的测试账号）：插件 `extractTargetUid()` 四级查找**全部为 null**——URL 正则只认 `/u/数字`；`$CONFIG.oid`/`page_id` 为 undefined（同 A.1）；内联脚本无 `"oid"`；`[data-uid]` 元素 0 个。结果：面板根本不挂载（`#wb-blocker-panel` 不存在，`data-wb-bridge-ran` 存在 = 插件已安装在跑）。
+- 根因与"是不是汉字"无关：任何经 @提及/昵称链接进入的 `/n/xxx` 主页、个性域名主页都会失败；纯汉字昵称只是用户最常遇到的那一类。
+- 解析接口实测：`GET /ajax/profile/info?screen_name=示例博主甲` → `HTTP 200 {ok:1, data:{user:{id:8100000002(number), idstr, screen_name, friends_count:137, following:false, ...}}}`。异常账号时前端读 `resp.user`（`resp.abnormal` 为真），正常读 `resp.data.user`。
+
+### A.6.2 关注列表：平台墙之外还有"最后一页漏出"（"200 个关注只抓到一部分"的根因）
+
+`GET /ajax/friendships/friends?uid=X&count=20&page=N`，逐页走到 15~40 页、遇空页不停，记录 `页:条数/新增`：
+
+| 账号 | friends_count | total_number | 插件现行逻辑能拿到 | 完整扫描能拿到 | 有数据的页 |
+|---|---|---|---|---|---|
+| 示例博主甲 | 137 | 137 | 127 | 127 | 1–7（每页 14–20 条，非整 20） |
+| 示例博主庚 | 175 | 163 | 159 | 159 | 1–9 |
+| 示例博主丁 | 256 | 256 | **172** | **188** | 1–10，**13** |
+| 示例博主辛 | 228 | 225 | **198** | **203** | 1–10，**12** |
+| 示例博主戊 | 212 | 199 | 196 | 196 | 1–10 |
+| 534 号（8100000008） | 534 | 485 | **199** | **202** | 1–10，**25** |
+
+结论：
+1. **第 11 页到倒数第二页恒为空，但最后一页 `ceil(total_number/20)` 会漏出数据**（13=⌈256/20⌉，12=⌈225/20⌉，25=⌈485/20⌉，三例全中；示例博主丁两次复测结果一致）。插件 `paginate()` 遇到第一个空页就判 `exhausted` 停止，所以系统性漏掉这一页。走到第 40 页也不会再多出任何人。
+2. **每页条数常常不足 20**（示例博主甲 137 人只拿到 127）——服务端按页过滤掉了部分账号，官方前端对 total>200 的提示文案是「因平台策略限制、触发博主自保护策略，部分账号暂不展示」。这部分任何客户端都拿不到，官方页面也看不到。
+3. **`count` 被服务端强制压到 20**：`count=50/100/200` 每页仍只返回 20 条、总数不变。不能靠加大每页条数来减少请求。
+4. `next_cursor` 在前 10 页为 `20,40,…,200`，第 10 页之后为 0；官方前端以 `next_cursor===0` 判结束（故官方页面同样看不到最后一页漏出的人）。
+5. 移动端 `m.weibo.cn/api/container/getIndex?containerid=231051_-_followers_-_{uid}&page=N`（已登录）同样在第 10 页后返回 `{ok:0,msg:"这里还没有内容"}`，且**没有**最后一页漏出——绕墙此路不通。
+
+### A.6.3 点赞者
+
+- 391 赞、315 赞两条帖子：第 1–10 页各 20 条，第 11–30 页全空，**硬墙 200，没有最后一页漏出**。
+- **`resp.data[].user.screen_name` 存在**（user 字段：`id,idstr,class,screen_name,name,province,city,location,description,url,profile_image_url,…`）——A.3 附注里"未经实测"的显示名问题已确认，可以给点赞拉黑审核名单加 label。
+- **`GET /ajax/statuses/show?id={mblogid}`** 直接返回整条微博：`{ok:1, idstr:数字mid, attitudes_count, user:{idstr}}`，实测 `idstr` 与 mymblog 里同一条的 `id` 一致。插件现行 `resolveNumericMid` 只查博主 `mymblog` **第 1 页**，帖子不在最新一页就解析失败——用 `statuses/show` 替换后与帖子位置无关、且只需一次请求。
+
+### A.6.4 限流：HTTP 418
+
+- 约 5 分钟内连续约 300+ 次 GET（单线程，请求间隔 200–250 ms，单次延迟 350–560 ms）后，**所有 `/ajax/*` GET 返回 `HTTP 418`、空 body**（`likeShow`、`statuses/show` 均如此）。这是平台反爬限流信号。
+- 现行 `weiboGet` 把 418 当普通 HTTP 错误抛出 → `paginate()` 抛错 → **已抓到的前面几页数据整批丢弃**，UI 只显示 `❌ 接口返回 HTTP 418`。
+- **冷却时间实测**：限流开始后第 60 s、120 s 仍为 418，第 182 s 恢复 200。即撞一次限流约停 2–3 分钟。
+
+### A.6.5 拉黑接口 filterUser 真实采样（补齐 A.5）
+
+测试对象为用户指定可拉黑的测试账号「示例博主甲」（uid 8100000002），请求格式与 `blocker.js` 完全一致（form-urlencoded，`uid,status=1,interact=1,follow=1`，`X-XSRF-TOKEN`/`X-Requested-With`/`client-version: 3.0.0`）。
+
+- 首次拉黑：`HTTP 200`，355 ms；之后 `profile/info` 的 `data.block` 从 undefined 变 `true`，`data.blockText` = 「你已将对方拉黑，无法查看其主页内容」。（首次响应原文被浏览器工具的隐私过滤拦截，未能留存结构；成功判据以 `block` 翻转为准。）
+- 对已拉黑对象再次调用：`HTTP 200`，`{ok:1, is_new:false, is_delete:false, result:"<4字符>", card:{card_type:8, title_sub:"示例博主甲", desc1:"微博 互动 关注 ", desc2:"永久屏蔽", scheme, pic, itemid}}`。
+  → **"已拉黑"不是错误，是 `ok:1` + `is_new:false`**；现行正则 `/已|already|重复/` 判 `already` 的分支对它不起作用（但 `ok===1` 已先返回 `'ok'`，结果正确，只是无法区分新拉黑与重复）。
+- **吞吐**：4 并发、零间隔，对同一已拉黑账号连发 60 次，5.4 s 全部 `200/ok:1`，无 418（≈11 次/秒）。现行代码串行 + `BLOCK_MS=1500` ≈ 0.5 次/秒。
+  ⚠️ 局限：同一 uid 的幂等重复可能走服务端轻路径；对大量**不同**新 uid 拉黑是否另有频控（如"操作频繁"文案、日上限）未测，不能外推为安全上限。
+- 测试结束时该账号**保持拉黑状态**（未解除）。
