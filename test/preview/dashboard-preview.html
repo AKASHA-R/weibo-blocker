@@ -111,7 +111,7 @@
       // 1) 进行中（队头属于它），超过 200 人需要分页，带平台墙提示；含空昵称与 HTML 特殊字符昵称
       {
         const id = RUN_TASK;
-        const title = '@示例博主丁 的关注';
+        const title = '@示例博主癸 的关注';
         const p = {};
         const queued = addPeople(p, 96, 'queued', (i) => today(9, 0) - i * 1000);
         enq(p, queued, title); own(id, queued);   // 队头放第一个（运行中显示「处理中」）
@@ -124,7 +124,7 @@
         own(id, f); fail(p, f, title);
         // 特殊昵称：放在最近，第一页就能看到（内联脚本里不能直接写闭合 script 标签，拆开拼）
         addPeople(p, 3, 'done', (i) => today(15, 0) + i, (i) => ['', '<script>alert("xss")<' + '/script>', 'Tom & "Jerry" <b>粗体</b> \' 引号'][i]);
-        tasks.push({ id, kind: 'follows', title, targetUid: '2000000001', targetName: '示例博主丁', postId: null,
+        tasks.push({ id, kind: 'follows', title, targetUid: '2000000001', targetName: '示例博主癸', postId: null,
           totalCount: 2840, fetchedCount: 232, excludedWhitelist: 4, excludedBlocked: 0,
           createdAt: daysAgo(1, 14, 2), updatedAt: now - 1000 });
         peopleByTask[id] = p;
@@ -132,12 +132,12 @@
       // 2) 点赞类，排队中，带平台墙；含 2 个「已在其他任务」
       {
         const id = 'likers:Qrs2DefGh';
-        const title = '@示例博主戊 的一条微博';
+        const title = '@示例博主己 的一条微博';
         const p = {};
         const queued = addPeople(p, 40, 'queued', (i) => today(12, 0) - i * 1000);
         enq(p, queued, title); own(id, queued);
         addPeople(p, 2, 'dup', () => today(12, 0));
-        tasks.push({ id, kind: 'likers', title, targetUid: '2000000002', targetName: '示例博主戊', postId: 'Qrs2DefGh',
+        tasks.push({ id, kind: 'likers', title, targetUid: '2000000002', targetName: '示例博主己', postId: 'Qrs2DefGh',
           totalCount: 391, fetchedCount: 200, excludedWhitelist: 1, excludedBlocked: 3,
           createdAt: today(12, 0), updatedAt: today(12, 0) });
         peopleByTask[id] = p;
@@ -150,7 +150,7 @@
         addPeople(p, 3, 'already', () => daysAgo(2, 19, 0));
         addPeople(p, 1, 'skipped', () => daysAgo(2, 19, 0));
         addPeople(p, 1, 'gone', () => daysAgo(2, 19, 30));
-        tasks.push({ id, kind: 'follows', title: '@示例博主乙 的关注', targetUid: '2000000003', targetName: '示例博主乙', postId: null,
+        tasks.push({ id, kind: 'follows', title: '@示例很长的长昵称们 的关注', targetUid: '2000000003', targetName: '示例很长的长昵称们', postId: null,
           totalCount: 192, fetchedCount: 192, excludedWhitelist: 0, excludedBlocked: 0,
           createdAt: daysAgo(3, 9, 0), updatedAt: daysAgo(2, 20, 0) });
         peopleByTask[id] = p;
@@ -175,7 +175,7 @@
         addPeople(p, 12, 'done', (i) => daysAgo(1, 9, 0) - i * 60000);
         const q = addPeople(p, 2, 'queued', () => daysAgo(1, 9, 5));
         own(id, q);
-        tasks.push({ id, kind: 'follows', title: '@示例博主辛 的关注', targetUid: '2000000005', targetName: '示例博主辛', postId: null,
+        tasks.push({ id, kind: 'follows', title: '@示例博主壬 的关注', targetUid: '2000000005', targetName: '示例博主壬', postId: null,
           totalCount: 14, fetchedCount: 14, excludedWhitelist: 0, excludedBlocked: 0,
           createdAt: daysAgo(1, 8, 0), updatedAt: daysAgo(1, 9, 5) });
         peopleByTask[id] = p;

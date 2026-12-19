@@ -45,7 +45,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 - `docs/adversarial-review.md` —— §8 四轴对抗性审查发现表（接口漂移/误伤/跑飞/静默失败），含已知未修复风险的完整说明。
 - `docs/superpowers/plans/2026-07-18-weibo-blocker-overhaul.md` —— 13 任务大改造的原始实现计划（历史记录，不是活文档，不必跟着后续改动同步更新）。
 - `docs/superpowers/plans/2026-07-20-block-review-confirmation.md` —— 拉黑前人工审核确认功能的实现计划，含 Task 4/5/6 的真机手动验收清单（历史记录，同上，不必同步更新）。
-- `docs/superpowers/specs/2026-12-19-task-dashboard-design.md` —— 拉黑任务看板设计（§10 / §10.1 构建者核查与对抗审查后的决定优先于前文）。
+- `docs/superpowers/specs/2026-12-19-task-dashboard-design.md` —— 拉黑任务看板设计（§10 / §10.1 构建者核查与对抗审查后的决定优先于前文）（进度口径已被 v2 spec §5.1 取代）。
 - `docs/superpowers/plans/2026-12-19-task-dashboard.md` —— 看板的实现计划（tasklog / 后台接线 / dashview / 页面与入口），Task 5 为真机验收。
 - `docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md` —— 看板改版（粒子黑洞主视觉）、队列小条进度环、单个任务补拉、一键抓取续抓的设计（§5.1 为现行进度口径；§9 实施期间的裁定优先于前文）。
 - `docs/superpowers/plans/2026-12-19-dashboard-v2-and-resume.md` —— 上面这次改版的实现计划，Task 12 为真机验收。
