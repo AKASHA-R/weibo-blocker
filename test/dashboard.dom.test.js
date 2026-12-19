@@ -427,11 +427,15 @@ test('看板 DOM 顶栏常驻：运行 → 待自动重试 → 已停止自动�
 });
 
 test('看板 DOM 顶栏常驻：渲染 10 次后点一次继续，只发一条消息（监听器不重复挂）', async () => {
-  const d = loadDashboard(storeWith({ status: 'paused', pause: { code: 'user', at: Date.now() } }), () => ({}));
+  const d = loadDashboard(storeWith({ status: 'paused', pause: { code: 'user', at: Date.now() }, failed: [{ uid: '1', label: 'a' }] }), () => ({}));
   await settle();
   const resume = fk(d.app, 'op:resume');
   for (let k = 0; k < 10; k++) await setQueue(d, { counts: { done: k, already: 0, failed: 1, skipped: 0, gone: 0 } });
   same(fk(d.app, 'op:resume'), resume, '10 次渲染后继续按钮仍是同一个节点');
+  // 在途禁用会把重复监听的多次触发挡成一条消息，所以另外直接数假 DOM 上挂的监听
+  for (const key of ['op:resume', 'op:requeue']) {
+    assert.strictEqual((fk(d.app, key).listeners.click || []).length, 1, `${key} 只应挂一个点击监听`);
+  }
   resume.click();
   await settle();
   assert.deepStrictEqual(d.sent, [{ type: 'wb-dash', op: 'resume', myUid: ME }]);
@@ -479,4 +483,76 @@ test('看板 DOM：待自动重试时补拉出「到点自动重试」提示 →
   fk(d.app, 'op:hold').click();
   await settle();
   assert.ok(notes(d.app).join('\n').includes('操作失败：写入失败'), '出错提示不应被暂停清掉');
+});
+
+// ── M1：换账号先 stage.reset() 再喂新账号的真实模型；舞台事件排除未来时间 ──
+function stageRecorder() {
+  const log = [];
+  const createStage = () => ({
+    update: (m) => log.push(['update', JSON.parse(JSON.stringify(m))]),
+    resize: () => log.push(['resize']),
+    reset: () => log.push(['reset']),
+    destroy: () => log.push(['destroy']),
+    vortex: () => ({ x: 0, y: 0 }),
+  });
+  return { log, createStage };
+}
+
+const OTHER = '8';
+const TASK8 = 'follows:77';
+function twoAccounts() {
+  const s = storeWith({ status: 'running', pause: null });
+  const now = Date.now();
+  s[`wb_queue_${OTHER}`] = { ...s[QK], items: [{ uid: '50', label: 'x', source: '@U 的关注', addedAt: now }], status: 'paused',
+    pause: { code: 'user', at: now }, batch: { total: 1 } };
+  s[`wb_tasks_${OTHER}`] = {
+    tasks: [{ id: TASK8, kind: 'follows', title: '@U 的关注', targetUid: '77', targetName: 'U', postId: null,
+      totalCount: 1, fetchedCount: 1, excludedWhitelist: 0, excludedBlocked: 0, createdAt: now - 1000, updatedAt: now }],
+    owner: { 50: TASK8 },
+  };
+  s[`wb_task_${OTHER}_${TASK8}`] = { people: { 50: { label: 'x', status: 'queued', at: now - 100 }, 51: { label: 'y', status: 'done', at: now - 50 } } };
+  return s;
+}
+
+test('看板 DOM 换账号：先 stage.reset()，之后第一次 update 就是新账号的任务，中间没有占位模型；顶栏按钮发新账号的 myUid', async () => {
+  const st = stageRecorder();
+  const d = loadDashboard(twoAccounts(), () => ({}), { createStage: st.createStage });
+  await settle();
+  const firstUpdates = st.log.filter((e) => e[0] === 'update');
+  assert.ok(firstUpdates.length >= 1);
+  assert.deepStrictEqual(firstUpdates[0][1].rows.map((r) => r.id), [TASK]);
+  st.log.length = 0;
+
+  const sel = d.app.querySelector('.acct-select');
+  assert.ok(sel, '两个账号时应有账号下拉框');
+  sel.value = OTHER;
+  for (const fn of sel.listeners.change) fn({ type: 'change', target: sel });
+  await settle();
+  const iReset = st.log.findIndex((e) => e[0] === 'reset');
+  const iUpdate = st.log.findIndex((e) => e[0] === 'update');
+  assert.ok(iReset >= 0, `换账号应调 reset：${JSON.stringify(st.log.map((e) => e[0]))}`);
+  assert.ok(iUpdate > iReset, `reset 应在下一次 update 之前：${JSON.stringify(st.log.map((e) => e[0]))}`);
+  for (const [kind, m] of st.log) {
+    if (kind !== 'update') continue;
+    assert.deepStrictEqual(m.rows.map((r) => r.id), [TASK8], '换账号后每次 update 都应是新账号的真实任务');
+  }
+  // 顶栏按钮跟着选中的账号发
+  assert.deepStrictEqual(visibleOps(d.app), ['op:resume']);
+  fk(d.app, 'op:resume').click();
+  await settle();
+  assert.deepStrictEqual(d.sent, [{ type: 'wb-dash', op: 'resume', myUid: OTHER }]);
+});
+
+test('看板 DOM 舞台事件：未来时间的记录不交给 stage.update，过去的照常交', async () => {
+  const st = stageRecorder();
+  const s = storeWith({ status: 'running', pause: null });
+  s[`wb_task_${ME}_${TASK}`].people[4] = { label: 'future', status: 'done', at: Date.now() + 3600000 };
+  s[`wb_tasks_${ME}`].owner[4] = TASK;
+  loadDashboard(s, () => ({}), { createStage: st.createStage });
+  await settle();
+  const ups = st.log.filter((e) => e[0] === 'update');
+  assert.ok(ups.length >= 1);
+  const uids = ups[ups.length - 1][1].events.map((e) => e.uid);
+  assert.ok(uids.includes('2'), `过去的 done 应在：${uids}`);
+  assert.ok(!uids.includes('4'), `未来时间的不应在：${uids}`);
 });
