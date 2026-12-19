@@ -1,5 +1,7 @@
 /* 拉黑任务看板。视觉照用户选定的 B 版示意图（.superpowers/brainstorm/89623-1797658179/content/layout.html 的 #vb），
-   配色变量照抄该文件 :root。强制浅色，不跟随系统暗色；不加载任何外部字体。 */
+   配色变量照抄该文件 :root。强制浅色，不跟随系统暗色；不加载任何外部字体。
+   2026-12-19 改版：A 版式（dashboard-styles.html 的 #va）+ D 主视觉「粒子黑洞」（dashboard-motion-v2.html），
+   spec docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md §5.2。 */
 :root {
   color-scheme: only light;
   --bg: #F5F6F8; --surface: #FFFFFF; --line: #E5E7EB; --line-soft: #F0F1F4;
@@ -9,6 +11,10 @@
   --amber: #B45309; --amber-soft: #FDF3E1;
   --red: #B91C1C; --red-soft: #FCEBEB;
   --gray-soft: #EEF0F3;
+  /* 改版新增（与 dashstage.js 的 TONES 同值） */
+  --ac: #2F5BEA; --ac2: #7C5CF5;
+  --tone-blue: #2F5BEA; --tone-amber: #E8A93A; --tone-red: #D64545;
+  --card-line: #E6E8EE; --card-shadow: 0 6px 24px rgba(31,41,55,.06);
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink);
@@ -16,6 +22,9 @@ body { margin: 0; background: var(--bg); color: var(--ink);
 .app { max-width: 1440px; margin: 0 auto; padding: 20px 22px 40px; }
 .num { font-variant-numeric: tabular-nums; }
 .spacer { flex: 1; }
+
+@keyframes blink { 50% { opacity: .25; } }
+@keyframes slidein { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: none; } }
 
 /* 顶栏 */
 .topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -30,6 +39,10 @@ body { margin: 0; background: var(--bg); color: var(--ink);
 .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
 .btn.primary:hover:not(:disabled) { background: #184EA6; color: #fff; }
 .btn:disabled { opacity: .5; cursor: default; }
+/* 主按钮（继续这个任务）：蓝紫渐变 */
+.btn.cta { border: none; border-radius: 10px; padding: 8px 16px; font-weight: 600; color: #fff;
+  background: linear-gradient(135deg, var(--ac), var(--ac2)); box-shadow: 0 6px 16px rgba(79,70,229,.28); }
+.btn.cta:hover:not(:disabled) { color: #fff; filter: brightness(1.07); }
 
 .notes { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
 .note { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px;
@@ -42,36 +55,98 @@ body { margin: 0; background: var(--bg); color: var(--ink);
   padding: 3px 9px; border-radius: 999px; white-space: nowrap; flex: none; }
 .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .pill.run { background: var(--green-soft); color: var(--green); }
+.pill.run::before { animation: blink 1.2s infinite; }
 .pill.pause { background: var(--amber-soft); color: var(--amber); }
 .pill.wait { background: var(--gray-soft); color: var(--ink-3); }
 .pill.done { background: var(--blue-soft); color: var(--blue); }
 .pill.fail { background: var(--red-soft); color: var(--red); }
 
-/* 进度条：蓝 = 已拉，红 = 失败 */
-.bar { height: 8px; background: var(--line-soft); border-radius: 999px; overflow: hidden; display: flex; }
-.bar i { display: block; height: 100%; }
-.bar .ok { background: var(--blue); }
-.bar .fl { background: var(--red); }
+/* ── 主视觉「粒子黑洞」：画布 + 叠在上面的 HTML 面板 ── */
+.stage { position: relative; height: 440px; border-radius: 16px; overflow: hidden; background: #fff;
+  border: 1px solid var(--card-line); box-shadow: 0 10px 34px rgba(31,41,55,.08); margin-bottom: 14px; }
+/* 画布尺寸只由 CSS 定（引擎量的是画布的 CSS 盒，不定尺寸会越 resize 越大） */
+.stage-cv { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.stage-pill { position: absolute; left: 236px; top: 16px; pointer-events: none; }
+.stage-odo { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 150px;
+  text-align: center; color: #fff; pointer-events: none; }
+.odo-lab { font-size: 12px; opacity: .85; margin-bottom: 4px; }
+/* 翻牌数字：每位一条 0–9 竖条，平移 */
+.odo { display: inline-flex; height: 1em; line-height: 1; overflow: hidden; font-size: 34px; font-weight: 800; letter-spacing: -1px; }
+.odo span { display: inline-block; height: 1em; overflow: hidden; }
+.odo i { display: block; font-style: normal; transition: transform .4s cubic-bezier(.2,.9,.2,1); }
+.odo b { display: block; height: 1em; font-weight: inherit; }
+
+.hud-box { background: rgba(255,255,255,.78); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(230,232,238,.9); border-radius: 14px; padding: 9px 14px; }
+.hud-box .lab { font-size: 12px; color: var(--ink-3); line-height: 1.5; }
+.hud-box .v { font-size: 24px; font-weight: 700; line-height: 1.25; }
+.hud-box .unit { font-size: 12px; font-weight: 400; color: var(--ink-3); }
+.hud-col { position: absolute; right: 20px; top: 18px; width: 250px; display: flex; flex-direction: column; gap: 8px;
+  pointer-events: none; }
+.spark { display: block; width: 100%; height: 36px; margin-top: 4px; overflow: visible; }
+.spark .line { fill: none; stroke: var(--ac); stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.hud-feed { position: absolute; right: 20px; bottom: 18px; width: 250px; height: 190px; overflow: hidden; pointer-events: none; }
+.fi { display: flex; gap: 6px; font-size: 12px; line-height: 1.55; white-space: nowrap; padding: 1px 0;
+  border-bottom: 1px dashed #EEF0F4; }
+.fi.in { animation: slidein .35s both; }
+.fs { flex: none; font-weight: 600; }
+.fs.ok { color: var(--green); }
+.fs.bad { color: var(--red); }
+.fs.skip { color: var(--ink-3); font-weight: 500; }
+.fn { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ft { flex: none; color: var(--ink-3); }
+
+/* ── 抓取未完成条 ── */
+.sweeps { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.sweep { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-radius: 16px;
+  background: #FFFBF2; border: 1px solid #F3DDB4; box-shadow: var(--card-shadow); }
+.chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 3px 10px;
+  border-radius: 999px; white-space: nowrap; background: var(--amber-soft); color: var(--amber); }
+.chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.sw-main { flex: 1; min-width: 200px; }
+.sw-t { font-weight: 700; word-break: break-all; }
+.sw-sub { font-size: 12px; color: var(--ink-3); margin-top: 2px; }
+.cells { display: flex; gap: 3px; flex-wrap: wrap; max-width: 260px; }
+.cells i { display: block; width: 10px; height: 10px; border-radius: 3px; background: #F3E3C2; }
+.cells i.on { background: var(--tone-amber); }
+.sw-go { text-decoration: none; }
 
 /* 主从：左任务列表 + 右详情 */
-.split { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 12px; align-items: start; }
-.list { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: auto;
-  max-height: calc(100vh - 110px); position: sticky; top: 12px; }
-.litem { padding: 12px 14px; border-bottom: 1px solid var(--line-soft); cursor: pointer; outline: none; }
-.litem:last-child { border-bottom: none; }
-.litem:hover { background: #FAFBFC; }
-.litem:focus-visible { box-shadow: inset 0 0 0 2px var(--blue); }
-.litem.on { background: var(--blue-soft); box-shadow: inset 3px 0 0 var(--blue); }
+.split { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 14px; align-items: start; }
+.list { background: var(--surface); border: 1px solid var(--card-line); border-radius: 16px; box-shadow: var(--card-shadow);
+  overflow: auto; padding: 6px; max-height: calc(100vh - 110px); position: sticky; top: 12px; }
+.litem { display: flex; gap: 12px; align-items: center; padding: 10px 12px; border-radius: 12px; cursor: pointer; outline: none;
+  transition: background-color .2s; }
+.litem:hover { background: #F6F7FB; }
+.litem:focus-visible { box-shadow: inset 0 0 0 2px var(--ac); }
+.litem.on { background: linear-gradient(90deg, #EEF2FF, #F5F1FF); box-shadow: inset 3px 0 0 var(--ac); }
+.litem .lb { flex: 1; min-width: 0; }
 .litem .l1 { display: flex; align-items: center; gap: 8px; }
 .litem .nm { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.litem .meta { color: var(--ink-3); font-size: 12px; margin: 3px 0 8px; }
+.litem .meta { color: var(--ink-3); font-size: 12px; margin-top: 3px; }
+/* 小进度环 */
+.ring { display: block; flex: none; }
+.ring .bg { fill: none; stroke: #EEF0F4; stroke-width: 5; }
+.ring .fg { fill: none; stroke-width: 5; stroke-linecap: round; transition: stroke-dashoffset .6s ease, stroke .3s; }
+.ring .fg.blue { stroke: var(--tone-blue); }
+.ring .fg.amber { stroke: var(--tone-amber); }
+.ring .fg.red { stroke: var(--tone-red); }
+.ring .fg.zero { visibility: hidden; }   /* 0% 时圆头线帽会画出一个点 */
+.ring .rt { font-size: 11px; font-weight: 700; fill: var(--ink); font-variant-numeric: tabular-nums; }
 
-.detail { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; min-width: 0; }
-.dh { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
-.dh .t { font-size: 17px; font-weight: 700; word-break: break-all; }
+.detail { background: var(--surface); border: 1px solid var(--card-line); border-radius: 16px; box-shadow: var(--card-shadow);
+  padding: 18px 20px; min-width: 0; }
+.dh { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.dh .t { font-size: 18px; font-weight: 700; word-break: break-all; }
 .dh .sub { color: var(--ink-3); font-size: 12px; margin-top: 3px; }
 .wall { background: var(--amber-soft); color: #7C4A08; border-radius: 8px; padding: 8px 12px; font-size: 12px;
   margin-bottom: 12px; line-height: 1.5; }
+/* 分段条：按人数比例，非 0 段最少 2px */
+.seg { display: flex; height: 14px; border-radius: 999px; overflow: hidden; background: #EEF0F4; margin: 4px 0 8px; }
+.seg i { display: block; flex: 1 1 0; min-width: 2px; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); }
+.legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px;
+  background: var(--c); }
 .mini { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 12px 0 8px; }
 .mini div { background: var(--bg); border-radius: 8px; padding: 8px 10px; }
 .mini b { display: block; font-size: 18px; }
@@ -100,3 +175,15 @@ td .m, td.m { color: var(--ink-3); }
 .empty { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 48px 24px;
   text-align: center; color: var(--ink-2); line-height: 1.7; }
 .empty-small { color: var(--ink-3); font-size: 13px; padding: 16px 0; text-align: center; }
+
+/* 窄窗口：流水面板收起，主从改单列 */
+@media (max-width: 1099px) {
+  .hud-feed { display: none; }
+  .split { grid-template-columns: minmax(0, 1fr); }
+  .list { position: static; max-height: 360px; }
+}
+
+/* 减少动态效果：关掉所有过渡与动画（翻牌数字直接跳，流水不滑入；画布由 dashstage.js 画静止帧） */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
