@@ -22,6 +22,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 - **`blocker.js` 的 `ratelimited` 文本正则仍是启发式**——2026-12-18 已对用户指定的测试账号采样 `filterUser`（`docs/observations.md` A.6.5）：成功/已拉黑都是 `ok:1`，已拉黑另带 `is_new:false`，据此判 `already`。但对大量**不同**新账号拉黑时是否有"操作频繁"类文案、日上限，仍未采样；队列的连续失败 3 次自动暂停（`queue.js` 的 `FAIL_ABORT`）、throttle 的 418 冷却、首次试跑满 300 人自动暂停是兜底。
 - **提速参数（`SPEED_PRESETS`、`FETCH_PACING`、`COOLDOWN`）只基于 A.6.4/A.6.5 的有限实测**：GET 约 300 次/5 分钟触发 418、冷却 2–3 分钟；POST 对同一已拉黑账号 4 并发 ≈11 次/秒无 418。批量拉黑不同账号的真实上限未知，出问题先看 418 冷却提示是否频繁出现，再调低默认档位，不要盲目调高。
 - **后台拉黑队列（`queue.js` / `queuerunner.js` / 队列小条，2026-12-18）未过真机**——节拍由后台 service worker 计时（内容脚本发 `sleep` 消息）以绕开隐藏标签页的定时器密集节流，这是**未验证假设**（见 `docs/superpowers/specs/2026-12-18-background-block-queue-design.md` §8）：真机若出现后台标签页约每分钟才拉 1 个，按 §8 退路改为后台 `tabs.sendMessage` 推动每一轮（仍不由后台发拉黑请求）。真机验收清单见 `docs/superpowers/plans/2026-12-18-background-block-queue.md` Task 6。
+- **队列执行身份未校验（2026-12-19 整分支审查，未修）**：执行器开跑时从本页 `$CONFIG` 取一次 `myUid` 决定用哪个队列，但拉黑请求用的是浏览器当前 cookie 会话。在别的标签页换号登录后，未刷新的旧标签页会以新账号身份拉黑旧账号的队列。修法需要先实测一个"返回当前 cookie 会话 uid"的只读接口并记入 `docs/observations.md`，再在 claim 后、每次白名单刷新时校验，不一致即停。在那之前：队列运行期间不要在同一个 Chrome 里换号。
 - **整个 UI/DOM 层从未做过真机验证**——所有涉及真实登录会话的验收步骤全程跳过。改动 DOM 选择器（`extractPostPermalink`、`mountLikerButtons` 等）前，先确认能拿到真实浏览器环境测试，别裸改。
 - **`showBlockReviewModal` 拉黑审核弹窗（2026-07-20 新增）同样未经真机验证**——弹窗渲染、"移除"交互、"加入队列"/"取消"按钮的完整点击路径全靠 `docs/superpowers/plans/2026-07-20-block-review-confirmation.md` 里 Task 4/5/6 的手动验收清单跑通，别假设它能正常工作。点赞者显示名 `resp.data[].user.screen_name` 已于 2026-12-18 实测确认（A.6.3），`API_SPEC.postLikers.label` 读它。
 
