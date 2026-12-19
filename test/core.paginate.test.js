@@ -249,3 +249,45 @@ test('API_SPEC.postLikers 不应定义 label（user.screen_name 字段未经真�
   const spec = require('../core.js').API_SPEC.postLikers;
   assert.strictEqual(spec.label, undefined);
 });
+
+// ── 418 限流识别（A.6.4：限流时 /ajax/* 返回 HTTP 418 + 空 body）────────────
+
+async function withFetch(fake, fn) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = fake;
+  try { return await fn(); } finally { globalThis.fetch = originalFetch; }
+}
+
+test('weiboGet 遇到 HTTP 418 抛 RateLimitedError（code=RATE_LIMITED, status=418），不是普通 HTTP 错误', async () => {
+  const { weiboGet, RateLimitedError } = require('../core.js');
+  await withFetch(async () => ({ ok: false, status: 418, text: async () => '' }), async () => {
+    await assert.rejects(() => weiboGet('/ajax/statuses/likeShow?id=1'), (err) => {
+      assert.ok(err instanceof RateLimitedError);
+      assert.strictEqual(err.code, 'RATE_LIMITED');
+      assert.strictEqual(err.status, 418);
+      return true;
+    });
+  });
+});
+
+test('weiboPost 遇到 HTTP 418 抛 RateLimitedError', async () => {
+  const { weiboPost, RateLimitedError } = require('../core.js');
+  await withFetch(async () => ({ ok: false, status: 418, text: async () => '' }), async () => {
+    await assert.rejects(() => weiboPost('/ajax/statuses/filterUser', { uid: '1' }), (err) => {
+      assert.ok(err instanceof RateLimitedError);
+      assert.strictEqual(err.status, 418);
+      return true;
+    });
+  });
+});
+
+test('weiboGet 遇到非 418 的 HTTP 错误（404）仍是普通错误，不被当成限流', async () => {
+  const { weiboGet } = require('../core.js');
+  await withFetch(async () => ({ ok: false, status: 404, text: async () => '{}' }), async () => {
+    await assert.rejects(() => weiboGet('/ajax/x'), (err) => {
+      assert.notStrictEqual(err.code, 'RATE_LIMITED');
+      assert.match(err.message, /HTTP 404/);
+      return true;
+    });
+  });
+});

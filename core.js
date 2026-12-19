@@ -11,7 +11,41 @@
     // paginate 的绝对页数硬顶：不依赖 max 参数、不依赖"整页零新增"判据的独立第二层保护，
     // 防止服务端返回异常数据（比如每页都返回看似新的 id）导致无限翻页。
     PAGINATE_HARD_PAGE_CAP: 2000,
+    // 服务端强制每页 20 条：count=50/100/200 每页仍只返回 20（docs/observations.md A.6.2 #3）。
+    PAGE_SIZE: 20,
+    // 非本人关注列表第 11 页起被墙（第 11 页到倒数第二页恒为空，A.6.2 #1）。
+    WALL_PAGES: 10,
   };
+
+  // 拉黑 POST 的速度档位（A.6.5：4 并发零间隔 ≈11 次/秒无 418；但不同新 uid 是否另有频控未测，故留余量）。
+  const SPEED_PRESETS = {
+    safe: { concurrency: 1, minIntervalMs: 1000 },
+    normal: { concurrency: 4, minIntervalMs: 150 },
+    fast: { concurrency: 6, minIntervalMs: 60 },
+  };
+  // 抓列表 GET 的节奏（A.6.4：单线程约 300 次 GET / 5 分钟就会 418）。
+  const FETCH_PACING = { concurrency: 3, minIntervalMs: 250 };
+  // 418 冷却（A.6.4：限流后 60s、120s 仍 418，182s 恢复）。
+  const COOLDOWN = { baseMs: 60000, maxCooldowns: 3 };
+
+  // 平台限流（HTTP 418，A.6.4）。throttle 据 code 识别并冷却重试。
+  class RateLimitedError extends Error {
+    constructor(message, status) {
+      super(message || `接口限流 HTTP ${status != null ? status : 418}`);
+      this.name = 'RateLimitedError';
+      this.code = 'RATE_LIMITED';
+      this.status = status != null ? status : 418;
+    }
+  }
+
+  // 用户点了停止（shouldStop() 为真）时中断排队/冷却等待。
+  class StoppedError extends Error {
+    constructor(message) {
+      super(message || '已停止');
+      this.name = 'StoppedError';
+      this.code = 'STOPPED';
+    }
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -45,6 +79,11 @@
   async function weiboGet(path) {
     const res = await fetch(ORIGIN + path, { credentials: 'include', headers: GET_HEADERS });
     const text = await res.text();
+    // 418 = 平台限流（A.6.4），必须在 !res.ok 通用分支之前识别，交给 throttle 冷却重试。
+    if (res.status === 418) {
+      warn('weiboGet 触发限流 HTTP 418', path);
+      throw new RateLimitedError('接口限流 HTTP 418，请稍后再试', 418);
+    }
     if (!res.ok) {
       warn('weiboGet HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
       throw new Error(`接口返回 HTTP ${res.status}`);
@@ -81,6 +120,11 @@
       body: new URLSearchParams(bodyObj).toString(),
     });
     const text = await res.text();
+    // 418 = 平台限流（A.6.4），必须在 !res.ok 通用分支之前识别，交给 throttle 冷却重试。
+    if (res.status === 418) {
+      warn('weiboPost 触发限流 HTTP 418', path);
+      throw new RateLimitedError('接口限流 HTTP 418，请稍后再试', 418);
+    }
     if (!res.ok) {
       warn('weiboPost HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
       throw new Error(`接口返回 HTTP ${res.status}`);
@@ -179,7 +223,7 @@
     return { ids, total, pages, endReason, reachedWall, labels };
   }
 
-  const api = { RATE, LIMITS, sleep, getXsrfToken, normalizeUid, log, warn,
+  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, RateLimitedError, StoppedError, sleep, getXsrfToken, normalizeUid, log, warn,
     weiboGet, weiboPost, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
