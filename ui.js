@@ -66,6 +66,39 @@
     return { line1, line2, buttons };
   }
 
+  // 队列小条的进度环与标题（spec 2026-12-19-dashboard-v2-and-resume §5.3）。
+  // 环 = 本批进度，分母取 batch.total（可选字段，缺省 0）；不能用 counts——它是累计值，只有清空才归零。
+  // 夹紧规则与看板一致：还有人没拉时绝不显示 100，已拉过人时绝不显示 0。
+  const QUEUE_SOURCE_MAX = 18;
+  function queueBarView(state) {
+    const s = state || {};
+    const left = Array.isArray(s.items) ? s.items.length : 0;
+    const failedN = Array.isArray(s.failed) ? s.failed.length : 0;
+    const total = (s.batch && s.batch.total) || 0;
+    let percent;
+    if (!(total > 0) || left > total) percent = null;
+    else if (left === 0) percent = 100;
+    else if (left === total) percent = 0;
+    else percent = Math.min(99, Math.max(1, Math.round((total - left) / total * 100)));
+    let tone = 'gray', title = '拉黑队列', source = '';
+    if (s.status === 'running') {
+      tone = 'blue';
+      title = `拉黑中 · 剩 ${left} 人`;
+      const head = left ? s.items[0] && s.items[0].source : '';
+      if (typeof head === 'string') {
+        const chars = Array.from(head);   // 按码点截，不把昵称里的 emoji 劈成半个代理对
+        source = chars.length > QUEUE_SOURCE_MAX ? chars.slice(0, QUEUE_SOURCE_MAX).join('') + '…' : head;
+      }
+    } else if (s.status === 'paused') {
+      tone = 'amber';
+      title = `已暂停 · 剩 ${left} 人`;
+    } else if (failedN) {
+      tone = 'red';
+      title = `已跑完 · 失败 ${failedN} 人`;
+    }
+    return { percent, tone, title, source };
+  }
+
   // 小条显示条件：队列非空、或暂停中、或失败列表非空
   function queueBarVisible(state) {
     if (!state) return false;
@@ -1039,6 +1072,10 @@
   const QUEUE_BAR_POLL_MS = 2000;
   const QUEUE_BTN_TEXT = { pause: '暂停', resume: '继续', clear: '清空', requeue: '失败的重新入队' };
   const QUEUE_BTN_OP = { pause: 'pause', resume: 'resume', clear: 'clear', requeue: 'requeueFailed' };
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const RING_R = 18;
+  const RING_C = 2 * Math.PI * RING_R;
+  const QUEUE_TONE_COLOR = { blue: '#2F5BEA', amber: '#E8A93A', red: '#D64545', gray: '#9AA3B2' };
   let queueBarRefresh = null;
   function refreshQueueBar() { if (queueBarRefresh) queueBarRefresh(); }
 
@@ -1048,13 +1085,50 @@
     bar.id = 'wb-queue-bar';
     bar.style.cssText = DOCK_BOX_STYLE;
     bar.style.display = 'none';
+    // 左侧 44px 进度环（本批进度，queueBarView）：节点只建一次，render 只改属性；
+    // 过渡只用内联 transition，不往微博页面注入 <style>（spec §5.3）
+    const top = document.createElement('div');
+    top.style.cssText = 'display:flex;align-items:center;gap:10px;';
+    const ring = document.createElementNS(SVG_NS, 'svg');
+    ring.setAttribute('width', '44');
+    ring.setAttribute('height', '44');
+    ring.setAttribute('viewBox', '0 0 44 44');
+    ring.style.cssText = 'display:block;flex:none;overflow:visible;';
+    const ringTrack = document.createElementNS(SVG_NS, 'circle');
+    const ringArc = document.createElementNS(SVG_NS, 'circle');
+    for (const c of [ringTrack, ringArc]) {
+      c.setAttribute('cx', '22');
+      c.setAttribute('cy', '22');
+      c.setAttribute('r', String(RING_R));
+      c.setAttribute('fill', 'none');
+      c.setAttribute('stroke-width', '4');
+    }
+    ringTrack.setAttribute('stroke', '#EEF0F4');
+    ringArc.setAttribute('stroke-linecap', 'round');
+    ringArc.setAttribute('stroke-dasharray', String(RING_C));
+    ringArc.setAttribute('stroke-dashoffset', String(RING_C));
+    ringArc.setAttribute('transform', 'rotate(-90 22 22)');   // 从 12 点方向起画
+    ringArc.style.transition = 'stroke-dashoffset .6s';
+    const ringText = document.createElementNS(SVG_NS, 'text');
+    ringText.setAttribute('x', '22');
+    ringText.setAttribute('y', '22');
+    ringText.setAttribute('text-anchor', 'middle');
+    ringText.setAttribute('dominant-baseline', 'central');
+    ringText.setAttribute('font-size', '11');
+    ringText.setAttribute('font-weight', '600');
+    ringText.setAttribute('fill', '#333');
+    ring.append(ringTrack, ringArc, ringText);
+    const textCol = document.createElement('div');
+    textCol.style.cssText = 'flex:1;min-width:0;';
     const l1 = document.createElement('div');
-    l1.style.cssText = 'font-weight:600;white-space:pre;';
+    l1.style.cssText = 'font-weight:600;';
     const l2 = document.createElement('div');
     l2.style.cssText = 'font-size:12px;color:#666;margin-top:2px;word-break:break-all;';
+    textCol.append(l1, l2);
+    top.append(ring, textCol);
     const btnRow = document.createElement('div');
-    btnRow.style.cssText = 'margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;';
-    bar.append(l1, l2, btnRow);
+    btnRow.style.cssText = 'margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;';
+    bar.append(top, btnRow);
     getDock().prepend(bar);
 
     // 「看板」：内容脚本不能直接开扩展页面，请后台代开（wb-open-dashboard，后台只接受微博页面发来）
@@ -1084,14 +1158,24 @@
       lastState = state;
       if (!queueBarVisible(state)) { bar.style.display = 'none'; return; }
       const d = describeQueue(state);
-      l1.textContent = d.line1;
-      l2.textContent = (dashErr && Date.now() < dashErrUntil) ? dashErr : d.line2;
+      const v = queueBarView(state);
+      const pct = v.percent === null ? 0 : v.percent;
+      ringArc.setAttribute('stroke', QUEUE_TONE_COLOR[v.tone]);
+      ringArc.setAttribute('stroke-dashoffset', String(RING_C * (1 - pct / 100)));
+      ringArc.style.opacity = pct > 0 ? '1' : '0';   // 0% 时圆头线帽会留一个点，直接隐藏
+      ringText.textContent = v.percent === null ? '' : `${v.percent}%`;
+      l1.textContent = v.title;
+      l2.textContent = (dashErr && Date.now() < dashErrUntil) ? dashErr
+        : (v.source ? `${v.source} · ${d.line2}` : d.line2);
       btnRow.innerHTML = '';
       for (const kind of d.buttons) {
         const b = document.createElement('button');
         b.textContent = QUEUE_BTN_TEXT[kind];
-        b.style.cssText = 'border:none;background:' + (kind === 'clear' ? '#999' : '#e6162d')
-          + ';color:#fff;border-radius:5px;padding:3px 10px;cursor:pointer;font-size:12px;';
+        // 圆角 8px 描边按钮：主操作蓝底白字，「清空」灰描边、最不显眼
+        b.style.cssText = (kind === 'clear'
+          ? 'border:1px solid #C9CED8;background:#fff;color:#7A8394;'
+          : 'border:1px solid #2F5BEA;background:#2F5BEA;color:#fff;')
+          + 'border-radius:8px;padding:3px 12px;cursor:pointer;font-size:12px;line-height:1.5;';
         b.addEventListener('click', () => act(kind));
         btnRow.appendChild(b);
       }
@@ -1162,7 +1246,7 @@
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, runFollowBlock, resolveLikerMax,
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
-    describeQueue, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
+    describeQueue, queueBarView, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
     whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry,
     sweepCall, buildSweepRecord, sweepMarks, findSweepRecord, sweepButtonState, resolveSweepStart };
   if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps };   // _setDeps 只给单测
