@@ -101,8 +101,11 @@ test('blockUid: {ok:1} → ok；{ok:1,is_new:true} → ok', async () => {
   assert.strictEqual(await blockUid('1', { weiboPost: async () => ({ ok: 1, is_new: true }) }), 'ok');
 });
 
-test('blockUid: weiboPost 抛任何错（含 RATE_LIMITED）→ ratelimited', async () => {
-  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('HTML'); } }), 'ratelimited');
+// 2026-12-18 对抗审查（并发 I1）推翻旧语义"任何抛错都按限流"：XSRF 失效（403）/非 JSON 等会被冷却 7 分钟后
+// 才以"限流"名义中止，掩盖真实原因。现在只有真 418（code=RATE_LIMITED）走冷却，其余算 fail（连续 3 次即停）。
+test('blockUid: 只有 RATE_LIMITED（HTTP 418）→ ratelimited；其他抛错 → fail', async () => {
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('接口返回 HTTP 403'); } }), 'fail');
+  assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw new Error('拉黑接口返回非JSON'); } }), 'fail');
   assert.strictEqual(await blockUid('1', { weiboPost: async () => { throw Object.assign(new Error('418'), { code: 'RATE_LIMITED', status: 418 }); } }), 'ratelimited');
 });
 

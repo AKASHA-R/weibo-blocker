@@ -114,3 +114,34 @@ test('describeBlockResult 连续失败 / 用户中断 各有对应说明', () =>
   assert.match(describeBlockResult({ success: 0, already: 0, skipped: 0, fail: 3, aborted: true, abortReason: 'fails', remaining: ['x'] }), /连续失败/);
   assert.match(describeBlockResult({ success: 1, already: 0, skipped: 0, fail: 0, aborted: true, abortReason: 'stopped', remaining: [] }), /已中断/);
 });
+
+// ── 2026-12-18 对抗审查第二轮（浏览器 I4 / M1）──
+const { isSupportedHost, fetchNote } = require('../ui.js');
+
+test('isSupportedHost 只认 weibo.com 主站（子域的单段路径不是个人主页，RESERVED 对子域不适用）', () => {
+  assert.strictEqual(isSupportedHost('weibo.com'), true);
+  assert.strictEqual(isSupportedHost('www.weibo.com'), true);
+  assert.strictEqual(isSupportedHost('s.weibo.com'), false);
+  assert.strictEqual(isSupportedHost('m.weibo.cn'), false);
+  assert.strictEqual(isSupportedHost('evilweibo.com'), false);
+});
+
+test('fetchNote 限流截断时只说限流，不同时说"平台墙"（否则用户以为剩下的人本来就拿不到）', () => {
+  const s = fetchNote({ endReason: 'ratelimited', reachedWall: true, total: 256, ids: new Array(40) });
+  assert.match(s, /限流/);
+  assert.doesNotMatch(s, /平台只开放/);
+});
+
+test('fetchNote 正常抓完但少于自报总数 → 说平台墙/自保护', () => {
+  assert.match(fetchNote({ endReason: 'exhausted', reachedWall: true, total: 256, ids: new Array(188) }), /平台只开放 188\/256/);
+});
+
+test('fetchNote hardcap 不说成平台墙', () => {
+  const s = fetchNote({ endReason: 'hardcap', reachedWall: true, total: 99999, ids: new Array(10) });
+  assert.doesNotMatch(s, /平台只开放/);
+  assert.match(s, /上限/);
+});
+
+test('fetchNote 完整抓到 → 空串', () => {
+  assert.strictEqual(fetchNote({ endReason: 'exhausted', reachedWall: false, total: 20, ids: new Array(20) }), '');
+});

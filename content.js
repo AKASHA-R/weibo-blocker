@@ -10,23 +10,34 @@
     WB.mountPanel();
   }
 
+  // 站内跳转检测（2026-12-18 对抗审查 浏览器 I1）：content script 跑在隔离世界，在这里包装
+  // history.pushState 只改到隔离世界那份 history 包装函数，拦不到微博页面主世界自己的路由跳转——
+  // 于是从信息流点 @昵称 进 /n/xxx 时面板不出现、A→B 跳转后面板还显示 A。
+  // 改为直接比对 location.pathname（隔离世界与主世界共享同一个 location）：DOM 变化时查一次，
+  // 另加 1s 轮询兜底。
+  let lastPath = location.pathname;
   function onRouteChange() {
     const p = document.getElementById('wb-blocker-panel');
+    // 运行中不删：任务还在跑（含冷却等待），删了就没法中断、结果也没处显示。
+    // 面板会继续显示原目标；任务结束后下一次路由变化或点击时（ui.js 比对 dataset.path）再重建。
+    if (p && p.dataset.running === '1') return;
     if (p) p.remove();
-    setTimeout(injectPanel, 1000);
+    setTimeout(injectPanel, 800);
   }
-
-  const _push = history.pushState.bind(history);
-  const _replace = history.replaceState.bind(history);
-  history.pushState = function (...a) { _push(...a); onRouteChange(); };
-  history.replaceState = function (...a) { _replace(...a); onRouteChange(); };
-  window.addEventListener('popstate', onRouteChange);
+  function checkRoute() {
+    if (location.pathname === lastPath) return;
+    lastPath = location.pathname;
+    onRouteChange();
+  }
+  window.addEventListener('popstate', checkRoute);
+  setInterval(checkRoute, 1000);
 
   injectPanel();
 
   // §5：监听 feed 渲染，动态补注"拉黑点赞者"按钮（SPA/加载更多兼容）
   let likerScheduled = false;
   const likerObs = new MutationObserver(() => {
+    checkRoute();
     if (likerScheduled) return;
     likerScheduled = true;
     setTimeout(() => { likerScheduled = false; try { WB.mountLikerButtons(); } catch (e) { WB.warn && WB.warn('mountLikerButtons 执行失败', e); } }, 500);

@@ -13,8 +13,13 @@
 
   // 个人主页判定交给 uid.js 的 parseProfilePath：/u/数字、/n/昵称、个性域名三种都算（A.6.1）。
   // 旧版"非黑名单路径即主页"的判法会在 /n/昵称 页挂面板却拿不到 uid，表现为"识别不出来"。
+  // 只认 weibo.com 主站：parseProfilePath 的 RESERVED 来自主站路由表，对 s.weibo.com 等子域不适用，
+  // 子域的 /user、/realtime 会被当成个性域名去解析 → 认错人（2026-12-18 对抗审查 浏览器 I4）。
+  function isSupportedHost(hostname) {
+    return hostname === 'weibo.com' || hostname === 'www.weibo.com';
+  }
   function isProfilePage() {
-    return !!(WB.parseProfilePath && WB.parseProfilePath(location.pathname));
+    return isSupportedHost(location.hostname) && !!(WB.parseProfilePath && WB.parseProfilePath(location.pathname));
   }
 
   // ── 速度档位（拉黑并发度，见 core.SPEED_PRESETS；A.6.5 实测 POST 4 并发无 418）──
@@ -36,7 +41,7 @@
   // 拉黑结果 → 一句给用户看的总结（纯函数，便于单测）
   const ABORT_TEXT = {
     ratelimited: '（触发微博限流，多次冷却仍未恢复，已停止）',
-    fails: '（连续失败，疑似被风控，已主动停止）',
+    fails: '（连续失败，可能是登录/XSRF 失效或被风控，已主动停止；原因见浏览器控制台 [WB] 日志）',
     stopped: '（已中断）',
   };
   function describeBlockResult(r) {
@@ -63,14 +68,20 @@
     catch (e) { WB.warn && WB.warn('写入已拉黑记录失败', e); }
   }
 
-  // 抓取结果的补充说明：平台墙、限流截断
+  // 抓取结果的补充说明。每种 endReason 只说一种原因：被限流截断时不能再说"平台墙"，
+  // 否则用户以为剩下的人本来就拿不到（2026-12-18 对抗审查 浏览器 M1）。
   function fetchNote(res) {
-    const notes = [];
-    if (res.endReason === 'ratelimited') notes.push(`抓取中途触发限流，只拿到 ${res.ids.length} 人`);
-    // max 截断时 reachedWall 也为真（core 按字面 ids<total 计算），那不是平台墙，不能这么说
-    if (res.endReason === 'max') notes.push(`已达本次抓取上限 ${res.ids.length}`);
-    else if (res.reachedWall && res.total != null) notes.push(`平台只开放 ${res.ids.length}/${res.total}（墙/博主自保护，官方页面同样看不到）`);
-    return notes.length ? `（${notes.join('；')}）` : '';
+    const n = res.ids.length;
+    switch (res.endReason) {
+      case 'ratelimited': return `（抓取中途触发微博限流，只拿到 ${n} 人，可稍后重试补全）`;
+      case 'max': return `（已达本次抓取上限 ${n}）`;
+      case 'hardcap': return `（翻页达到硬性上限，只拿到 ${n} 人）`;
+      case 'stopped': return `（已中断，只拿到 ${n} 人）`;
+      default:
+        return (res.reachedWall && res.total != null)
+          ? `（平台只开放 ${n}/${res.total}：非本人列表约 200 人封顶，另有博主自保护隐藏的账号，官方页面同样看不到）`
+          : '';
+    }
   }
 
   function mountPanel() {
@@ -79,6 +90,8 @@
 
     const panel = document.createElement('div');
     panel.id = 'wb-blocker-panel';
+    // 记下挂载时的页面路径：站内跳转后点击，若路径已变则重建面板，避免"面板显示 A、实际处理 B"（浏览器 I1）
+    panel.dataset.path = location.pathname;
     panel.style.cssText = ['position:fixed', 'top:80px', 'right:20px', 'z-index:99999', 'width:220px',
       'background:#fff', 'border:1px solid #ddd', 'border-radius:10px', 'box-shadow:0 4px 20px rgba(0,0,0,.15)',
       'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif',
@@ -143,6 +156,8 @@
 
     let stopFlag = false;
     function setRunning(running) {
+      // content.js 路由变化时看这个标记：运行中不删面板，否则任务在后台继续跑却没法中断、结果没处显示（浏览器 I2）
+      panel.dataset.running = running ? '1' : '';
       btnFollow.disabled = running;
       btnFollow.style.opacity = running ? '0.5' : '1';
       btnFollow.style.cursor = running ? 'not-allowed' : 'pointer';
@@ -169,6 +184,11 @@
     });
 
     btnFollow.addEventListener('click', async () => {
+      if (location.pathname !== panel.dataset.path) {
+        // 页面已站内跳转到别处，这块面板是旧页面的：重建后让用户在新页面上确认目标再点
+        panel.remove(); if (isProfilePage()) mountPanel();
+        return;
+      }
       stopFlag = false;
       const myUid = WB.extractMyUid();
       if (!myUid) { status.textContent = '❌ 无法获取我的 UID，白名单不可用，已中止（防误伤）'; return; }
@@ -212,7 +232,8 @@
         }
 
         status.textContent = `共抓到 ${ids.length} 人${note}，${excl}，等待人工审核 ${reviewList.length} 人…`;
-        const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList);
+        const subject = `${target.screenName ? '@' + target.screenName : '用户'}（UID ${targetUid}）的关注`;
+        const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList, { subject });
         if (!confirmed) { status.textContent = '已取消'; return; }
 
         const speed = normalizeSpeed(speedSel.value);
@@ -292,7 +313,8 @@
       }
 
       sink.set(`共抓取到 ${ids.length} 名点赞者${note}，${excl}，等待人工审核 ${reviewList.length} 人…`);
-      const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList);
+      const subject = `UID ${ownerUid} 的微博 ${mblogid}（mid ${numericMid}）的点赞者`;
+      const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList, { subject });
       if (!confirmed) { sink.set('已取消（仅抓取，未拉黑）'); return; }
 
       const speed = await loadSpeed();
@@ -371,7 +393,9 @@
   // 拉黑前的人工审核弹窗：展示 candidates（调用方已排除白名单），用户可逐条"移除"，
   // 点"确认拉黑"时 resolve 用户最终保留的 uid 列表；点"取消"或✕一律 resolve confirmed:false，
   // 调用方必须整体中止，不能只拉黑一部分。
-  function showBlockReviewModal(candidates) {
+  // opts.subject：这份名单是谁的关注 / 哪条微博的点赞者——审核时必须看得到目标，
+  // 否则站内跳转错位、认错人都无从察觉（2026-12-18 对抗审查 误伤 I3）。
+  function showBlockReviewModal(candidates, opts = {}) {
     return new Promise((resolve) => {
       let list = candidates.slice();
       let settled = false;
@@ -402,6 +426,11 @@
       closeBtn.style.cssText = 'border:none;background:none;cursor:pointer;font-size:15px;color:#888;padding:0;line-height:1;';
       closeBtn.addEventListener('click', () => settle({ confirmed: false, ids: [] }));
       header.append(title, closeBtn);
+
+      const subjectEl = document.createElement('div');
+      subjectEl.style.cssText = 'padding:8px 14px;background:#f7f7f7;color:#333;font-size:12px;border-bottom:1px solid #eee;word-break:break-all;';
+      subjectEl.textContent = opts.subject ? `来源：${opts.subject}` : '';
+      if (!opts.subject) subjectEl.style.display = 'none';
 
       const warnEl = document.createElement('div');
       warnEl.style.cssText = 'padding:8px 14px;background:#fff7e6;color:#996a13;font-size:12px;display:none;';
@@ -458,7 +487,7 @@
       }
 
       render();
-      modal.append(header, warnEl, listEl, footer);
+      modal.append(header, subjectEl, warnEl, listEl, footer);
       overlay.appendChild(modal);
       document.body.appendChild(overlay);
     });
@@ -494,7 +523,8 @@
   }
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
-    buildReviewList, removeFromReviewList, showBlockReviewModal, normalizeSpeed, describeBlockResult };
+    buildReviewList, removeFromReviewList, showBlockReviewModal, normalizeSpeed, describeBlockResult,
+    isSupportedHost, fetchNote };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

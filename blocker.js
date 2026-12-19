@@ -11,9 +11,12 @@
     try {
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
     } catch (e) {
-      // 保守：weiboPost 抛任何错（HTTP 418 限流、HTML 回退＝风控/未登录、网络错误）一律按限流处理，
-      // 交给 throttle 冷却重试，而不是当成该用户"拉黑失败"。
-      return 'ratelimited';
+      // 只有真 418（weiboPost 抛 RateLimitedError，code=RATE_LIMITED）才交给 throttle 冷却重试。
+      // 其他错误（XSRF 失效 403、非 JSON、网络错误）冷却也不会好，按 fail 计——连续 3 次即停，
+      // 并把真实原因打到控制台，而不是冷却 7 分钟后以"限流"名义中止（2026-12-18 对抗审查）。
+      if (e && e.code === 'RATE_LIMITED') return 'ratelimited';
+      (core.warn || console.warn)('拉黑请求失败（非限流）', N(uid), e && e.message);
+      return 'fail';
     }
     if (data && data.ok === 1) return data.is_new === false ? 'already' : 'ok';
     // ok 非 1 的情况 A.6.5 未采样到，下面的文本判据仍是启发式兜底。
