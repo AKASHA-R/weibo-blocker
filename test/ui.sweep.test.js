@@ -130,6 +130,96 @@ test('中途限流保留已抓部分并停止后续来源', async () => {
   assert.deepStrictEqual(log.calls.map((c) => c.args.task.postId), [null, 'B5001', 'B5002']);
 });
 
+// 审查：每个来源各建 throttle → 418 后的降速、冷却计数到下一个来源就清零，反复撞 418 也不停。
+// 一键抓取全程（白名单、扫描、关注、每条帖子的 weibo.com 回落段）必须共用同一个节流器。
+test('全程共用一个 weibo.com 节流器：白名单、扫描、关注、每条帖子', async () => {
+  const seen = [];
+  const log = await runSweep({
+    buildMyWhitelist: async (o) => { seen.push(['wl', o.throttle]); return new Set(['w1']); },
+    scanRecentPosts: async (uid, n, o) => {
+      seen.push(['scan', o.throttle]);
+      const picked = [post('5001', 300), post('5002', 200)];
+      return { own: picked, picked, pages: 1, endReason: 'enough' };
+    },
+    paginate: async (spec, o) => { seen.push(['follows', o.throttle]); return fetchedOf(['x1']); },
+    fetchPostLikers: async (mid, o) => { seen.push(['likers:' + mid, o.throttle]); return fetchedOf(['l' + mid]); },
+  });
+  assert.deepStrictEqual(seen.map((s) => s[0]), ['wl', 'scan', 'follows', 'likers:5001', 'likers:5002'], log.msgs.join('\n'));
+  const t = seen[0][1];
+  assert.ok(t && typeof t.run === 'function' && typeof t.snapshot === 'function', '应注入真实 throttle');
+  for (const [k, th] of seen) assert.strictEqual(th, t, `${k} 没用共享 throttle`);
+});
+
+// 冷却桩：不真睡、零间隔；首探 418 一次、重试成功 = 冷却 1 次后恢复
+const fastThrottle = (o) => core.createThrottle({ ...o, minIntervalMs: 0, sleep: async () => {} });
+function likersWith418(mids418, asked) {
+  return async (mid, o) => {
+    asked.push(mid);
+    let hit = mids418.includes(mid);
+    await o.throttle.run(async () => {
+      if (hit) { hit = false; throw new core.RateLimitedError(); }
+      return {};
+    });
+    return fetchedOf(['l' + mid]);
+  };
+}
+const threePosts = async () => {
+  const picked = [post('5001', 300), post('5002', 200), post('5003', 100)];
+  return { own: picked, picked, pages: 1, endReason: 'enough' };
+};
+
+test('累计冷却达上限：每次冷却后都恢复也要停止后续来源，写明第 k 条起未抓', async () => {
+  const asked = [];
+  const log = await runSweep({
+    createThrottle: fastThrottle, scanRecentPosts: threePosts,
+    fetchPostLikers: likersWith418(['5001', '5002'], asked),
+  });
+  assert.deepStrictEqual(asked, ['5001', '5002'], log.msgs.join('\n'));
+  assert.deepStrictEqual(log.modal[0].list.map((c) => c.uid), ['x1', 'l5001', 'l5002']);
+  assert.match(log.last, /限流/);
+  assert.match(log.last, /第 3 条起未抓/);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.postId), [null, 'B5001', 'B5002']);
+});
+
+test('只冷却一次且已恢复：不截断，后续来源照抓', async () => {
+  const asked = [];
+  const log = await runSweep({
+    createThrottle: fastThrottle, scanRecentPosts: threePosts,
+    fetchPostLikers: likersWith418(['5001'], asked),
+  });
+  assert.deepStrictEqual(asked, ['5001', '5002', '5003'], log.msgs.join('\n'));
+  assert.ok(!log.msgs.some((m) => /未抓/.test(m)), log.msgs.join('\n'));
+});
+
+test('累计冷却恰在最后一个来源达上限：没有后续来源，不报未抓', async () => {
+  const asked = [];
+  const log = await runSweep({
+    createThrottle: fastThrottle, scanRecentPosts: threePosts,
+    fetchPostLikers: likersWith418(['5001', '5003'], asked),
+  });
+  assert.deepStrictEqual(asked, ['5001', '5002', '5003'], log.msgs.join('\n'));
+  assert.ok(!log.msgs.some((m) => /未抓/.test(m)), log.msgs.join('\n'));
+  assert.match(log.last, /已加入队列 4 人/);
+});
+
+test('扫描期间冷却过但已恢复：确认框提示，且不计入抓取阶段的冷却预算', async () => {
+  const asked = [];
+  const log = await runSweep({
+    createThrottle: fastThrottle,
+    scanRecentPosts: async (uid, n, o) => {
+      // 扫两页，每页首探 418 一次、重试成功 → 冷却 2 次（都已恢复，scan 不是 ratelimited）
+      for (let page = 0; page < 2; page++) {
+        let hit = true;
+        await o.throttle.run(async () => { if (hit) { hit = false; throw new core.RateLimitedError(); } return {}; });
+      }
+      return threePosts();
+    },
+    fetchPostLikers: likersWith418([], asked),
+  });
+  assert.match(log.confirms[0], /已触发 2 次微博限流（已恢复）/);
+  assert.deepStrictEqual(asked, ['5001', '5002', '5003'], log.msgs.join('\n'));
+});
+
 test('关注阶段就限流：帖子一条都不抓，已抓的关注照常审核', async () => {
   const log = await runSweep({
     paginate: async () => fetchedOf(['x1'], {}, { endReason: 'ratelimited', total: null }),

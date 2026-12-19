@@ -105,6 +105,8 @@ test('estimateSweep：关注与每帖都按 200 封顶；friendsCount 为 null �
 
 中断以 `shouldStop()` 为准：某来源抓取返回 exhausted / max 但期间已点「中断」（m+web 合并满额会把 web 的 stopped 改写成 max），同样按 stopped 处理。帖子来源连续 3 条抛非限流错误（登录失效 / 403 / 断网）即熔断，写明「第 k 条起未抓」；状态行最多逐条列 3 条失败，其余只计数。
 
+weibo.com 节流器全程只建一个（白名单、扫描、关注、每条帖子的 weibo.com 回落段共用），418 后的降速跨来源保持；确认后累计冷却达 `COOLDOWN.maxCooldowns`（2）次——即使每次冷却后都恢复了——在下一个来源开始前停止，写明「第 k 条起未抓」；确认前（白名单 / 扫描）冷却过但已恢复时，确认框提示次数。m.weibo.cn 通道仍每条帖子单独建（不冷却）。（2026-12-19 审查：各来源各建节流器时降速与冷却计数逐来源清零，整次扫描会反复撞 418。）
+
 - [ ] **Step 1: 写失败测试 `test/ui.sweep.test.js`**（经 `ui._setDeps` 注入 `buildMyWhitelist`/`paginate`/`fetchPostLikers`/`scanRecentPosts`/`showBlockReviewModal`/`queueCall`/`maybeRunQueue`；`confirm`/`prompt` 用 `global` 桩）
 
 ```js

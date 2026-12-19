@@ -430,7 +430,12 @@
   // 白名单 → 扫 mymblog 挑有赞帖 → confirm 估算 → 串行：关注、按点赞数降序逐条帖子 → 合并 → 审核一次 → 分组入队。
   // 某来源 ratelimited：停后续来源，已抓部分照常审核并写明"第 k 条起未抓"；stopped：不审核、不入队。
   // 帖子来源连续 SWEEP_FAIL_ABORT 条抛非限流错误（登录失效 / 403 / 断网多半是持续性的）：熔断，按"第 k 条起未抓"处理。
+  // weibo.com 节流器全程只建一个（白名单、扫描、关注、每条帖子的 web 回落段共用），418 后的乘性降速跨来源保持；
+  // 确认后累计冷却达 SWEEP_COOLDOWN_ABORT 次（即使每次冷却后都恢复了）：抓完当前来源就停，按"第 k 条起未抓"处理——
+  // 否则每个来源内只要冷却后有一次成功就不算"用尽"，整次扫描会反复撞 418（A.6.4 / A.6.6，2026-12-19 审查）。
+  // m.weibo.cn 通道仍由 fetchPostLikers 每条帖子单独建（maxCooldowns:0，不冷却，与 weibo.com 分开限流）。
   const SWEEP_FAIL_ABORT = 3;
+  const SWEEP_COOLDOWN_ABORT = core.COOLDOWN.maxCooldowns;
   const SWEEP_FAIL_SHOW = 3;   // 状态行里逐条列出的失败数上限，其余只计数
   async function runProfileSweep(target, myUid, sink, shouldStop, n) {
     const targetUid = target.uid;
@@ -439,19 +444,23 @@
     const stop = shouldStop || (() => false);
     const onCooldown = (ms, nth) => sink.set(cooldownText(ms, nth));
     const stoppedMsg = (k) => `已中断（已抓到 ${k} 人，未加入队列）`;
+    // 经 WB 取便于单测注入免等待的节流器；浏览器里 WB 就是 core
+    const mkThrottle = WB.createThrottle || core.createThrottle;
+    const webThrottle = mkThrottle({ ...core.FETCH_PACING, shouldStop: stop, onCooldown });
+    const cooldowns = () => webThrottle.snapshot().cooldowns;
 
     sink.set('构建白名单（拉取我的关注）…');
     let wlInfo = null;
     const whitelist = await WB.buildMyWhitelist({
       myUid, paginate: WB.paginate, spec: WB.API_SPEC.following, onSource: (i) => { wlInfo = i; },
       onProgress: (k) => sink.set(`白名单：已拉我的关注 ${k} 人`),
-      onCooldown, shouldStop: stop,
+      onCooldown, shouldStop: stop, throttle: webThrottle,
     });
     if (stop()) { sink.set(stoppedMsg(0)); return; }
 
     sink.set(`扫描 TA 最近 ${n} 条微博…`);
     const scan = await WB.scanRecentPosts(targetUid, n, {
-      shouldStop: stop, onCooldown,
+      shouldStop: stop, onCooldown, throttle: webThrottle,
       onProgress: (k, page) => sink.set(`扫描 TA 的微博… 第 ${page} 页，本人微博 ${k} 条`),
     });
     if (scan.endReason === 'stopped') { sink.set(stoppedMsg(0)); return; }
@@ -464,23 +473,29 @@
       ? `最近 ${own.length} 条微博里 ${picked.length} 条有赞（含置顶 ${topN} 条），点赞者预计最多约 ${est.likers} 人`
       : `最近 ${own.length} 条微博都没有人点赞`;
     // 扫描本身撞 418 用尽冷却：列表只扫了一部分，继续抓多半还会限流——写进确认框让用户决定
+    const preCd = cooldowns();
     const scanWarn = scan.endReason === 'ratelimited'
       ? `\n\n⚠️ 扫描微博列表时触发微博限流，只扫了 ${scan.pages || 0} 页；现在继续抓取很可能再次限流，建议稍后再试。`
+      : preCd > 0 ? `\n\n⚠️ 构建白名单 / 扫描微博时已触发 ${preCd} 次微博限流（已恢复）；继续抓取可能再次限流，建议稍后再试。`
       : '';
     const ok = confirm(`@${name || targetUid}：关注约 ${est.follows} 人；${postLine}。合计预计最多约 ${est.total} 人（去重前）。开始抓取？${scanWarn}`);
     if (!ok) { sink.set('已取消'); return; }
+    // 冷却预算从确认后算起：确认前的冷却已在确认框里告知用户，由用户决定是否继续（降速仍沿用）
+    const cdBase = cooldowns();
+    const fetchCooldowns = () => cooldowns() - cdBase;
 
     // 串行逐个来源抓取。sources 与抓取顺序一致：[关注, 第 1 条帖子, 第 2 条帖子, …]
     const sources = [];
     const failures = [];   // 非限流的接口错误（如关注列表仅粉丝可见 ok:0）：不吞，写进状态，继续下一个来源
     let cutAt = -1;        // 撞限流的来源下标（0 = 关注，i = 第 i 条帖子）；-1 = 没撞
     let failCut = -1;      // 连续失败熔断时，第一条未抓的帖子下标（0 起）；-1 = 没熔断
+    let cdCut = -1;        // 累计冷却达 SWEEP_COOLDOWN_ABORT 时，第一条未抓的帖子下标（0 起）；-1 = 没截断
     const fetchedCount = () => sources.reduce((a, s) => a + s.fetched.ids.length, 0);
 
     sink.set('抓 TA 的关注…');
     try {
       const fetched = await WB.paginate(WB.API_SPEC.following, {
-        arg: targetUid, shouldStop: stop, onCooldown,
+        arg: targetUid, shouldStop: stop, onCooldown, throttle: webThrottle,
         onProgress: (k, t) => sink.set(`抓 TA 的关注… ${k}/${t ?? '?'}`),
       });
       sources.push({ key: 'follows', kind: 'follows', title: `${who} 的关注`, fetched });
@@ -493,12 +508,13 @@
 
     let consecFails = 0;
     for (let i = 0; cutAt < 0 && failCut < 0 && i < picked.length; i++) {
+      if (fetchCooldowns() >= SWEEP_COOLDOWN_ABORT) { cdCut = i; break; }
       const p = picked[i];
       const label = `第 ${i + 1}/${picked.length} 条帖子`;
       sink.set(`抓${label}的点赞者…`);
       try {
         const fetched = await WB.fetchPostLikers(p.mid, {
-          max: core.LIMITS.LIKERS_DEFAULT_MAX, shouldStop: stop, onCooldown,
+          max: core.LIMITS.LIKERS_DEFAULT_MAX, shouldStop: stop, onCooldown, throttle: webThrottle,
           onProgress: (k, t) => sink.set(`抓${label}的点赞者… ${k}/${t ?? '?'}`),
         });
         // 看板任务 id 用 mblogid（likers:${mblogid}），与操作栏「点赞拉黑」同口径，同一条微博归同一个任务
@@ -520,6 +536,9 @@
       : [...failures];
     if (failCut >= 0) {
       notes.push(`连续 ${SWEEP_FAIL_ABORT} 条帖子抓取失败，已停止：有赞帖子第 ${failCut + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
+    }
+    if (cdCut >= 0) {
+      notes.push(`本次抓取已累计触发 ${fetchCooldowns()} 次微博限流，为保护账号已停止：有赞帖子第 ${cdCut + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
     }
     if (cutAt >= 0 && cutAt < picked.length) {
       notes.push(`触发微博限流，有赞帖子第 ${cutAt + 1} 条起未抓（共 ${picked.length} 条），可稍后重试补全`);
