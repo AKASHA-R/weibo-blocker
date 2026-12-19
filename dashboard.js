@@ -473,7 +473,6 @@
     const st = el('div', 'stage');
     st.style.display = 'none';   // 有数据的首屏才显示（读取中 / 空状态 / 错误时都不显示）
     F.cv = el('canvas', 'stage-cv');
-    F.pill = el('span', 'stage-pill pill wait');
 
     F.odo = el('div', 'stage-odo');
     F.odo.setAttribute('role', 'img');
@@ -506,12 +505,14 @@
     rate.append(rv, spark);
     col.append(remain, rate);
 
+    // 流水面板：标题一行固定，下面是单独的列表容器（只有它裁切，滑入动画不会盖到标题）。
+    // 标题只在这里建一次，updateFeed 只往 F.feed（列表容器）里填行
     const feed = el('div', 'hud-box hud-feed');
-    feed.appendChild(el('div', 'lab', '实时流水'));
-    F.feed = el('div', 'feed-rows');
+    feed.appendChild(el('div', 'lab hud-feed-t', '实时流水'));
+    F.feed = el('div', 'hud-feed-list');
     feed.appendChild(F.feed);
 
-    st.append(F.cv, F.pill, F.odo, col, feed);
+    st.append(F.cv, F.odo, col, feed);
     F.stage = st;
 
     F.sweeps = el('div', 'sweeps');
@@ -579,10 +580,6 @@
   }
 
   function updateHud(sum, d, now) {
-    const [cls, text] = STATUS_PILL[sum.status] || STATUS_PILL.idle;
-    F.pill.className = 'stage-pill pill ' + cls;
-    F.pill.textContent = text;
-
     setOdo(F.odoDigits, sum.todayBlocked);
     const truth = `今天已拉黑 ${fmt(sum.todayBlocked)} 人`;   // 翻牌过程中的中间值不是真值：真值写在 aria-label / title
     F.odo.setAttribute('aria-label', truth);
@@ -629,6 +626,12 @@
     const live = new Set(nodes);
     for (const [k, n] of feedItems) if (!live.has(n)) feedItems.delete(k);
     syncChildren(F.feed, nodes);
+    // 落在列表裁切线以下的行不播滑入：一次来了比可见行数还多的新结果时，它们会一起从上方 10px 滑入，
+    // 第一条看不见的行会把头露进列表底边（任务 14 截图实测）——最后一行要么完整、要么完全不显示
+    const clipH = F.feed.clientHeight;
+    for (const n of nodes) {
+      if (n.classList.contains('in') && n.offsetTop - F.feed.offsetTop >= clipH) n.classList.remove('in');
+    }
     feedFilled = true;
   }
 

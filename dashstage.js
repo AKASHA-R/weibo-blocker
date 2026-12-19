@@ -33,9 +33,10 @@
     const list = Array.isArray(rows) ? rows.filter(isObj) : [];
     const take = list.slice(0, MAX_NODES);
     const n = take.length;
+    // x=168：标题画在节点左侧（右边缘 x-40），左边要留出 10 个字的位置（2026-12-19 任务 14）
     const nodes = take.map((row, i) => ({
       id: row.id,
-      x: 120,
+      x: 168,
       y: n === 1 ? h / 2 : 56 + i * (h - 112) / (n - 1),
       row,
     }));
@@ -73,6 +74,19 @@
     if (text == null) return '';
     const chars = Array.from(String(text));
     return chars.length > max ? chars.slice(0, max).join('') + '…' : chars.join('');
+  }
+
+  // 节点标题：先按字数截（最多 max 个字），量出来比 maxWidth 宽就继续往少里截。
+  // 标题右对齐、右边缘固定，全是汉字的长昵称 10 个字会伸出画布左边（任务 14 截图实测）；measure 量不出宽度时只按字数截
+  function fitTitle(text, max, maxWidth, measure) {
+    let s = truncate(text, max);
+    const chars = Array.from(text == null ? '' : String(text));
+    let k = Math.min(max, chars.length);
+    while (k > 1 && num(measure(s)) > maxWidth) {
+      k--;
+      s = chars.slice(0, k).join('') + '…';
+    }
+    return s;
   }
 
   function toneOf(row) {
@@ -235,7 +249,8 @@
         const row = n.row, tone = n.tone, resumable = num(row.resumable) > 0;
         const dots = orbitCount(row);
         for (let j = 0; j < dots; j++) {
-          const a = j * 2.4 + t / (1500 + j * 37) + n.ph, r = 24 + (j % 5) * 4 + Math.sin(t / 400 + j) * 1.5;
+          // 轨道半径 23–28，封顶 28：6 个节点时间距约 65px，相邻两圈（2×28）之间仍留 8px 以上，压不到别的节点和标题
+          const a = j * 2.4 + t / (1500 + j * 37) + n.ph, r = 24 + (j % 5) * 0.75 + Math.sin(t / 400 + j);
           g.beginPath(); g.arc(n.x + Math.cos(a) * r, n.y + Math.sin(a) * r, 1.7, 0, 7);
           g.fillStyle = resumable ? 'rgba(232,169,58,.8)' : 'rgba(154,163,178,.8)'; g.fill();
         }
@@ -256,8 +271,12 @@
           g.beginPath(); g.arc(n.x, n.y, pr, 0, 7);
           g.strokeStyle = `rgba(${tone.rgb},${1 - (pr - 20) / 22})`; g.lineWidth = 1.5; g.stroke();
         }
-        g.font = `600 12px ${FONT}`; g.fillStyle = '#1F2937'; g.textAlign = 'left';
-        g.fillText(truncate(row.title), n.x - 104 < 8 ? 16 : n.x - 104, n.y - 34 < 12 ? n.y + 36 : n.y - 34);
+        // 标题在节点左侧、与节点垂直居中、右对齐，右边缘在 n.x - 40（绕行圈之外）；画完恢复原对齐设置
+        const align = g.textAlign, base = g.textBaseline;
+        g.font = `600 12px ${FONT}`; g.fillStyle = '#1F2937'; g.textAlign = 'right'; g.textBaseline = 'middle';
+        const room = n.x - 40 - 8;   // 左边留 8px
+        g.fillText(fitTitle(row.title, 10, room, (s) => { const m = g.measureText(s); return m && m.width; }), n.x - 40, n.y);
+        g.textAlign = align; g.textBaseline = base;
         g.font = `11px ${FONT}`; g.fillStyle = tone.hex; g.textAlign = 'center';
         g.fillText(String(Math.round(pct * 100)), n.x, n.y + 0.5);
       }
@@ -364,7 +383,7 @@
     };
   }
 
-  const api = { MAX_NODES, MAX_BURST, MAX_PARTICLES, stageNodes, orbitCount, newEvents, curvePoint, truncate, createStage };
+  const api = { MAX_NODES, MAX_BURST, MAX_PARTICLES, stageNodes, orbitCount, newEvents, curvePoint, truncate, fitTitle, createStage };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

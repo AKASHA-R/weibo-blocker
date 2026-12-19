@@ -9,10 +9,19 @@ test('stageNodes：最多 6 个，纵向等距；1 个时居中；more 是多出
   const r = ST.stageNodes(Array.from({ length: 9 }, (_, i) => row('t' + i)), 1000, 440);
   assert.strictEqual(r.nodes.length, 6);
   assert.strictEqual(r.more, 3);
-  assert.deepStrictEqual([r.nodes[0].x, r.nodes[0].y, r.nodes[5].y], [120, 56, 384]);
+  assert.deepStrictEqual([r.nodes[0].x, r.nodes[0].y, r.nodes[5].y], [168, 56, 384]);
   assert.strictEqual(ST.stageNodes([row('a')], 1000, 440).nodes[0].y, 220);
   assert.deepStrictEqual(ST.stageNodes([], 1000, 440), { nodes: [], more: 0 });
   assert.deepStrictEqual(ST.stageNodes(null, 1000, 440), { nodes: [], more: 0 });
+});
+
+test('stageNodes：6 个节点、画布高 440 时，相邻节点的 y 间距 ≥ 2×28 + 8（绕行圈半径封顶 28，互不相交）', () => {
+  const { nodes } = ST.stageNodes(Array.from({ length: 6 }, (_, i) => row('t' + i)), 1000, 440);
+  assert.strictEqual(nodes.length, 6);
+  for (let i = 1; i < nodes.length; i++) {
+    assert.ok(nodes[i].y - nodes[i - 1].y >= 2 * 28 + 8, `第 ${i - 1}、${i} 个节点间距 ${nodes[i].y - nodes[i - 1].y}`);
+    assert.strictEqual(nodes[i].x, 168);
+  }
 });
 
 test('orbitCount：每 4 人一个点，封顶 46，字段缺失按 0', () => {
@@ -50,6 +59,19 @@ test('curvePoint：u=0 在节点、u=1 在黑洞；truncate 超长加省略号',
   assert.strictEqual(ST.truncate('@一二三四五六七八九十 的关注'), '@一二三四五六七八九十 …');
   assert.strictEqual(ST.truncate('短'), '短');
   assert.strictEqual(ST.truncate(null), '');
+});
+
+test('fitTitle：最多 10 个字；量出来比可用宽度宽就再往少里截（左边不出画布）；量不出宽度时只按字数截', () => {
+  const m = (t) => Array.from(t).length * 12; // 每个字 12px（含省略号）
+  assert.strictEqual(ST.fitTitle('@某博主 的关注', 10, 120, m), '@某博主 的关注');
+  // 10 个字 + 省略号 = 132px > 120 → 截到 9 个字 + 省略号 = 120px
+  assert.strictEqual(ST.fitTitle('@示例很长的长昵称们 的关注', 10, 120, m), '@示例很长的长昵称…');
+  assert.ok(m(ST.fitTitle('@示例很长的长昵称们 的关注', 10, 120, m)) <= 120);
+  // 没超 10 个字但仍太宽：也截
+  assert.strictEqual(ST.fitTitle('一二三四五六七八九十', 10, 60, m), '一二三四…');
+  // 量不出宽度（桩画布）：只按字数截
+  assert.strictEqual(ST.fitTitle('@示例很长的长昵称们 的关注', 10, 120, () => undefined), '@示例很长的长昵称们…');
+  assert.strictEqual(ST.fitTitle(null, 10, 120, m), '');
 });
 
 // ───────── 引擎（桩画布） ─────────
@@ -258,18 +280,18 @@ test('createStage：reset() 清空粒子并让下一次 update 视为第一次�
   const e2 = makeEnv({ onPick: (id) => picked.push(id) });
   e2.stage.update({ status: 'running', rows: [row('a', { state: 'running' })], selectedId: 'a', events: [] });
   e2.tick(30);
-  e2.listeners.click({ clientX: 120, clientY: 220 });
+  e2.listeners.click({ clientX: 168, clientY: 220 });
   assert.deepStrictEqual(picked, ['a'], '对照：reset 前点得中');
   e2.stage.reset();
   e2.tick(120);
   assert.deepStrictEqual(counts(e2.stage._debug()), { particles: 0, real: 0 });
-  e2.listeners.click({ clientX: 120, clientY: 220 });
+  e2.listeners.click({ clientX: 168, clientY: 220 });
   assert.deepStrictEqual(picked, ['a'], 'reset 后旧节点点不中');
   // reset 与下一次 update 之间来一次 resize：也不能按旧模型把旧节点重新排出来
   e2.stage.resize();
   e2.tick(120);
   assert.deepStrictEqual(counts(e2.stage._debug()), { particles: 0, real: 0 });
-  e2.listeners.click({ clientX: 120, clientY: 220 });
+  e2.listeners.click({ clientX: 168, clientY: 220 });
   assert.deepStrictEqual(picked, ['a'], 'reset + resize 后旧节点仍点不中');
 
   // destroy 之后 reset 安全
@@ -280,16 +302,16 @@ test('createStage：reset() 清空粒子并让下一次 update 视为第一次�
 test('createStage：点击落在节点半径 26px 内 → onPick(该任务 id)；落在空白处不调用', () => {
   const picked = [];
   const env = makeEnv({ onPick: (id) => picked.push(id) });
-  // 两个节点：(120, 56) 与 (120, 384)
+  // 两个节点：(168, 56) 与 (168, 384)
   env.stage.update({ status: 'idle', rows: [row('a'), row('b')], events: [] });
   const click = env.listeners.click;
   assert.strictEqual(typeof click, 'function');
-  click({ clientX: 120 + 25, clientY: 56 });
-  click({ clientX: 120, clientY: 384 - 18 });
+  click({ clientX: 168 + 25, clientY: 56 });
+  click({ clientX: 168, clientY: 384 - 18 });
   assert.deepStrictEqual(picked, ['a', 'b']);
   click({ clientX: 600, clientY: 20 });
-  click({ clientX: 120 + 30, clientY: 56 });
-  click({ clientX: 120, clientY: 220 });
+  click({ clientX: 168 + 30, clientY: 56 });
+  click({ clientX: 168, clientY: 220 });
   assert.deepStrictEqual(picked, ['a', 'b']);
 });
 
