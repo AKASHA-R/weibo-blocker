@@ -686,14 +686,25 @@ test('onCommit 返回被拒绝的 promise：只告警，回复不变', async () 
 test('onCommit：在串行链内按提交顺序调用（并发 enqueue）', async () => {
   const store = memStore();
   const rawSet = store.set;
-  store.set = async function (o) { await new Promise((r) => setTimeout(r, 5)); return rawSet.call(this, o); };
+  const log = [];
+  store.set = async function (o) {
+    // 在调用时（而非完成时）记录：链外通知的变异里，第二次落盘会在第一次 onCommit 之前就开始
+    log.push('set:' + o[KEY].items.map((i) => i.uid).join(','));
+    await new Promise((r) => setTimeout(r, 5));
+    return rawSet.call(this, o);
+  };
   const calls = [];
-  const svc = createQueueService({ store, now: clock(), sleep: async () => {}, onCommit: (e) => calls.push(e) });
+  const svc = createQueueService({
+    store, now: clock(), sleep: async () => {},
+    onCommit: (e) => { log.push('onCommit:' + e.msg.source); calls.push(e); },
+  });
   await Promise.all([
     svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 'a' }, 1),
     svc.handle({ op: 'enqueue', myUid: '9', entries: ents(3), source: 'b' }, 2),
   ]);
   assert.deepStrictEqual(calls.map((c) => c.msg.source), ['a', 'b']);
+  // 「在链内」：第二次落盘开始之前，第一次的 onCommit 必须已经调用（严格交替）
+  assert.deepStrictEqual(log, ['set:1,2', 'onCommit:a', 'set:1,2,3', 'onCommit:b']);
   // 第二次的 before 就是第一次的 after
   assert.strictEqual(calls[1].before, calls[0].after);
 });

@@ -399,6 +399,30 @@ test('service worker：看板经 wb-dash 暂停/继续；有人待拉时不能�
   assert.deepStrictEqual(sw.removed, ['wb_task_9_follows:7']);
 });
 
+test('service worker：微博标签页持有执行权时看板暂停 → 吊销；继续后原标签页须重新 claim', async () => {
+  const sw = loadServiceWorker();
+  const tab = weiboSender('https://weibo.com/u/7', 5);
+  const dash = dashSender();
+  await sw.send({ type: 'wb-queue', op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, tab);
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab)).ok, true);
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'next', myUid: '9' }, tab)).item.uid, '1');
+
+  const p = await sw.send({ type: 'wb-dash', op: 'pause', myUid: '9' }, dash);
+  assert.strictEqual(p.state.status, 'paused');
+  assert.deepStrictEqual(await sw.send({ type: 'wb-queue', op: 'next', myUid: '9' }, tab), { stop: 'not-running' });
+
+  const g = await sw.send({ type: 'wb-dash', op: 'resume', myUid: '9' }, dash);
+  assert.strictEqual(g.state.status, 'running');
+  // 执行权已被吊销，且看板（-1）不会因 resume 拿到执行权：原标签页 next 被锁、sleep 不再继续
+  assert.deepStrictEqual(await sw.send({ type: 'wb-queue', op: 'next', myUid: '9' }, tab), { stop: 'lock' });
+  assert.deepStrictEqual(await sw.send({ type: 'wb-queue', op: 'sleep', myUid: '9', ms: 0 }, tab), { keepGoing: false });
+  // 经正常 claim 恢复
+  assert.strictEqual((await sw.send({ type: 'wb-queue', op: 'claim', myUid: '9' }, tab)).ok, true);
+  const n = await sw.send({ type: 'wb-queue', op: 'next', myUid: '9' }, tab);
+  assert.ok(n.item, JSON.stringify(n));
+  assert.strictEqual(n.stop, undefined);
+});
+
 test('service worker：wb-open-dashboard 用 runtime.getURL 打开 dashboard.html', async () => {
   const sw = loadServiceWorker();
   const r = await sw.send({ type: 'wb-open-dashboard' }, weiboSender());
