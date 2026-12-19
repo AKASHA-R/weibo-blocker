@@ -67,7 +67,9 @@
   function fetchNote(res) {
     const notes = [];
     if (res.endReason === 'ratelimited') notes.push(`抓取中途触发限流，只拿到 ${res.ids.length} 人`);
-    if (res.reachedWall && res.total != null) notes.push(`平台只开放 ${res.ids.length}/${res.total}（墙/博主自保护，官方页面同样看不到）`);
+    // max 截断时 reachedWall 也为真（core 按字面 ids<total 计算），那不是平台墙，不能这么说
+    if (res.endReason === 'max') notes.push(`已达本次抓取上限 ${res.ids.length}`);
+    else if (res.reachedWall && res.total != null) notes.push(`平台只开放 ${res.ids.length}/${res.total}（墙/博主自保护，官方页面同样看不到）`);
     return notes.length ? `（${notes.join('；')}）` : '';
   }
 
