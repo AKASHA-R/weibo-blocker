@@ -245,7 +245,257 @@ test('API_SPEC.following.label 读取 screen_name 作为显示名（字段来自
   assert.strictEqual(spec.label({ id: 1, screen_name: '示例用户一' }), '示例用户一');
 });
 
-test('API_SPEC.postLikers 不应定义 label（user.screen_name 字段未经真机实测确认，禁止凭空假设，见 docs/observations.md A.3 附注）', () => {
+test('API_SPEC.postLikers.label 读取 user.screen_name（A.6.3 已实测 resp.data[].user.screen_name 存在）', () => {
   const spec = require('../core.js').API_SPEC.postLikers;
-  assert.strictEqual(spec.label, undefined);
+  assert.strictEqual(typeof spec.label, 'function');
+  assert.strictEqual(spec.label({ user: { id: 8100000012, screen_name: 'sample_user_3' } }), 'sample_user_3');
+  assert.strictEqual(spec.label({ user: { id: 1 } }), '');
+  assert.strictEqual(spec.label({}), '');
+  assert.strictEqual(spec.label(null), '');
+});
+
+// ── 418 限流识别（A.6.4：限流时 /ajax/* 返回 HTTP 418 + 空 body）────────────
+
+async function withFetch(fake, fn) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = fake;
+  try { return await fn(); } finally { globalThis.fetch = originalFetch; }
+}
+
+test('weiboGet 遇到 HTTP 418 抛 RateLimitedError（code=RATE_LIMITED, status=418），不是普通 HTTP 错误', async () => {
+  const { weiboGet, RateLimitedError } = require('../core.js');
+  await withFetch(async () => ({ ok: false, status: 418, text: async () => '' }), async () => {
+    await assert.rejects(() => weiboGet('/ajax/statuses/likeShow?id=1'), (err) => {
+      assert.ok(err instanceof RateLimitedError);
+      assert.strictEqual(err.code, 'RATE_LIMITED');
+      assert.strictEqual(err.status, 418);
+      return true;
+    });
+  });
+});
+
+test('weiboPost 遇到 HTTP 418 抛 RateLimitedError', async () => {
+  const { weiboPost, RateLimitedError } = require('../core.js');
+  await withFetch(async () => ({ ok: false, status: 418, text: async () => '' }), async () => {
+    await assert.rejects(() => weiboPost('/ajax/statuses/filterUser', { uid: '1' }), (err) => {
+      assert.ok(err instanceof RateLimitedError);
+      assert.strictEqual(err.status, 418);
+      return true;
+    });
+  });
+});
+
+test('weiboGet 遇到非 418 的 HTTP 错误（404）仍是普通错误，不被当成限流', async () => {
+  const { weiboGet } = require('../core.js');
+  await withFetch(async () => ({ ok: false, status: 404, text: async () => '{}' }), async () => {
+    await assert.rejects(() => weiboGet('/ajax/x'), (err) => {
+      assert.notStrictEqual(err.code, 'RATE_LIMITED');
+      assert.match(err.message, /HTTP 404/);
+      return true;
+    });
+  });
+});
+
+
+// ── 2026-12-18 paginate 新策略（A.6.2：最后一页漏出 / 无墙抓全 / 418 部分返回 / 并发确定性）────────
+
+function makeClock() {
+  let t = 0; let seq = 0; let scheduled = false; const timers = [];
+  function pump() {
+    scheduled = false;
+    if (!timers.length) return;
+    timers.sort((a, b) => a.at - b.at || a.seq - b.seq);
+    const tm = timers.shift();
+    if (tm.at > t) t = tm.at;
+    tm.resolve();
+    schedule();
+  }
+  function schedule() { if (!scheduled && timers.length) { scheduled = true; setImmediate(pump); } }
+  const sleep = (ms) => new Promise((resolve) => { timers.push({ at: t + Math.max(0, ms || 0), seq: seq++, resolve }); schedule(); });
+  return { sleep, now: () => t };
+}
+
+// 模拟"真实墙"：pageCounts[页号] = 该页条数（未列出的页为空）；响应形状同 friendships/friends（扁平 users + total_number）。
+// 每页 id = 页号*1000 + 序号，保证跨页唯一、可从 id 反推页号。
+function makeWallApi({ total, pageCounts, delay, clock, failPages = {} }) {
+  const requested = [];
+  const fetchJson = async (url) => {
+    const page = Number(new URL('https://x.com' + url).searchParams.get('page'));
+    requested.push(page);
+    if (clock && delay) await clock.sleep(delay(page));
+    if (failPages[page]) throw failPages[page]();
+    const n = pageCounts[page] || 0;
+    const users = [];
+    for (let i = 0; i < n; i++) users.push({ id: page * 1000 + i, screen_name: `u${page}_${i}` });
+    return { ok: 1, users, total_number: total };
+  };
+  return { fetchJson, requested };
+}
+const flatSpec = {
+  url: (p) => `/ajax/friendships/friends?uid=1&count=20&page=${p}`, pageMode: 'page', initial: 1,
+  list: (r) => r.users || [], uid: (u) => u.id, label: (u) => u.screen_name || '', total: (r) => r.total_number, next: () => null,
+};
+function fakeThrottle(clock, extra = {}) {
+  const { createThrottle } = require('../core.js');
+  return createThrottle({ concurrency: 3, minIntervalMs: 250, sleep: clock.sleep, now: clock.now, ...extra });
+}
+function range(a, b) { const out = []; for (let i = a; i <= b; i++) out.push(i); return out; }
+function full(pages, n = 20) { const o = {}; for (const p of pages) o[p] = n; return o; }
+
+test('paginate 有墙：total=256，第 1–10 页有数据、11/12 空、第 13 页 16 人 → 必须拿到第 13 页（A.6.2 示例博主丁）', async () => {
+  const clock = makeClock();
+  const api = makeWallApi({ total: 256, pageCounts: { ...full(range(1, 10)), 13: 16 } });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: fakeThrottle(clock) });
+  assert.strictEqual(res.ids.length, 216);
+  assert.ok(res.ids.includes('13000') && res.ids.includes('13015'), '漏掉了第 13 页的漏出数据');
+  assert.strictEqual(res.labels.get('13015'), 'u13_15');
+  assert.strictEqual(res.total, 256);
+  assert.strictEqual(res.endReason, 'exhausted');
+  assert.strictEqual(res.reachedWall, true);
+  assert.deepStrictEqual([...new Set(api.requested)].sort((a, b) => a - b), range(1, 14));
+});
+
+test('paginate 有墙：total=485，数据在 1–10 和第 25 页 → 必须拿到第 25 页，且不扫 12–23（A.6.2 534 号）', async () => {
+  const clock = makeClock();
+  const api = makeWallApi({ total: 485, pageCounts: { ...full(range(1, 10)), 25: 2 } });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: fakeThrottle(clock) });
+  assert.strictEqual(res.ids.length, 202);
+  assert.ok(res.ids.includes('25000') && res.ids.includes('25001'));
+  assert.strictEqual(res.reachedWall, true);
+  assert.deepStrictEqual([...new Set(api.requested)].sort((a, b) => a - b), [...range(1, 11), 24, 25, 26]);
+});
+
+test('paginate 无墙（第 11 页非空，本人列表 total=300）→ 抓全 300，reachedWall=false', async () => {
+  const clock = makeClock();
+  const api = makeWallApi({ total: 300, pageCounts: full(range(1, 15)) });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: fakeThrottle(clock) });
+  assert.strictEqual(res.ids.length, 300);
+  assert.strictEqual(res.endReason, 'exhausted');
+  assert.strictEqual(res.reachedWall, false);
+  assert.deepStrictEqual([...new Set(api.requested)].sort((a, b) => a - b), range(1, 16));
+});
+
+test('paginate 并发下结果顺序按页号确定（与慢页先后无关），与串行结果完全一致', async () => {
+  const pageCounts = { ...full(range(1, 10)), 13: 16 };
+  // 页号越小越慢 → 完成顺序与页号相反
+  const c1 = makeClock();
+  const apiC = makeWallApi({ total: 256, pageCounts, clock: c1, delay: (p) => (20 - p) * 300 });
+  const conc = await paginate(flatSpec, { fetchJson: apiC.fetchJson, throttle: fakeThrottle(c1, { concurrency: 4, minIntervalMs: 0 }) });
+  const c2 = makeClock();
+  const apiS = makeWallApi({ total: 256, pageCounts });
+  const seq = await paginate(flatSpec, { fetchJson: apiS.fetchJson, throttle: fakeThrottle(c2, { concurrency: 1, minIntervalMs: 0 }) });
+  assert.deepStrictEqual(conc.ids, seq.ids);
+  const pagesOrder = conc.ids.map((id) => Math.floor(Number(id) / 1000));
+  assert.deepStrictEqual(pagesOrder, [...pagesOrder].sort((a, b) => a - b));
+  assert.deepStrictEqual(conc.ids.slice(0, 3), ['1000', '1001', '1002']);
+});
+
+test('paginate 跨页重复 id 按页号升序保留首次出现位置', async () => {
+  const clock = makeClock();
+  const fetchJson = async (url) => {
+    const page = Number(new URL('https://x.com' + url).searchParams.get('page'));
+    const users = { 1: [{ id: 1 }, { id: 2 }], 2: [{ id: 3 }, { id: 1 }], 3: [{ id: 2 }, { id: 4 }] }[page] || [];
+    return { users, total_number: 60 };
+  };
+  const res = await paginate(flatSpec, { fetchJson, throttle: fakeThrottle(clock) });
+  assert.deepStrictEqual(res.ids, ['1', '2', '3', '4']);
+});
+
+test('paginate max 截断：取页号顺序前 max 个，endReason=max，不把后面的页全抓一遍', async () => {
+  const clock = makeClock();
+  const api = makeWallApi({ total: 300, pageCounts: full(range(1, 15)) });
+  const res = await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: fakeThrottle(clock), max: 50 });
+  assert.strictEqual(res.ids.length, 50);
+  assert.strictEqual(res.endReason, 'max');
+  assert.deepStrictEqual(res.ids.slice(40), range(3000, 3009).map(String));
+  assert.ok(new Set(api.requested).size <= 6, `max=50 只需 3 页，实际请求了 ${[...new Set(api.requested)]}`);
+});
+
+test('paginate 中途某页 418 且 throttle 放弃 → 不抛，返回已抓到的部分，endReason=ratelimited，error=RateLimitedError', async () => {
+  const { RateLimitedError } = require('../core.js');
+  const clock = makeClock();
+  const api = makeWallApi({
+    total: 300, pageCounts: full(range(1, 15)),
+    failPages: { 4: () => new RateLimitedError('接口限流 HTTP 418', 418) },
+  });
+  const res = await paginate(flatSpec, {
+    fetchJson: api.fetchJson, throttle: fakeThrottle(clock, { cooldownBaseMs: 1000, maxCooldowns: 1 }),
+  });
+  assert.strictEqual(res.endReason, 'ratelimited');
+  assert.ok(res.error instanceof RateLimitedError);
+  assert.ok(res.ids.includes('1000') && res.ids.includes('3019'), '418 之前抓到的页被丢掉了');
+  assert.ok(!res.ids.some((id) => id.startsWith('4')), '第 4 页根本没拿到');
+  assert.ok(res.ids.length < 300);
+  assert.strictEqual(res.reachedWall, true);
+});
+
+test('paginate 第 1 页就 418 且放弃 → 返回空结果 endReason=ratelimited，不抛', async () => {
+  const { RateLimitedError } = require('../core.js');
+  const clock = makeClock();
+  const fetchJson = async () => { throw new RateLimitedError('418', 418); };
+  const res = await paginate(flatSpec, { fetchJson, throttle: fakeThrottle(clock, { cooldownBaseMs: 10, maxCooldowns: 0 }) });
+  assert.strictEqual(res.endReason, 'ratelimited');
+  assert.deepStrictEqual(res.ids, []);
+  assert.strictEqual(res.total, null);
+});
+
+test('paginate 抓取中 shouldStop → 返回已抓到的部分，endReason=stopped，不抛', async () => {
+  const clock = makeClock();
+  const api = makeWallApi({ total: 300, pageCounts: full(range(1, 15)) });
+  let done = 0;
+  const shouldStop = () => done >= 3;
+  const res = await paginate(flatSpec, {
+    fetchJson: async (u) => { const r = await api.fetchJson(u); done++; return r; },
+    throttle: fakeThrottle(clock, { shouldStop }), shouldStop,
+  });
+  assert.strictEqual(res.endReason, 'stopped');
+  assert.ok(res.ids.length >= 20 && res.ids.length < 300);
+  assert.ok(new Set(api.requested).size < 16);
+});
+
+test('paginate 中途某页 ok:0 类普通错误仍向上抛（铁律 H5），并发下也不吞', async () => {
+  const clock = makeClock();
+  const api = makeWallApi({
+    total: 300, pageCounts: full(range(1, 15)),
+    failPages: { 3: () => new Error('博主设置仅针对粉丝展示全部关注') },
+  });
+  await assert.rejects(() => paginate(flatSpec, { fetchJson: api.fetchJson, throttle: fakeThrottle(clock) }), /仅针对粉丝展示/);
+});
+
+test('paginate onProgress 每完成一页调一次，传 (已抓 ids 数, total)', async () => {
+  const clock = makeClock();
+  const api = makeWallApi({ total: 256, pageCounts: { ...full(range(1, 10)), 13: 16 } });
+  const calls = [];
+  await paginate(flatSpec, { fetchJson: api.fetchJson, throttle: fakeThrottle(clock), onProgress: (n, t) => calls.push([n, t]) });
+  assert.strictEqual(calls.length, new Set(api.requested).size);
+  assert.ok(calls.every(([, t]) => t === 256));
+  assert.deepStrictEqual(calls[calls.length - 1], [216, 256]);
+});
+
+test('paginate total 缺失 → 退回逐页顺序逻辑，遇空页即止', async () => {
+  const clock = makeClock();
+  const requested = [];
+  const fetchJson = async (url) => {
+    const page = Number(new URL('https://x.com' + url).searchParams.get('page'));
+    requested.push(page);
+    const n = page <= 3 ? 20 : 0;
+    const users = []; for (let i = 0; i < n; i++) users.push({ id: page * 1000 + i });
+    return { users };   // 无 total_number
+  };
+  const res = await paginate(flatSpec, { fetchJson, throttle: fakeThrottle(clock) });
+  assert.strictEqual(res.ids.length, 60);
+  assert.strictEqual(res.total, null);
+  assert.strictEqual(res.endReason, 'exhausted');
+  assert.strictEqual(res.reachedWall, false);
+  assert.deepStrictEqual(requested, [1, 2, 3, 4]);
+});
+
+test('paginate 用 throttle 发请求：并发不超过 throttle 的 concurrency', async () => {
+  const clock = makeClock();
+  let active = 0; let peak = 0;
+  const api = makeWallApi({ total: 300, pageCounts: full(range(1, 15)) });
+  const fetchJson = async (u) => { active++; peak = Math.max(peak, active); await clock.sleep(500); active--; return api.fetchJson(u); };
+  const res = await paginate(flatSpec, { fetchJson, throttle: fakeThrottle(clock, { concurrency: 3, minIntervalMs: 0 }) });
+  assert.strictEqual(res.ids.length, 300);
+  assert.strictEqual(peak, 3);
 });

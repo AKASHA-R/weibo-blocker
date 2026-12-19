@@ -29,3 +29,38 @@ test('常量取值符合 Global Constraints', () => {
   assert.strictEqual(LIMITS.LIKERS_DEFAULT_MAX, 500);
   assert.strictEqual(LIMITS.BLOCK_WARN_THRESHOLD, 200);
 });
+
+// ── 2026-12-18 提速/抓全：错误类型、常量（契约见 docs/superpowers/plans/2026-12-18-speed-completeness-namepage.md）──
+
+test('RateLimitedError 带 code=RATE_LIMITED 与 status，是 Error 子类', () => {
+  const { RateLimitedError } = require('../core.js');
+  const e = new RateLimitedError('限流了', 418);
+  assert.ok(e instanceof Error);
+  assert.ok(e instanceof RateLimitedError);
+  assert.strictEqual(e.code, 'RATE_LIMITED');
+  assert.strictEqual(e.status, 418);
+  assert.strictEqual(e.message, '限流了');
+});
+
+test('StoppedError 带 code=STOPPED，是 Error 子类', () => {
+  const { StoppedError } = require('../core.js');
+  const e = new StoppedError();
+  assert.ok(e instanceof Error);
+  assert.strictEqual(e.code, 'STOPPED');
+});
+
+test('LIMITS.PAGE_SIZE=20（服务端强制，A.6.2 #3）、WALL_PAGES=10（A.6.2 #1）', () => {
+  assert.strictEqual(LIMITS.PAGE_SIZE, 20);
+  assert.strictEqual(LIMITS.WALL_PAGES, 10);
+});
+
+test('SPEED_PRESETS / FETCH_PACING / COOLDOWN 取值与契约一致', () => {
+  const { SPEED_PRESETS, FETCH_PACING, COOLDOWN } = require('../core.js');
+  assert.deepStrictEqual(SPEED_PRESETS, {
+    safe: { concurrency: 1, minIntervalMs: 1000 },
+    normal: { concurrency: 4, minIntervalMs: 150 },
+    fast: { concurrency: 6, minIntervalMs: 60 },
+  });
+  assert.deepStrictEqual(FETCH_PACING, { concurrency: 3, minIntervalMs: 250 });
+  assert.deepStrictEqual(COOLDOWN, { baseMs: 60000, maxCooldowns: 3 });
+});

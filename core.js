@@ -11,7 +11,41 @@
     // paginate 的绝对页数硬顶：不依赖 max 参数、不依赖"整页零新增"判据的独立第二层保护，
     // 防止服务端返回异常数据（比如每页都返回看似新的 id）导致无限翻页。
     PAGINATE_HARD_PAGE_CAP: 2000,
+    // 服务端强制每页 20 条：count=50/100/200 每页仍只返回 20（docs/observations.md A.6.2 #3）。
+    PAGE_SIZE: 20,
+    // 非本人关注列表第 11 页起被墙（第 11 页到倒数第二页恒为空，A.6.2 #1）。
+    WALL_PAGES: 10,
   };
+
+  // 拉黑 POST 的速度档位（A.6.5：4 并发零间隔 ≈11 次/秒无 418；但不同新 uid 是否另有频控未测，故留余量）。
+  const SPEED_PRESETS = {
+    safe: { concurrency: 1, minIntervalMs: 1000 },
+    normal: { concurrency: 4, minIntervalMs: 150 },
+    fast: { concurrency: 6, minIntervalMs: 60 },
+  };
+  // 抓列表 GET 的节奏（A.6.4：单线程约 300 次 GET / 5 分钟就会 418）。
+  const FETCH_PACING = { concurrency: 3, minIntervalMs: 250 };
+  // 418 冷却（A.6.4：限流后 60s、120s 仍 418，182s 恢复）。
+  const COOLDOWN = { baseMs: 60000, maxCooldowns: 3 };
+
+  // 平台限流（HTTP 418，A.6.4）。throttle 据 code 识别并冷却重试。
+  class RateLimitedError extends Error {
+    constructor(message, status) {
+      super(message || `接口限流 HTTP ${status != null ? status : 418}`);
+      this.name = 'RateLimitedError';
+      this.code = 'RATE_LIMITED';
+      this.status = status != null ? status : 418;
+    }
+  }
+
+  // 用户点了停止（shouldStop() 为真）时中断排队/冷却等待。
+  class StoppedError extends Error {
+    constructor(message) {
+      super(message || '已停止');
+      this.name = 'StoppedError';
+      this.code = 'STOPPED';
+    }
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -33,6 +67,125 @@
   function log(...args) { console.log('[WB]', ...args); }
   function warn(...args) { console.warn('[WB]', ...args); }
 
+  // ── 节流器 ────────────────────────────────────────────────
+  // 契约见 docs/superpowers/plans/2026-12-18-speed-completeness-namepage.md「createThrottle」。
+  // - 并发上限 + 全局最小启动间隔；
+  // - fn 抛 RATE_LIMITED（HTTP 418，A.6.4）→ 全局冷却后重试同一个 fn，冷却后乘性降速且不回升；
+  // - 连续冷却（中间无任何成功）超过 maxCooldowns → reject 原错误；
+  // - 冷却/排队等待均可被 shouldStop() 中断（StoppedError）。
+  function createThrottle(opts = {}) {
+    let concurrency = Math.max(1, Math.floor(opts.concurrency || 1));
+    let minIntervalMs = Math.max(0, opts.minIntervalMs || 0);
+    const cooldownBaseMs = opts.cooldownBaseMs != null ? opts.cooldownBaseMs : COOLDOWN.baseMs;
+    const maxCooldowns = opts.maxCooldowns != null ? opts.maxCooldowns : COOLDOWN.maxCooldowns;
+    const shouldStop = opts.shouldStop || (() => false);
+    const onCooldown = opts.onCooldown || (() => {});
+    const doSleep = opts.sleep || sleep;
+    const now = opts.now || Date.now;
+
+    let active = 0;
+    let lastStart = -Infinity;
+    let consecutive = 0;     // 连续冷却次数（任一 fn 成功即清零）
+    let totalCooldowns = 0;  // 本 throttle 生命周期内累计冷却次数（snapshot 用）
+    let epoch = 0;           // 每开始一次冷却 +1；用于识别"冷却开始前就已发出的请求"返回的 418
+    let cooldownPromise = null;
+    let releaseWaiters = [];
+
+    function release() {
+      active--;
+      const ws = releaseWaiters;
+      releaseWaiters = [];
+      for (const w of ws) w();
+    }
+
+    // 先来先启动（FIFO）：只有队头去检查 停止/冷却/并发/间隔，其余排队者等轮到自己。
+    // 不排队的话，多个等间隔的任务醒来抢同一个启动时机，先提交的任务可能被一直插队（饿死），
+    // paginate 按页号顺序提交、指望低页先抓就落空了。
+    const queue = [];
+    function wakeHead() {
+      if (queue.length && queue[0].wake) { const w = queue[0].wake; queue[0].wake = null; w(); }
+    }
+
+    async function acquire() {
+      const ticket = { wake: null };
+      queue.push(ticket);
+      try {
+        while (queue[0] !== ticket) await new Promise((resolve) => { ticket.wake = resolve; });
+        while (true) {
+          if (shouldStop()) throw new StoppedError();
+          if (cooldownPromise) { await cooldownPromise; continue; }
+          if (active >= concurrency) {
+            await new Promise((resolve) => releaseWaiters.push(resolve));
+            continue;
+          }
+          const wait = lastStart + minIntervalMs - now();
+          if (wait > 0) { await doSleep(Math.min(wait, 1000)); continue; }
+          active++;
+          lastStart = now();
+          return;
+        }
+      } finally {
+        queue.splice(queue.indexOf(ticket), 1);
+        wakeHead();
+      }
+    }
+
+    function startCooldown() {
+      consecutive++;
+      totalCooldowns++;
+      epoch++;
+      const ms = cooldownBaseMs * Math.pow(2, consecutive - 1);
+      const nth = consecutive;
+      warn(`触发限流，第 ${nth} 次冷却 ${ms}ms`);
+      try { onCooldown(ms, nth); } catch (e) { warn('onCooldown 回调异常', e); }
+      cooldownPromise = (async () => {
+        try {
+          let remaining = ms;
+          while (remaining > 0) {
+            if (shouldStop()) throw new StoppedError();
+            const slice = Math.min(1000, remaining);
+            await doSleep(slice);
+            remaining -= slice;
+          }
+          // 乘性降速，本 throttle 生命周期内不回升
+          minIntervalMs *= 2;
+          concurrency = Math.max(1, Math.floor(concurrency / 2));
+        } finally {
+          cooldownPromise = null;
+        }
+      })();
+      return cooldownPromise;
+    }
+
+    async function run(fn) {
+      while (true) {
+        await acquire();
+        const startEpoch = epoch;
+        let result;
+        try {
+          result = await fn();
+        } catch (err) {
+          release();
+          if (!(err && err.code === 'RATE_LIMITED')) throw err;
+          if (cooldownPromise) { await cooldownPromise; continue; }   // 已有冷却在进行：一起等
+          if (startEpoch !== epoch) continue;                        // 本请求发出后已冷却过一轮：直接重试
+          if (consecutive >= maxCooldowns) throw err;                // 连续冷却超限：放弃
+          await startCooldown();
+          continue;
+        }
+        release();
+        consecutive = 0;
+        return result;
+      }
+    }
+
+    function snapshot() {
+      return { concurrency, minIntervalMs, cooldowns: totalCooldowns };
+    }
+
+    return { run, snapshot };
+  }
+
   // ── 接口层 ────────────────────────────────────────────────
   const ORIGIN = 'https://weibo.com';
 
@@ -45,6 +198,11 @@
   async function weiboGet(path) {
     const res = await fetch(ORIGIN + path, { credentials: 'include', headers: GET_HEADERS });
     const text = await res.text();
+    // 418 = 平台限流（A.6.4），必须在 !res.ok 通用分支之前识别，交给 throttle 冷却重试。
+    if (res.status === 418) {
+      warn('weiboGet 触发限流 HTTP 418', path);
+      throw new RateLimitedError('接口限流 HTTP 418，请稍后再试', 418);
+    }
     if (!res.ok) {
       warn('weiboGet HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
       throw new Error(`接口返回 HTTP ${res.status}`);
@@ -81,6 +239,11 @@
       body: new URLSearchParams(bodyObj).toString(),
     });
     const text = await res.text();
+    // 418 = 平台限流（A.6.4），必须在 !res.ok 通用分支之前识别，交给 throttle 冷却重试。
+    if (res.status === 418) {
+      warn('weiboPost 触发限流 HTTP 418', path);
+      throw new RateLimitedError('接口限流 HTTP 418，请稍后再试', 418);
+    }
     if (!res.ok) {
       warn('weiboPost HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
       throw new Error(`接口返回 HTTP ${res.status}`);
@@ -116,14 +279,187 @@
       uid: (u) => u.user.id,                         // 每条记录的 uid 恒嵌在 .user 下
       total: (r) => r && r.total_number,
       next: () => null,
-      // 无 label：resp.data[].user.screen_name 是否存在未经真机实测确认（见 docs/observations.md A.3 附注），
-      // 按铁律不凭空假设，拉黑点赞者的审核弹窗对这份名单只展示 UID + 主页链接。
+      // 显示名：docs/observations.md A.6.3（2026-12-18 真机）已实测 resp.data[].user.screen_name 存在。
+      label: (u) => (u && u.user && u.user.screen_name) || '',
     },
     // commentLikers 已砍：/ajax/comments/attitudes、/ajax/comments/likeShow、/ajax/comments/like
     // 实测均 404，前端 bundle 亦无任何调用点，见 docs/observations.md A.4。
   };
 
   async function paginate(spec, opts = {}) {
+    if (spec.pageMode === 'page') return paginatePages(spec, opts);
+    return paginateSequential(spec, opts);
+  }
+
+  function rangeInclusive(a, b) {
+    const out = [];
+    for (let i = a; i <= b; i++) out.push(i);
+    return out;
+  }
+
+  // 页模式新策略（docs/observations.md A.6.2，契约见 2026-12-18 设计文档）：
+  //  1. 先抓第 1 页拿 total；total 缺失则退回逐页顺序（遇空页 / 整页零新增即止）。
+  //  2. lastPage = ceil(total/PAGE_SIZE)，经 throttle 并发抓 2..min(lastPage, WALL_PAGES)，
+  //     lastPage > WALL_PAGES 时把第 WALL_PAGES+1 页一起抓（用来判断有没有墙）。
+  //  3. 第 WALL_PAGES+1 页非空 → 无墙（本人列表），抓剩余 WALL_PAGES+2..lastPage+1；
+  //     为空 → 有墙，只探测 {lastPage-1, lastPage, lastPage+1} 中 > WALL_PAGES+1 的"漏出页"。
+  //  4. 结果按页号升序 + 页内顺序去重合并（并发不改变结果顺序），max 截断在合并后做。
+  //  5. 418 被 throttle 重试到放弃 → 返回已抓部分（endReason='ratelimited'）；StoppedError → 'stopped'；
+  //     其他错误（含 ok:0 的 H5 隐私错误）照旧向上抛——铁律。
+  async function paginatePages(spec, opts) {
+    const { onProgress, shouldStop, max = Infinity } = opts;
+    const doFetch = opts.fetchJson || weiboGet;
+    const throttle = opts.throttle || createThrottle({ ...FETCH_PACING, shouldStop });
+    const isStopped = () => !!(shouldStop && shouldStop());
+    const CAP = LIMITS.PAGINATE_HARD_PAGE_CAP;
+    const W = LIMITS.WALL_PAGES;
+    const SKIP = {};
+
+    const pagesData = new Map();   // 页号 → 该页 users[]
+    const progressSeen = new Set();
+    let total = null;
+    let failure = null;
+    let hardcapped = false;
+
+    // 错误优先级：普通错误（必须上抛）> 限流 > 停止
+    const rank = (e) => (e && e.code === 'STOPPED' ? 1 : e && e.code === 'RATE_LIMITED' ? 2 : 3);
+    function recordFailure(e) { if (!failure || rank(e) > rank(failure)) failure = e; }
+
+    // 从第 1 页起连续已抓到的页里，去重 id 数是否已够 max。够了就不再发新请求——
+    // 因为合并按页号升序，前缀已够时后面的页不影响结果，确定性不受影响。
+    function prefixSatisfied() {
+      if (!Number.isFinite(max)) return false;
+      const seen = new Set();
+      for (let p = 1; pagesData.has(p); p++) {
+        for (const u of pagesData.get(p)) {
+          const id = normalizeUid(spec.uid(u));
+          if (id) seen.add(id);
+        }
+        if (seen.size >= max) return true;
+      }
+      return false;
+    }
+
+    async function fetchPage(p) {
+      if (failure || prefixSatisfied()) return;
+      if (isStopped()) { recordFailure(new StoppedError()); return; }
+      try {
+        const resp = await throttle.run(async () => {
+          if (failure || prefixSatisfied()) return SKIP;
+          if (isStopped()) throw new StoppedError();
+          return doFetch(spec.url(p, opts.arg));
+        });
+        if (resp === SKIP) return;
+        const users = spec.list(resp) || [];
+        if (p === 1) {
+          const t = spec.total(resp);
+          const n = t == null ? NaN : Number(t);
+          total = Number.isFinite(n) ? n : null;
+        }
+        pagesData.set(p, users);
+        for (const u of users) {
+          const id = normalizeUid(spec.uid(u));
+          if (id) progressSeen.add(id);
+        }
+        if (onProgress) onProgress(Math.min(progressSeen.size, max), total);
+      } catch (e) {
+        recordFailure(e);
+      }
+    }
+
+    // 并发抓一组页；页号受 PAGINATE_HARD_PAGE_CAP 约束（超出的页不抓，记 hardcap）。
+    async function fetchAll(list) {
+      const todo = list.filter((p) => p >= 1 && !pagesData.has(p));
+      const allowed = todo.filter((p) => p <= CAP);
+      if (allowed.length < todo.length) hardcapped = true;
+      if (!allowed.length) return;
+      const snap = throttle.snapshot ? throttle.snapshot() : null;
+      const workers = Math.max(1, Math.min(allowed.length, (snap && snap.concurrency) || 1));
+      let next = 0;
+      await Promise.all(Array.from({ length: workers }, async () => {
+        while (next < allowed.length && !failure) await fetchPage(allowed[next++]);
+      }));
+    }
+
+    // total 缺失时的旧逻辑：逐页顺序，遇空页或整页零新增即止。
+    async function sequentialRest() {
+      const seen = new Set();
+      const countNew = (users) => {
+        let added = 0;
+        for (const u of users) {
+          const id = normalizeUid(spec.uid(u));
+          if (id && !seen.has(id)) { seen.add(id); added++; }
+        }
+        return added;
+      };
+      let p = 1;
+      let users = pagesData.get(1);
+      while (users.length > 0 && countNew(users) > 0) {
+        if (p + 1 > CAP) { hardcapped = true; break; }
+        p += 1;
+        await fetchPage(p);
+        if (failure || !pagesData.has(p)) break;
+        users = pagesData.get(p);
+      }
+    }
+
+    await fetchAll([1]);
+    if (!failure && pagesData.has(1)) {
+      if (total == null) {
+        await sequentialRest();
+      } else {
+        const lastPage = Math.ceil(total / LIMITS.PAGE_SIZE);
+        const firstBatch = rangeInclusive(2, Math.min(lastPage, W));
+        if (lastPage > W) firstBatch.push(W + 1);
+        await fetchAll(firstBatch);
+        if (!failure && lastPage > W && pagesData.has(W + 1)) {
+          if (pagesData.get(W + 1).length > 0) {
+            await fetchAll(rangeInclusive(W + 2, lastPage + 1));           // 无墙：抓全
+          } else {
+            await fetchAll([lastPage - 1, lastPage, lastPage + 1].filter((p) => p > W + 1)); // 有墙：只探测漏出页
+          }
+        }
+      }
+    }
+
+    if (failure && rank(failure) === 3) throw failure;
+
+    const ids = [];
+    const labels = new Map();
+    const seen = new Set();
+    const sortedPages = [...pagesData.keys()].sort((a, b) => a - b);
+    outer:
+    for (const p of sortedPages) {
+      for (const u of pagesData.get(p)) {
+        if (ids.length >= max) break outer;
+        const id = normalizeUid(spec.uid(u));
+        if (id && !seen.has(id)) {
+          seen.add(id); ids.push(id);
+          if (spec.label) {
+            const lbl = spec.label(u);
+            if (lbl) labels.set(id, lbl);
+          }
+        }
+      }
+    }
+
+    let endReason;
+    if (failure && !prefixSatisfied()) endReason = failure.code === 'RATE_LIMITED' ? 'ratelimited' : 'stopped';
+    else if (ids.length >= max) endReason = 'max';
+    else if (hardcapped) endReason = 'hardcap';
+    else endReason = 'exhausted';
+    if (endReason === 'hardcap') warn(`paginate 已达硬性页数上限 ${CAP}，强制终止（可能是服务端返回异常数据）`);
+    if (endReason === 'ratelimited') warn(`paginate 触发限流且冷却重试后仍失败，返回已抓到的 ${ids.length} 个`);
+
+    const reachedWall = total != null && ids.length < total;
+    if (reachedWall) log(`已达平台可翻上限 ${ids.length}，total 自报 ${total}`);
+    const result = { ids, total, pages: pagesData.size, endReason, reachedWall, labels };
+    if (endReason === 'ratelimited') result.error = failure;
+    return result;
+  }
+
+  // 旧的顺序翻页逻辑，现仅用于 pageMode==='cursor'（契约：cursor 分支保持不动）。
+  async function paginateSequential(spec, opts = {}) {
     const { onProgress, shouldStop, max = Infinity } = opts;
     const doFetch = opts.fetchJson || weiboGet;
     const ids = [];
@@ -179,7 +515,7 @@
     return { ids, total, pages, endReason, reachedWall, labels };
   }
 
-  const api = { RATE, LIMITS, sleep, getXsrfToken, normalizeUid, log, warn,
+  const api = { RATE, LIMITS, SPEED_PRESETS, FETCH_PACING, COOLDOWN, RateLimitedError, StoppedError, createThrottle, sleep, getXsrfToken, normalizeUid, log, warn,
     weiboGet, weiboPost, API_SPEC, paginate };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
