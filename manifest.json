@@ -21,7 +21,7 @@
     },
     {
       "matches": ["https://weibo.com/*", "https://*.weibo.com/*"],
-      "js": ["core.js", "uid.js", "whitelist.js", "blockedcache.js", "blocker.js", "likers.js", "ui.js", "content.js"],
+      "js": ["core.js", "uid.js", "whitelist.js", "blockedcache.js", "blocker.js", "likers.js", "queuerunner.js", "ui.js", "content.js"],
       "run_at": "document_idle"
     }
   ],

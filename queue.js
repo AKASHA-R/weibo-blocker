@@ -1,0 +1,350 @@
+'use strict';
+// 后台拉黑队列：纯状态迁移（本文件上半）。
+// 设计见 docs/superpowers/specs/2026-12-18-background-block-queue-design.md，
+// 计划见 docs/superpowers/plans/2026-12-18-background-block-queue.md。
+// 所有函数都是纯函数：不修改入参，返回新对象。队列状态只归后台服务所有，内容脚本不直接读写存储。
+(function (root) {
+  const core = (typeof module !== 'undefined' && module.exports) ? require('./core.js') : root;
+  const N = core.normalizeUid;
+
+  const TRIAL_LIMIT = 300;               // 首次试跑闸门：累计发出 300 个拉黑请求自动暂停
+  const FAIL_ABORT = 3;                  // 连续失败（fail/transient）3 次自动暂停，同 blocker.js
+  const WHITELIST_MAX_AGE_MS = 3600000;  // 运行中白名单超过 1 小时在下一个人之前再刷新
+  const LEASE_MS = 30000;                // 执行权租约 30 秒无续约即失效
+
+  // 计入"发出的拉黑请求"（试跑闸门）的结果；skipped 没发请求，不算
+  const SENT_RESULTS = new Set(['ok', 'already', 'fail', 'transient']);
+  const KNOWN_RESULTS = new Set(['ok', 'already', 'fail', 'transient', 'skipped']);
+
+  function emptyState() {
+    return {
+      items: [],
+      status: 'idle',
+      pause: null,
+      counts: { done: 0, already: 0, failed: 0, skipped: 0 },
+      failed: [],
+      consecutiveFail: 0,
+      trial: { sent: 0, passed: false },
+    };
+  }
+
+  // 浅层逐级拷贝：Item / FailedItem 本身视为不可变（从不原地修改），只拷贝容器
+  function clone(state) {
+    return {
+      ...state,
+      items: state.items.slice(),
+      pause: state.pause ? { ...state.pause } : null,
+      counts: { ...state.counts },
+      failed: state.failed.slice(),
+      trial: { ...state.trial },
+    };
+  }
+
+  function head(state) {
+    return (state && state.items && state.items.length) ? state.items[0] : null;
+  }
+
+  function enqueue(state, entries, source, now) {
+    const s = clone(state);
+    const inQueue = new Set(s.items.map((i) => i.uid));
+    const taken = new Set();
+    let added = 0, dupes = 0;
+    for (const entry of entries || []) {
+      const uid = N(entry && entry.uid);
+      if (!uid) continue;                                  // 空 uid 直接丢弃，不计入 added/dupes
+      if (inQueue.has(uid)) { dupes++; continue; }
+      inQueue.add(uid);
+      taken.add(uid);
+      s.items.push({ uid, label: String((entry && entry.label) || ''), source: String(source || ''), addedAt: now });
+      added++;
+    }
+    // 已在失败列表里的人重新入队：从失败列表收回，避免同一人同时出现在两处
+    if (taken.size) s.failed = s.failed.filter((f) => !taken.has(f.uid));
+    // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
+    if (s.status === 'idle' && s.items.length) s.status = 'running';
+    return { state: s, added, dupes };
+  }
+
+  function applyResult(state, uid, result, now) {
+    const h = head(state);
+    // 上报到达时队列已被清空 / 该人已不在队头（例如别的标签页点了清空）：忽略，不复活、不计数
+    if (!h || h.uid !== N(uid) || !KNOWN_RESULTS.has(result)) return state;
+    const s = clone(state);
+
+    if (SENT_RESULTS.has(result)) s.trial.sent++;
+
+    if (result === 'ok' || result === 'already') {
+      s.items.shift();
+      s.counts.done++;                                     // done = 成功总数，already 是其子集
+      if (result === 'already') s.counts.already++;
+      s.consecutiveFail = 0;
+    } else if (result === 'skipped') {
+      s.items.shift();
+      s.counts.skipped++;
+    } else if (result === 'fail') {
+      s.items.shift();
+      s.failed.push({ ...h, failedAt: now });
+      s.counts.failed++;
+      s.consecutiveFail++;
+    } else if (result === 'transient') {
+      s.consecutiveFail++;                                 // 留在队头，不进失败列表
+    }
+
+    // 自动暂停只在运行中触发：用户已暂停时不改写原因
+    if (s.status === 'running') {
+      if (s.consecutiveFail >= FAIL_ABORT) {
+        s.status = 'paused'; s.pause = { code: 'fails', at: now };
+      } else if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT && SENT_RESULTS.has(result)) {
+        s.status = 'paused'; s.pause = { code: 'trial', at: now };
+      } else if (!s.items.length) {
+        s.status = 'idle';
+      }
+    }
+    return s;
+  }
+
+  function pauseQueue(state, code, now) {
+    const s = clone(state);
+    if (s.status === 'paused') return s;                   // 已暂停：保留第一个原因（如 trial 不被 user 覆盖）
+    s.status = 'paused';
+    s.pause = { code, at: now };
+    return s;
+  }
+
+  function resumeQueue(state) {
+    const s = clone(state);
+    if (s.status !== 'paused') return s;
+    if (s.pause && s.pause.code === 'trial') s.trial.passed = true;   // 试跑暂停后点继续 = 试跑通过
+    s.pause = null;
+    s.consecutiveFail = 0;                                 // 用户确认后重新计数，避免继续后第一次失败就再停
+    s.status = s.items.length ? 'running' : 'idle';
+    return s;
+  }
+
+  function clearQueue(state) {
+    const s = clone(state);
+    const fresh = emptyState();
+    s.items = [];
+    s.failed = [];
+    s.counts = fresh.counts;
+    s.consecutiveFail = 0;
+    // 暂停只有用户点「继续」能解除：暂停中清空只清名单与计数，status/pause 原样保留，
+    // 否则「清空 + 再入队」会绕过风控/连续失败/试跑暂停直接开跑
+    if (s.status !== 'paused') { s.pause = null; s.status = 'idle'; }
+    return s;                                              // trial 保留：清空不重置试跑进度与通过标记
+  }
+
+  function requeueFailed(state, now) {
+    const s = clone(state);
+    if (!s.failed.length) return s;
+    const inQueue = new Set(s.items.map((i) => i.uid));
+    for (const f of s.failed) {
+      if (inQueue.has(f.uid)) continue;
+      inQueue.add(f.uid);
+      const { failedAt, ...item } = f;                     // eslint-disable-line no-unused-vars
+      s.items.push({ ...item, addedAt: now });
+    }
+    s.failed = [];
+    if (s.status === 'idle' && s.items.length) s.status = 'running';
+    return s;
+  }
+
+  // ── 后台服务（本文件下半）：持久化 + 执行权租约 + 消息处理 ─────────────
+  // 只在扩展后台（service worker）里实例化一份；内容脚本经 chrome.runtime 消息访问。
+  // 执行权（租约）只存内存：后台被休眠重启后租约丢失，由原执行标签页的下一条消息重新取得。
+  // 吊销：暂停/清空/自动暂停/跑空会打断当前这次开跑。被打断的标签页即使之后队列又变回 running，
+  // 也只能经新的 claim 重新开跑（执行器每次开跑都强制刷新白名单），旧执行器的 next/sleep/report
+  // 不再授予它执行权。吊销同样只存内存：后台重启后清空，不妨碍原标签页续跑。
+
+  const AUTO_PAUSE_CODES = new Set(['ratelimited', 'whitelist']);
+  const MAX_SLEEP_MS = 1000;
+  const storeKey = (myUid) => `wb_queue_${myUid}`;
+
+  // 存储里读出的对象补齐缺省字段，防止旧版本/损坏数据让纯函数崩溃
+  function reviveState(raw) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items)) return emptyState();
+    const base = emptyState();
+    return {
+      ...base,
+      ...raw,
+      counts: { ...base.counts, ...(raw.counts || {}) },
+      failed: Array.isArray(raw.failed) ? raw.failed : [],
+      trial: { ...base.trial, ...(raw.trial || {}) },
+    };
+  }
+
+  function createQueueService(opts) {
+    const store = opts.store;
+    const now = opts.now || (() => Date.now());
+    const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+
+    const states = new Map();   // myUid -> State（已从存储加载的）
+    const leases = new Map();   // myUid -> { tabId, until }
+    const chains = new Map();   // myUid -> Promise（同一账号的消息串行处理）
+    const holders = new Map();  // myUid -> Set<tabId>：本次运行以来取得过执行权的标签页
+    const revoked = new Map();  // myUid -> Set<tabId>：被打断的标签页，须重新 claim 才能再取得执行权
+    // 已关闭的标签页：Chrome 同一浏览器会话内不复用标签页 id，关闭后它迟到的消息（如关闭时正在睡眠的 sleep）
+    // 一律不得再取得执行权，否则会给死标签页续上 30 秒租约、挡住别的标签页接手。只存内存，后台重启后清空。
+    const closedTabs = new Set();
+
+    function holder(myUid) {
+      const l = leases.get(myUid);
+      if (!l) return null;
+      if (now() > l.until) { leases.delete(myUid); return null; }
+      return l.tabId;
+    }
+    const setOf = (m, myUid) => { if (!m.has(myUid)) m.set(myUid, new Set()); return m.get(myUid); };
+    function grant(myUid, tabId) {
+      leases.set(myUid, { tabId, until: now() + LEASE_MS });
+      setOf(holders, myUid).add(tabId);
+    }
+    function release(myUid) { leases.delete(myUid); }
+    // 停止型释放：释放执行权，并吊销本次运行里取得过执行权的所有标签页（含租约已过期但执行器可能还活着的）
+    function revoke(myUid) {
+      leases.delete(myUid);
+      const r = setOf(revoked, myUid);
+      for (const t of setOf(holders, myUid)) r.add(t);
+      holders.delete(myUid);
+    }
+    const isRevoked = (myUid, tabId) => revoked.has(myUid) && revoked.get(myUid).has(tabId);
+    const runnable = (s) => s.status === 'running' && s.items.length > 0;
+    // 持有者续约；无人持有（含后台重启后）且队列可跑、且该标签页未被吊销时授予给 tabId。返回当前持有者
+    function touch(myUid, tabId, s) {
+      const h = holder(myUid);
+      if (closedTabs.has(tabId)) return h;
+      if (h === tabId || (h === null && tabId != null && runnable(s) && !isRevoked(myUid, tabId))) {
+        grant(myUid, tabId);
+        return tabId;
+      }
+      return h;
+    }
+
+    async function load(myUid) {
+      if (states.has(myUid)) return states.get(myUid);
+      const key = storeKey(myUid);
+      const rec = (await store.get(key)) || {};
+      const s = reviveState(rec[key]);
+      states.set(myUid, s);
+      return s;
+    }
+    // 让队列前进的操作：先落盘再提交到内存，落盘失败则内存不前进，保持两者一致
+    async function commit(myUid, next) {
+      await store.set({ [storeKey(myUid)]: next });
+      states.set(myUid, next);
+      return next;
+    }
+    // 让队列停下的操作（暂停/自动暂停/清空）：先改内存并吊销执行权，再落盘。
+    // 落盘失败也照样停（否则用户点了暂停执行器还在跑），只在回复里附 persistError。
+    async function commitStop(myUid, next) {
+      states.set(myUid, next);
+      revoke(myUid);
+      try {
+        await store.set({ [storeKey(myUid)]: next });
+        return { state: next };
+      } catch (e) {
+        return { state: next, persistError: String((e && e.message) || e) };
+      }
+    }
+
+    function serial(myUid, fn) {
+      const prev = chains.get(myUid) || Promise.resolve();
+      const run = prev.then(fn, fn);
+      chains.set(myUid, run.catch(() => {}));
+      return run;
+    }
+
+    async function process(msg, myUid, tabId) {
+      const s = await load(myUid);
+      switch (msg.op) {
+        case 'get':
+          return { state: s };
+        case 'enqueue': {
+          const r = enqueue(s, msg.entries, msg.source, now());
+          await commit(myUid, r.state);
+          return { state: r.state, added: r.added, dupes: r.dupes };
+        }
+        case 'pause':
+          return commitStop(myUid, pauseQueue(s, 'user', now()));
+        case 'resume':
+          return { state: await commit(myUid, resumeQueue(s)) };
+        case 'clear':
+          return commitStop(myUid, clearQueue(s));
+        case 'requeueFailed':
+          return { state: await commit(myUid, requeueFailed(s, now())) };
+        case 'claim': {
+          const h = holder(myUid);
+          const ok = runnable(s) && (h === null || h === tabId) && tabId != null && !closedTabs.has(tabId);
+          if (ok) {                                        // 新一次开跑：解除该标签页的吊销
+            if (revoked.has(myUid)) revoked.get(myUid).delete(tabId);
+            grant(myUid, tabId);
+          }
+          return { ok, state: s };
+        }
+        case 'next': {
+          if (!s.items.length) { if (holder(myUid) === tabId) release(myUid); return { stop: 'empty' }; }
+          if (s.status !== 'running') { if (holder(myUid) === tabId) release(myUid); return { stop: 'not-running' }; }
+          if (touch(myUid, tabId, s) !== tabId) return { stop: 'lock' };
+          return { item: head(s) };
+        }
+        case 'report': {
+          const h = holder(myUid);
+          // 只拒绝"别的标签页正持有执行权"的情况；无人持有（后台重启、刚被暂停）时照收，
+          // applyResult 自己会忽略不在队头的 uid，不会复活或重复计数
+          if (h !== null && h !== tabId) return { stop: 'lock' };
+          const next = applyResult(s, msg.uid, msg.result, now());
+          if (next !== s) await commit(myUid, next);
+          // 本次上报让队列停下（自动暂停 fails/trial，或跑空转 idle）：本次运行到此结束，
+          // 之后即使用户点继续/再入队，也要走新的 claim 开跑
+          if (s.status === 'running' && next.status !== 'running') revoke(myUid);
+          else touch(myUid, tabId, next);
+          return { state: next };
+        }
+        case 'autoPause': {
+          if (!AUTO_PAUSE_CODES.has(msg.code)) return { error: `未知的自动暂停原因：${msg.code}` };
+          return commitStop(myUid, pauseQueue(s, msg.code, now()));
+        }
+        case 'sleepCheck':
+          return { keepGoing: touch(myUid, tabId, s) === tabId && s.status === 'running' };
+        default:
+          return { error: `未知的队列操作：${msg.op}` };
+      }
+    }
+
+    const OPS = new Set(['get', 'enqueue', 'pause', 'resume', 'clear', 'requeueFailed',
+      'claim', 'next', 'report', 'autoPause', 'sleep']);
+
+    async function handle(msg, tabId) {
+      if (!msg || typeof msg !== 'object') return { error: '消息格式错误' };
+      const myUid = N(msg.myUid);
+      if (!myUid) return { error: 'myUid 为空，拒绝操作队列' };
+      if (!OPS.has(msg.op)) return { error: `未知的队列操作：${msg.op}` };
+      try {
+        if (msg.op === 'sleep') {
+          // 睡眠在串行链之外进行：睡眠期间到达的暂停/清空等消息不被阻塞，醒来再判断是否继续
+          const ms = Math.min(Math.max(0, Number(msg.ms) || 0), MAX_SLEEP_MS);
+          await sleep(ms);
+          return await serial(myUid, () => process({ op: 'sleepCheck' }, myUid, tabId));
+        }
+        return await serial(myUid, () => process(msg, myUid, tabId));
+      } catch (e) {
+        return { error: String((e && e.message) || e) };
+      }
+    }
+
+    function tabRemoved(tabId) {
+      closedTabs.add(tabId);
+      for (const [myUid, l] of leases) if (l.tabId === tabId) leases.delete(myUid);
+      for (const m of [holders, revoked]) for (const set of m.values()) set.delete(tabId);
+    }
+
+    return { handle, tabRemoved };
+  }
+
+  const api = {
+    TRIAL_LIMIT, FAIL_ABORT, WHITELIST_MAX_AGE_MS, LEASE_MS,
+    emptyState, head, enqueue, applyResult, pauseQueue, resumeQueue, clearQueue, requeueFailed,
+    createQueueService,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else Object.assign(root, api);
+})(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : (typeof self !== 'undefined' ? (self.WB = self.WB || {}) : {}));

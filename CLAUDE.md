@@ -1,16 +1,17 @@
 # weibo-blocker
 
-Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过我已关注的人），微博操作栏一键拉黑帖子点赞者；两个入口都在实际拉黑前弹窗展示名单供人工审核确认（已排除白名单）。纯 vanilla JS，无构建。
+Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过我已关注的人），微博操作栏一键拉黑帖子点赞者；两个入口都先弹窗展示名单供人工审核确认（已排除白名单），确认后加入按账号持久化的后台拉黑队列，由某个微博标签页以每秒 1 个的速度自动拉完（右下角常驻小条可暂停/继续/清空）。纯 vanilla JS，无构建。
 
 ## 铁律
 
 - **接口事实只认 `docs/observations.md`，不得凭空假设或抄 spec 猜测值。** 任何改动 `core.js` 的 `API_SPEC` / 新增接口调用，先去这份文件核对端点、参数、分页机制、响应结构，跟真实情况不一致就先重新实测校准，再改代码。
-- **模块加载顺序即依赖顺序**，`manifest.json` 第二个 `content_scripts` 条目（`[1]`，`[0]` 是 MAIN 世界的 `config-bridge.js`）的 `js` 数组顺序必须是：`core.js, uid.js, whitelist.js, blockedcache.js, blocker.js, likers.js, ui.js, content.js`。新增模块要插在正确位置，浏览器环境下全部模块挂在全局 `window.WB` 上。
-- **每个模块统一用双导出 shim**：Node 环境 `module.exports`，浏览器环境 `Object.assign(window.WB, api)`。新建文件照抄现有模块（如 `whitelist.js`）的写法。（`config-bridge.js` 是唯一例外——它是跑在页面主世界的独立注入脚本，不挂在 `window.WB` 上、不被任何模块 `require`，因此不需要这个 shim，不要误当成遗漏去补。）
+- **模块加载顺序即依赖顺序**，`manifest.json` 第二个 `content_scripts` 条目（`[1]`，`[0]` 是 MAIN 世界的 `config-bridge.js`）的 `js` 数组顺序必须是：`core.js, uid.js, whitelist.js, blockedcache.js, blocker.js, likers.js, queuerunner.js, ui.js, content.js`。新增模块要插在正确位置，浏览器环境下全部模块挂在全局 `window.WB` 上。`queue.js` 不在内容脚本里——它只由 `background.js` 经 `importScripts('core.js', 'queue.js')` 在 service worker 加载。
+- **每个模块统一用双导出 shim**：Node 环境 `module.exports`，浏览器环境 `Object.assign(window.WB, api)`。新建文件照抄现有模块（如 `whitelist.js`）的写法。（`config-bridge.js` 是唯一例外——它是跑在页面主世界的独立注入脚本，不挂在 `window.WB` 上、不被任何模块 `require`，因此不需要这个 shim，不要误当成遗漏去补。）`core.js` 与 `queue.js` 的 shim 额外兼容 `self`（service worker 里没有 `window`，挂到 `self.WB`），改这两个文件的 shim 时不要删掉这一支。
 - **目标用户只能经 `uid.js` 的 `parseProfilePath` + `resolveTargetUser`（`/ajax/profile/info?uid|screen_name|custom=`）确定**——`/n/昵称`、个性域名主页的 URL/DOM 里没有 uid（A.6.1）。不要加回 `[data-uid]`、内联脚本 `"oid"` 之类猜测兜底：取错 uid = 拉黑错人的关注。
 - **点赞者双通道（A.6.6）**：`likers.fetchPostLikers` 先走 m.weibo.cn（`API_SPEC.postLikersM`，经 `background.js` 代理，`core.mGet`），撞 418 / 出错再回落 weibo.com 并取并集。`background.js` 只代理白名单只读路径（`isAllowedPath`），**不要把它改成通用代理**；新增 m 站路径先在 A.6.6 实测记录。`paginate` 的每页条数/墙页数取 `spec.pageSize`/`spec.wallPages`，缺省 20/10。
 - **`paginate()` 遇空页不能当到底**：非本人列表第 11 页起被墙，但 `ceil(total/20)` 那一页会漏出数据（A.6.2）；`count` 被服务端压到 20。改分页逻辑前先读 A.6.2。
 - **白名单逻辑只有 `whitelist.js` 的 `buildMyWhitelist` 一份**，供关注拉黑和点赞拉黑共用，不要另写一套。缓存是**增量校验**而非定时过期（2026-12-19）：全量后长期保留，10 分钟内零请求复用；之后每次只拉"我的关注"第 1 页，`total_number` 与全量那次一致且第 1 页的人全在缓存里才复用，否则全量；7 天强制全量。比对的是缓存记录里的 `total`（全量时的 `total_number`），**不要改成比缓存人数**——两者常不相等（A.6.2），改了会每次都判不一致、退回全量。`endReason==='max'` 的截断结果不写 `total`。扩展重载后旧页面的 storage 失效必须报"请刷新页面"，不能吞成"没缓存"（那正是"每次都重抓白名单"的成因之一）。
+- **队列状态只归后台 `queue.js` 服务（`createQueueService`，在 `background.js` 里实例化）所有，内容脚本不得直接读写 `wb_queue_*` 存储**——一律经 `queuerunner.js` 的 `queueCall(op, …)` 发 `{type:'wb-queue'}` 消息。后台单线程串行处理消息，这是"入队/暂停/上报/执行权"无竞态的唯一保证；内容脚本直接写存储会绕过执行权租约与吊销，造成两个标签页同时拉黑或把暂停改回运行。暂停只有用户点「继续」能解除，入队、重开浏览器、换标签页接手都不得解除。
 - **UID 比较前必须过 `normalizeUid()`**，禁止 number/string 混比；`myUid` 取不到时上层必须中止，不能在无白名单保护下继续拉黑。
 - **不做拉黑粉丝、不做拉黑评论点赞者**——两者均实测确认接口层面不可行（粉丝列表对非本人 404；评论点赞接口 404 且前端无引用），已从范围移除，不要重新加回。
 - **`uid.js` 的 `extractMyUid()` 里那段读 `document.documentElement` 的 `data-wb-my-uid` 兜底不能删**——content script 默认跑在隔离世界，读不到页面主世界的 `window.$CONFIG`（2026-07-20 真机实测确认，详见 `docs/observations.md` A.1）。这个属性是 `config-bridge.js`（`manifest.json` 里 `world:"MAIN"` 的独立注入条目）转写过来的，两者要么一起改，要么都别动。
@@ -18,10 +19,12 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 
 ## 已知接受的风险（不要"顺手修"，除非拿到新证据）
 
-- **`blocker.js` 的 `ratelimited` 文本正则仍是启发式**——2026-12-18 已对用户指定的测试账号采样 `filterUser`（`docs/observations.md` A.6.5）：成功/已拉黑都是 `ok:1`，已拉黑另带 `is_new:false`，据此判 `already`。但对大量**不同**新账号拉黑时是否有"操作频繁"类文案、日上限，仍未采样；`CONSECUTIVE_FAIL_ABORT` 与 throttle 的 418 冷却是兜底。
+- **`blocker.js` 的 `ratelimited` 文本正则仍是启发式**——2026-12-18 已对用户指定的测试账号采样 `filterUser`（`docs/observations.md` A.6.5）：成功/已拉黑都是 `ok:1`，已拉黑另带 `is_new:false`，据此判 `already`。但对大量**不同**新账号拉黑时是否有"操作频繁"类文案、日上限，仍未采样；队列的连续失败 3 次自动暂停（`queue.js` 的 `FAIL_ABORT`）、throttle 的 418 冷却、首次试跑满 300 人自动暂停是兜底。
 - **提速参数（`SPEED_PRESETS`、`FETCH_PACING`、`COOLDOWN`）只基于 A.6.4/A.6.5 的有限实测**：GET 约 300 次/5 分钟触发 418、冷却 2–3 分钟；POST 对同一已拉黑账号 4 并发 ≈11 次/秒无 418。批量拉黑不同账号的真实上限未知，出问题先看 418 冷却提示是否频繁出现，再调低默认档位，不要盲目调高。
+- **后台拉黑队列（`queue.js` / `queuerunner.js` / 队列小条，2026-12-18）未过真机**——节拍由后台 service worker 计时（内容脚本发 `sleep` 消息）以绕开隐藏标签页的定时器密集节流，这是**未验证假设**（见 `docs/superpowers/specs/2026-12-18-background-block-queue-design.md` §8）：真机若出现后台标签页约每分钟才拉 1 个，按 §8 退路改为后台 `tabs.sendMessage` 推动每一轮（仍不由后台发拉黑请求）。真机验收清单见 `docs/superpowers/plans/2026-12-18-background-block-queue.md` Task 6。
+- **队列执行身份未校验（2026-12-19 整分支审查，未修）**：执行器开跑时从本页 `$CONFIG` 取一次 `myUid` 决定用哪个队列，但拉黑请求用的是浏览器当前 cookie 会话。在别的标签页换号登录后，未刷新的旧标签页会以新账号身份拉黑旧账号的队列。修法需要先实测一个"返回当前 cookie 会话 uid"的只读接口并记入 `docs/observations.md`，再在 claim 后、每次白名单刷新时校验，不一致即停。在那之前：队列运行期间不要在同一个 Chrome 里换号。
 - **整个 UI/DOM 层从未做过真机验证**——所有涉及真实登录会话的验收步骤全程跳过。改动 DOM 选择器（`extractPostPermalink`、`mountLikerButtons` 等）前，先确认能拿到真实浏览器环境测试，别裸改。
-- **`showBlockReviewModal` 拉黑审核弹窗（2026-07-20 新增）同样未经真机验证**——弹窗渲染、"移除"交互、"确认拉黑"/"取消"按钮的完整点击路径全靠 `docs/superpowers/plans/2026-07-20-block-review-confirmation.md` 里 Task 4/5/6 的手动验收清单跑通，别假设它能正常工作。点赞者显示名 `resp.data[].user.screen_name` 已于 2026-12-18 实测确认（A.6.3），`API_SPEC.postLikers.label` 读它。
+- **`showBlockReviewModal` 拉黑审核弹窗（2026-07-20 新增）同样未经真机验证**——弹窗渲染、"移除"交互、"加入队列"/"取消"按钮的完整点击路径全靠 `docs/superpowers/plans/2026-07-20-block-review-confirmation.md` 里 Task 4/5/6 的手动验收清单跑通，别假设它能正常工作。点赞者显示名 `resp.data[].user.screen_name` 已于 2026-12-18 实测确认（A.6.3），`API_SPEC.postLikers.label` 读它。
 
 ## 常用命令
 

@@ -22,37 +22,68 @@
     return isSupportedHost(location.hostname) && !!(WB.parseProfilePath && WB.parseProfilePath(location.pathname));
   }
 
-  // ── 速度档位（拉黑并发度，见 core.SPEED_PRESETS；A.6.5 实测 POST 4 并发无 418）──
-  const SPEED_KEY = 'wb_speed';
-  const SPEED_LABELS = { safe: '稳妥', normal: '标准', fast: '极速' };
-  function normalizeSpeed(raw) {
-    return Object.prototype.hasOwnProperty.call(SPEED_LABELS, raw) ? raw : 'normal';
-  }
-  function loadSpeed() {
-    return new Promise((resolve) => {
-      try { chrome.storage.local.get(SPEED_KEY, (o) => resolve(normalizeSpeed(o && o[SPEED_KEY]))); }
-      catch (e) { resolve('normal'); }
-    });
-  }
-  function saveSpeed(speed) {
-    try { chrome.storage.local.set({ [SPEED_KEY]: normalizeSpeed(speed) }); } catch (e) {}
+  // ── 后台拉黑队列小条（纯函数部分，便于单测）──
+  // 队列状态只归后台 queue.js 服务所有；这里只渲染 queueCall('get') 拿到的 State（见 queue.js emptyState）。
+  // 暂停原因文案逐字来自 docs/superpowers/plans/2026-12-18-background-block-queue.md Global Constraints。
+  const QUEUE_PAUSE_TEXT = {
+    user: '已暂停',
+    trial: '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续',
+    ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
+    fails: '连续失败 3 次，可能触发了风控或登录失效，已暂停',
+    whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
+  };
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+  // 失败数取"当前失败列表人数"而非累计计数：失败的人重新入队后从列表移除，累计数会与再次失败重复计算
+  function describeQueue(state) {
+    const s = state || {};
+    const left = Array.isArray(s.items) ? s.items.length : 0;
+    const failedN = Array.isArray(s.failed) ? s.failed.length : 0;
+    const done = (s.counts && s.counts.done) || 0;
+    const line1 = `拉黑队列  剩 ${left} · 已完成 ${done} · 失败 ${failedN}`;
+    let line2 = '';
+    const buttons = [];
+    if (s.status === 'running') {
+      line2 = `▶ 运行中（每秒 1 个，约 ${Math.ceil(left / 60)} 分钟）`;
+      buttons.push('pause');
+    } else if (s.status === 'paused') {
+      const code = s.pause && s.pause.code;
+      const why = hasOwn(QUEUE_PAUSE_TEXT, code) ? QUEUE_PAUSE_TEXT[code] : QUEUE_PAUSE_TEXT.user;
+      line2 = `⏸ ${why}（剩余 ${left} 人已保留）`;
+      buttons.push('resume', 'clear');
+    } else if (failedN) {
+      line2 = `✅ 已跑完，失败 ${failedN} 人`;
+      // 跑完只剩失败列表时也给「清空」：失败列表非空小条就常驻，确定性失败的人重新入队多半再失败，
+      // 没有清空入口小条永远消不掉（2026-12-19 对抗审查，对计划 Task 5 按钮表的修订）。idle 时清空只清名单与计数。
+      buttons.push('clear');
+    }
+    if (failedN) buttons.push('requeue');
+    return { line1, line2, buttons };
   }
 
-  // 拉黑结果 → 一句给用户看的总结（纯函数，便于单测）
-  const ABORT_TEXT = {
-    ratelimited: '（触发微博限流，多次冷却仍未恢复，已停止）',
-    fails: '（连续失败，可能是登录/XSRF 失效或被风控，已主动停止；原因见浏览器控制台 [WB] 日志）',
-    stopped: '（已中断）',
-  };
-  function describeBlockResult(r) {
-    const head = r.aborted ? '⚠️ 未全部完成' : '✅ 完成';
-    let s = `${head}：成功 ${r.success}`;
-    if (r.already) s += `（其中原本已拉黑 ${r.already}）`;
-    s += `，跳过（已关注）${r.skipped}，失败 ${r.fail}`;
-    if (r.aborted) s += ABORT_TEXT[r.abortReason] || '（已停止）';
-    const left = (r.remaining || []).length;
-    if (left) s += `，剩余 ${left} 人未拉黑，可稍后重新运行（已拉黑的会自动跳过）`;
-    return s;
+  // 小条显示条件：队列非空、或暂停中、或失败列表非空
+  function queueBarVisible(state) {
+    if (!state) return false;
+    return (Array.isArray(state.items) && state.items.length > 0)
+      || state.status === 'paused'
+      || (Array.isArray(state.failed) && state.failed.length > 0);
+  }
+
+  // 「清空」前的确认文案：暂停中沿用计划文案（剩余人数）；跑完只剩失败列表时说清空的是失败列表
+  function clearConfirmText(state) {
+    const s = state || {};
+    const left = Array.isArray(s.items) ? s.items.length : 0;
+    const failedN = Array.isArray(s.failed) ? s.failed.length : 0;
+    if (s.status !== 'paused' && !left && failedN) return `清空失败列表中的 ${failedN} 人？`;
+    return `清空队列中剩余的 ${left} 人？`;
+  }
+
+  // 入队回复 → 面板/点赞状态条上的一句话。暂停只有用户点「继续」能解除，入队不会让它开跑，要说清楚。
+  function describeEnqueue(reply) {
+    const r = reply || {};
+    let msg = `已加入队列 ${r.added || 0} 人（重复 ${r.dupes || 0} 人），后台每秒拉黑 1 个`;
+    if (r.state && r.state.status === 'paused') msg += '；队列当前处于暂停，点右下角拉黑队列小条的「继续」后才会开跑';
+    return msg;
   }
 
   // 白名单来源说明（whitelist.js 的 onSource 回调），拼进结果文案，让用户看得到这次有没有重抓
@@ -72,9 +103,16 @@
     try { return WB.getBlockedCache ? await WB.getBlockedCache(myUid) : new Set(); }
     catch (e) { WB.warn && WB.warn('读取已拉黑记录失败', e); return new Set(); }
   }
-  async function saveBlockedSafe(myUid, ids) {
-    try { if (WB.addToBlockedCache && ids && ids.length) await WB.addToBlockedCache(myUid, ids); }
-    catch (e) { WB.warn && WB.warn('写入已拉黑记录失败', e); }
+
+  // 审核确认后的名单入后台队列（取代旧的当场拉黑）。label 从审核名单按 uid 取回。
+  // 不在这里拉黑：由持有执行权的标签页执行器（queuerunner.js）按每秒 1 个在后台跑。
+  async function enqueueReviewed(reviewList, finalIds, subject) {
+    const labelOf = new Map(reviewList.map((c) => [c.uid, c.label]));
+    const entries = finalIds.map((uid) => ({ uid, label: labelOf.get(uid) || '' }));
+    const reply = await WB.queueCall('enqueue', { entries, source: subject });
+    WB.maybeRunQueue();
+    refreshQueueBar();
+    return describeEnqueue(reply);
   }
 
   // 抓取结果的补充说明。每种 endReason 只说一种原因：被限流截断时不能再说"平台墙"，
@@ -126,19 +164,6 @@
     const pp = WB.parseProfilePath(location.pathname);
     targetLine.textContent = pp ? (pp.kind === 'uid' ? `目标 UID：${pp.value}` : `目标：@${pp.value}（点击后解析）`) : '';
 
-    const speedRow = document.createElement('label');
-    speedRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#666;margin-bottom:8px;';
-    speedRow.textContent = '拉黑速度';
-    const speedSel = document.createElement('select');
-    speedSel.style.cssText = 'font-size:12px;padding:2px 4px;';
-    for (const k of Object.keys(SPEED_LABELS)) {
-      const o = document.createElement('option'); o.value = k; o.textContent = SPEED_LABELS[k]; speedSel.appendChild(o);
-    }
-    speedSel.value = 'normal';
-    loadSpeed().then((s) => { speedSel.value = s; });
-    speedSel.addEventListener('change', () => saveSpeed(speedSel.value));
-    speedRow.appendChild(speedSel);
-
     const btnFollow = document.createElement('button');
     btnFollow.textContent = '屏蔽 TA 的所有关注';
     btnFollow.style.cssText = makeButtonStyle('#ff8140');
@@ -147,6 +172,7 @@
     btnRefreshWhitelist.textContent = '刷新白名单';
     btnRefreshWhitelist.style.cssText = makeButtonStyle('#999');
 
+    // 「中断」只中断抓取阶段（白名单/TA 的关注）；入队后的拉黑由右下角队列小条暂停
     const btnStop = document.createElement('button');
     btnStop.textContent = '中断';
     btnStop.style.cssText = makeButtonStyle('#888');
@@ -154,13 +180,8 @@
 
     const status = document.createElement('div');
     status.style.cssText = 'margin-top:10px;font-size:12px;color:#888;min-height:18px;word-break:break-all;';
-    const progressWrap = document.createElement('div');
-    progressWrap.style.cssText = 'margin-top:8px;height:4px;background:#eee;border-radius:2px;overflow:hidden;display:none;';
-    const progressBar = document.createElement('div');
-    progressBar.style.cssText = 'height:100%;width:0%;background:#e6162d;transition:width .2s;';
-    progressWrap.appendChild(progressBar);
 
-    bodyEl.append(targetLine, speedRow, btnFollow, btnRefreshWhitelist, btnStop, status, progressWrap);
+    bodyEl.append(targetLine, btnFollow, btnRefreshWhitelist, btnStop, status);
     panel.append(header, bodyEl);
 
     let stopFlag = false;
@@ -204,8 +225,6 @@
       if (!myUid) { status.textContent = '❌ 无法获取我的 UID，白名单不可用，已中止（防误伤）'; return; }
 
       setRunning(true);
-      progressWrap.style.display = 'block';
-      progressBar.style.width = '0%';
       try {
         // /n/昵称、个性域名主页的 URL 里没有 uid，必须经 profile/info 解析（A.6.1）
         status.textContent = '解析目标用户…';
@@ -231,7 +250,7 @@
           onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
         });
         const { ids, labels } = fetched;
-        if (fetched.endReason === 'stopped') { status.textContent = `已中断（已抓到 ${ids.length} 人，未拉黑任何人）`; return; }
+        if (fetched.endReason === 'stopped') { status.textContent = `已中断（已抓到 ${ids.length} 人，未加入队列）`; return; }
 
         const blocked = await loadBlockedSafe(myUid);
         const reviewList = buildReviewList(ids, whitelist, labels, blocked);
@@ -249,20 +268,8 @@
         const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList, { subject });
         if (!confirmed) { status.textContent = '已取消'; return; }
 
-        const speed = normalizeSpeed(speedSel.value);
-        status.textContent = `开始拉黑 ${finalIds.length} 人（${SPEED_LABELS[speed]}）…`;
-        const r = await WB.blockWithWhitelist(finalIds, whitelist, {
-          speed,
-          shouldStop: () => stopFlag,
-          onCooldown: (ms, nth) => { status.textContent = cooldownText(ms, nth); },
-          onProgress: (done, tot, s, skip, f) => {
-            progressBar.style.width = `${(done / tot) * 100}%`;
-            status.textContent = `进行中 ${done}/${tot}｜成功 ${s} 跳过 ${skip} 失败 ${f}`;
-          },
-        });
-        await saveBlockedSafe(myUid, r.blockedIds);
-        progressBar.style.width = '100%';
-        status.textContent = describeBlockResult(r);
+        status.textContent = `正在加入队列 ${finalIds.length} 人…`;
+        status.textContent = await enqueueReviewed(reviewList, finalIds, subject);
       } catch (err) {
         status.textContent = `❌ ${err.message}`;
       } finally {
@@ -286,7 +293,7 @@
     document.body.appendChild(panel);
   }
 
-  // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 人工审核确认 → 白名单拉黑 ──
+  // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 人工审核确认 → 入后台队列 ──
   async function runLikerBlock(mblogid, ownerUid, sink, runOpts = {}) {
     let stopFlag = false;
     const stopHint = sink.attachStop ? sink.attachStop(() => { stopFlag = true; }) : null;
@@ -315,7 +322,7 @@
         onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
       });
       const { ids, labels } = fetched;
-      if (fetched.endReason === 'stopped') { sink.set(`已中断（已抓到 ${ids.length} 人，未拉黑任何人）`); return; }
+      if (fetched.endReason === 'stopped') { sink.set(`已中断（已抓到 ${ids.length} 人，未加入队列）`); return; }
 
       const blocked = await loadBlockedSafe(myUid);
       const reviewList = buildReviewList(ids, whitelist, labels, blocked);
@@ -331,23 +338,33 @@
       sink.set(`共抓取到 ${ids.length} 名点赞者${note}，${excl}，等待人工审核 ${reviewList.length} 人…`);
       const subject = `UID ${ownerUid} 的微博 ${mblogid}（mid ${numericMid}）的点赞者`;
       const { confirmed, ids: finalIds } = await showBlockReviewModal(reviewList, { subject });
-      if (!confirmed) { sink.set('已取消（仅抓取，未拉黑）'); return; }
+      if (!confirmed) { sink.set('已取消（仅抓取，未加入队列）'); return; }
 
-      const speed = await loadSpeed();
-      sink.set(`开始拉黑 ${finalIds.length} 人（${SPEED_LABELS[speed]}）…`);
-      const r = await WB.blockWithWhitelist(finalIds, whitelist, {
-        speed,
-        shouldStop: () => stopFlag,
-        onCooldown: (ms, nth) => sink.set(cooldownText(ms, nth)),
-        onProgress: (done, tot, s, skip, f) => sink.set(`拉黑中 ${done}/${tot}｜成功 ${s} 跳过 ${skip} 失败 ${f}`),
-      });
-      await saveBlockedSafe(myUid, r.blockedIds);
-      sink.set(describeBlockResult(r));
+      // 「中断」只管抓取阶段：入队前收起，入队后的拉黑由队列小条暂停
+      if (stopHint) stopHint();
+      sink.set(`正在加入队列 ${finalIds.length} 人…`);
+      sink.set(await enqueueReviewed(reviewList, finalIds, subject));
     } catch (err) {
       sink.set(`❌ ${err.message}`);
     } finally {
       if (stopHint) stopHint();
     }
+  }
+
+  // 右下角停靠栏：队列小条（#wb-queue-bar）在上、点赞状态条（#wb-liker-status）在下，纵向排列，永不重叠
+  const DOCK_BOX_STYLE = ['max-width:280px', 'background:#fff', 'border:1px solid #ddd', 'border-radius:8px',
+    'box-shadow:0 4px 16px rgba(0,0,0,.15)', 'padding:10px 12px',
+    'font:13px/1.5 -apple-system,"PingFang SC",sans-serif', 'color:#333', 'box-sizing:border-box'].join(';');
+  function getDock() {
+    let dock = document.getElementById('wb-dock');
+    if (!dock) {
+      dock = document.createElement('div');
+      dock.id = 'wb-dock';
+      dock.style.cssText = ['position:fixed', 'right:20px', 'bottom:20px', 'z-index:99999', 'display:flex',
+        'flex-direction:column', 'align-items:flex-end', 'gap:8px'].join(';');
+      document.body.appendChild(dock);
+    }
+    return dock;
   }
 
   // 轻量浮动状态条（点赞按钮触发时显示在右下角），提供 set() 与中断
@@ -356,10 +373,8 @@
     if (!box) {
       box = document.createElement('div');
       box.id = 'wb-liker-status';
-      box.style.cssText = ['position:fixed', 'right:20px', 'bottom:20px', 'z-index:99999', 'max-width:280px',
-        'background:#fff', 'border:1px solid #ddd', 'border-radius:8px', 'box-shadow:0 4px 16px rgba(0,0,0,.15)',
-        'padding:10px 12px', 'font:13px/1.5 -apple-system,"PingFang SC",sans-serif', 'color:#333'].join(';');
-      document.body.appendChild(box);
+      box.style.cssText = DOCK_BOX_STYLE;
+      getDock().appendChild(box);
     }
     const msg = document.createElement('div');
     const stopBtn = document.createElement('button');
@@ -407,8 +422,8 @@
     'padding:6px 4px', 'border-bottom:1px solid #f0f0f0', 'font-size:13px'].join(';');
 
   // 拉黑前的人工审核弹窗：展示 candidates（调用方已排除白名单），用户可逐条"移除"，
-  // 点"确认拉黑"时 resolve 用户最终保留的 uid 列表；点"取消"或✕一律 resolve confirmed:false，
-  // 调用方必须整体中止，不能只拉黑一部分。
+  // 点"加入队列"时 resolve 用户最终保留的 uid 列表（调用方把它们入后台拉黑队列）；点"取消"或✕一律
+  // resolve confirmed:false，调用方必须整体中止，不能只入队一部分。
   // opts.subject：这份名单是谁的关注 / 哪条微博的点赞者——审核时必须看得到目标，
   // 否则站内跳转错位、认错人都无从察觉（2026-12-18 对抗审查 误伤 I3）。
   function showBlockReviewModal(candidates, opts = {}) {
@@ -448,13 +463,6 @@
       subjectEl.textContent = opts.subject ? `来源：${opts.subject}` : '';
       if (!opts.subject) subjectEl.style.display = 'none';
 
-      const warnEl = document.createElement('div');
-      warnEl.style.cssText = 'padding:8px 14px;background:#fff7e6;color:#996a13;font-size:12px;display:none;';
-      if (candidates.length > core.LIMITS.BLOCK_WARN_THRESHOLD) {
-        warnEl.textContent = `数量较大（${candidates.length}），建议分批处理。`;
-        warnEl.style.display = 'block';
-      }
-
       const listEl = document.createElement('div');
       listEl.style.cssText = 'overflow-y:auto;flex:1;padding:4px 14px;';
 
@@ -472,7 +480,7 @@
       footer.append(cancelBtn, confirmBtn);
 
       function render() {
-        title.textContent = `确认拉黑名单（${list.length} 人）`;
+        title.textContent = `确认加入拉黑队列（${list.length} 人）`;
         listEl.innerHTML = '';
         if (list.length === 0) {
           const empty = document.createElement('div');
@@ -496,17 +504,84 @@
           row.append(nameEl, removeBtn);
           listEl.appendChild(row);
         });
-        confirmBtn.textContent = list.length > 0 ? `确认拉黑（${list.length}）` : '无可拉黑对象';
+        confirmBtn.textContent = list.length > 0 ? `加入队列（${list.length}）` : '无可拉黑对象';
         confirmBtn.disabled = list.length === 0;
         confirmBtn.style.opacity = list.length === 0 ? '0.5' : '1';
         confirmBtn.style.cursor = list.length === 0 ? 'not-allowed' : 'pointer';
       }
 
       render();
-      modal.append(header, subjectEl, warnEl, listEl, footer);
+      modal.append(header, subjectEl, listEl, footer);
       overlay.appendChild(modal);
       document.body.appendChild(overlay);
     });
+  }
+
+  // ── 后台拉黑队列小条：所有微博页面右下角常驻，每 2 秒经后台 get 刷新（页面隐藏时跳过）──
+  const QUEUE_BAR_POLL_MS = 2000;
+  const QUEUE_BTN_TEXT = { pause: '暂停', resume: '继续', clear: '清空', requeue: '失败的重新入队' };
+  const QUEUE_BTN_OP = { pause: 'pause', resume: 'resume', clear: 'clear', requeue: 'requeueFailed' };
+  let queueBarRefresh = null;
+  function refreshQueueBar() { if (queueBarRefresh) queueBarRefresh(); }
+
+  function mountQueueBar() {
+    if (document.getElementById('wb-queue-bar')) return;
+    const bar = document.createElement('div');
+    bar.id = 'wb-queue-bar';
+    bar.style.cssText = DOCK_BOX_STYLE;
+    bar.style.display = 'none';
+    const l1 = document.createElement('div');
+    l1.style.cssText = 'font-weight:600;white-space:pre;';
+    const l2 = document.createElement('div');
+    l2.style.cssText = 'font-size:12px;color:#666;margin-top:2px;word-break:break-all;';
+    const btnRow = document.createElement('div');
+    btnRow.style.cssText = 'margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;';
+    bar.append(l1, l2, btnRow);
+    getDock().prepend(bar);
+
+    let lastState = null;
+    let busy = false;
+    function render(state) {
+      lastState = state;
+      if (!queueBarVisible(state)) { bar.style.display = 'none'; return; }
+      const d = describeQueue(state);
+      l1.textContent = d.line1;
+      l2.textContent = d.line2;
+      btnRow.innerHTML = '';
+      for (const kind of d.buttons) {
+        const b = document.createElement('button');
+        b.textContent = QUEUE_BTN_TEXT[kind];
+        b.style.cssText = 'border:none;background:' + (kind === 'clear' ? '#999' : '#e6162d')
+          + ';color:#fff;border-radius:5px;padding:3px 10px;cursor:pointer;font-size:12px;';
+        b.addEventListener('click', () => act(kind));
+        btnRow.appendChild(b);
+      }
+      bar.style.display = 'block';
+    }
+    async function refresh() {
+      if (busy) return;
+      try { render((await WB.queueCall('get')).state); }
+      catch (e) { bar.style.display = 'none'; }   // 后台不可达 / 取不到我的 UID：不显示，不报错刷屏
+    }
+    async function act(kind) {
+      if (busy) return;
+      if (kind === 'clear' && !confirm(clearConfirmText(lastState))) return;
+      busy = true;
+      try {
+        const r = await WB.queueCall(QUEUE_BTN_OP[kind]);
+        if (r.persistError) WB.warn && WB.warn('队列状态写入存储失败（本次已生效，刷新页面后可能恢复原状）', r.persistError);
+        busy = false;
+        render(r.state);
+        // 继续 / 失败重新入队后队列可能变回运行中：本标签页立即尝试接手，不等 10 秒轮询
+        if (kind === 'resume' || kind === 'requeue') WB.maybeRunQueue();
+      } catch (e) {
+        busy = false;
+        l2.textContent = `❌ ${e.message}`;
+      }
+    }
+    queueBarRefresh = refresh;
+    refresh();
+    setInterval(() => { if (!document.hidden) refresh(); }, QUEUE_BAR_POLL_MS);
   }
 
   function addLikerButton(container, mblogid, ownerUid) {
@@ -539,8 +614,9 @@
   }
 
   const api = { mountPanel, isProfilePage, mountLikerButtons, runLikerBlock, resolveLikerMax,
-    buildReviewList, removeFromReviewList, showBlockReviewModal, normalizeSpeed, describeBlockResult,
-    isSupportedHost, fetchNote, whitelistSourceNote };
+    buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
+    describeQueue, queueBarVisible, clearConfirmText, describeEnqueue, mountQueueBar, refreshQueueBar,
+    whitelistSourceNote };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

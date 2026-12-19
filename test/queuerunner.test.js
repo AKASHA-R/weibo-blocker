@@ -1,0 +1,598 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const core = require('../core.js');
+const Q = require('../queue.js');
+const R = require('../queuerunner.js');
+
+// 内存版 store，形状同 chrome.storage.local（get(k) -> {[k]: v}）
+function memStore() {
+  const data = {};
+  return {
+    data,
+    get: async (k) => (k in data ? { [k]: JSON.parse(JSON.stringify(data[k])) } : {}),
+    async set(o) { for (const k of Object.keys(o)) data[k] = JSON.parse(JSON.stringify(o[k])); },
+  };
+}
+// 可推进的时钟
+function clock(t = 1000) {
+  const c = () => c.t;
+  c.t = t;
+  c.advance = (ms) => { c.t += ms; };
+  return c;
+}
+
+const MY = '9';
+const ents = (...ids) => ids.map((uid) => ({ uid: String(uid), label: `u${uid}` }));
+
+// 假后台：用真实的 createQueueService 内存实例；后台"睡眠"立即返回但推进时钟，
+// 所以 throttle 的 1 秒间隔、418 冷却切片全部经 call('sleep') 走后台，且不真等。
+function setup(opts = {}) {
+  const store = memStore();
+  const now = clock();
+  const hooks = { onSleep: null };
+  const svc = Q.createQueueService({
+    store, now,
+    sleep: async (ms) => { now.advance(ms); if (hooks.onSleep) await hooks.onSleep(ms); },
+  });
+  const ops = [];
+  const makeCall = (tabId) => async (op, args = {}) => {
+    ops.push({ tabId, op, args });
+    const r = await svc.handle({ op, myUid: MY, ...args }, tabId);
+    if (r && r.error) throw new Error(r.error);
+    return r;
+  };
+  const blocked = [];
+  const blockResult = opts.blockResult || (() => 'ok');
+  const blockOne = async (uid) => { blocked.push(uid); return blockResult(uid, blocked.length); };
+  const wlCalls = [];
+  const whitelist = opts.whitelist || new Set([MY]);
+  const buildWhitelist = opts.buildWhitelist || (async (o) => { wlCalls.push(o); return whitelist; });
+  const saved = [];
+  const saveBlocked = async (uids) => { saved.push(...uids); };
+  const getState = async () => (await svc.handle({ op: 'get', myUid: MY }, 0)).state;
+  const enqueue = (ids) => svc.handle({ op: 'enqueue', myUid: MY, entries: ents(...ids), source: 's' }, 0);
+  const deps = (tabId = 1, extra = {}) => ({
+    call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, hostname: 'weibo.com', ...extra,
+  });
+  return { store, now, hooks, svc, ops, makeCall, blocked, blockOne, wlCalls, buildWhitelist, saved, saveBlocked, getState, enqueue, deps };
+}
+
+test('跑完整个队列：按顺序拉黑、ok 写已拉黑缓存、结束时队列 idle', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '2' ? 'already' : 'ok') });
+  await h.enqueue([1, 2, 3]);
+  let throttleOpts = null;
+  const createThrottle = (o) => { throttleOpts = o; return core.createThrottle(o); };
+  const r = await R.runQueue(h.deps(1, { createThrottle }));
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
+  assert.deepStrictEqual(h.saved, ['1', '2', '3']);          // ok 与 already 都写已拉黑缓存
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'idle');
+  assert.deepStrictEqual(s.items, []);
+  assert.strictEqual(s.counts.done, 3);
+  assert.strictEqual(s.counts.already, 1);
+  assert.strictEqual(r.stopReason, 'empty');
+  // 固定最安全档：并发 1、间隔 1 秒；两次请求之间的等待经后台计时（call('sleep')）
+  assert.strictEqual(throttleOpts.concurrency, core.SPEED_PRESETS.safe.concurrency);
+  assert.strictEqual(throttleOpts.minIntervalMs, core.SPEED_PRESETS.safe.minIntervalMs);
+  const sleeps = h.ops.filter((o) => o.op === 'sleep');
+  assert.ok(sleeps.length >= 2, `至少 2 次后台计时，实际 ${sleeps.length}`);
+  assert.ok(sleeps.every((o) => o.args.ms > 0 && o.args.ms <= 1000));
+});
+
+test('执行时白名单里的人被跳过且不发拉黑请求', async () => {
+  // 白名单里的 uid 是 number：比较必须经 normalizeUid，不能 number/string 混比
+  const h = setup({ whitelist: new Set([MY, 2]) });
+  await h.enqueue([1, 2, 3]);
+  await R.runQueue(h.deps());
+  assert.deepStrictEqual(h.blocked, ['1', '3']);
+  assert.deepStrictEqual(h.saved, ['1', '3']);
+  const s = await h.getState();
+  assert.strictEqual(s.counts.skipped, 1);
+  assert.strictEqual(s.counts.done, 2);
+  assert.strictEqual(s.status, 'idle');
+});
+
+test('开跑强制刷新白名单；运行超 1 小时前再刷新一次', async () => {
+  const h = setup();
+  // 第一个人拉黑时时钟推进 1 小时多一点
+  const blockOne = async (uid) => { h.blocked.push(uid); if (uid === '1') h.now.advance(3600001); return 'ok'; };
+  const blockedAtRefresh = [];
+  const buildWhitelist = async (o) => { h.wlCalls.push(o); blockedAtRefresh.push(h.blocked.length); return new Set([MY]); };
+  await h.enqueue([1, 2, 3]);
+  await R.runQueue(h.deps(1, { blockOne, buildWhitelist }));
+  assert.strictEqual(h.wlCalls.length, 2);
+  assert.strictEqual(h.wlCalls[0].forceRefresh, true);
+  assert.strictEqual(h.wlCalls[1].forceRefresh, true);      // 运行中刷新同样不能吃 24 小时缓存
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
+  // 开跑时一个都没拉；刷新发生在第二个人之前
+  assert.deepStrictEqual(blockedAtRefresh, [0, 1]);
+});
+
+test('运行未超 1 小时不重复刷新白名单', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3, 4, 5]);
+  await R.runQueue(h.deps());
+  assert.strictEqual(h.wlCalls.length, 1);
+  assert.strictEqual(h.blocked.length, 5);
+});
+
+test('运行中白名单刷新的结果生效：新关注的人被跳过', async () => {
+  const h = setup();
+  let n = 0;
+  const buildWhitelist = async () => { n++; return n === 1 ? new Set([MY]) : new Set([MY, '2']); };
+  const blockOne = async (uid) => { h.blocked.push(uid); if (uid === '1') h.now.advance(3600001); return 'ok'; };
+  await h.enqueue([1, 2, 3]);
+  await R.runQueue(h.deps(1, { blockOne, buildWhitelist }));
+  assert.strictEqual(n, 2);
+  assert.deepStrictEqual(h.blocked, ['1', '3']);
+  assert.strictEqual((await h.getState()).counts.skipped, 1);
+});
+
+test('白名单拉取失败 → 暂停 whitelist，不发任何拉黑请求', async () => {
+  const h = setup({ buildWhitelist: async () => { throw new Error('白名单不完整'); } });
+  await h.enqueue([1, 2]);
+  const r = await R.runQueue(h.deps());
+  assert.strictEqual(r.stopReason, 'whitelist');
+  assert.deepStrictEqual(h.blocked, []);
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'whitelist');
+  assert.strictEqual(s.items.length, 2);
+});
+
+test('运行中白名单刷新失败 → 暂停 whitelist，不再拉黑下一个人', async () => {
+  const h = setup();
+  let n = 0;
+  const buildWhitelist = async () => { n++; if (n > 1) throw new Error('限流'); return new Set([MY]); };
+  const blockOne = async (uid) => { h.blocked.push(uid); h.now.advance(3600001); return 'ok'; };
+  await h.enqueue([1, 2, 3]);
+  const r = await R.runQueue(h.deps(1, { blockOne, buildWhitelist }));
+  assert.strictEqual(r.stopReason, 'whitelist');
+  assert.deepStrictEqual(h.blocked, ['1']);
+  const s = await h.getState();
+  assert.strictEqual(s.pause.code, 'whitelist');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
+});
+
+// 运行中 1 小时刷新白名单期间（真实环境里隐藏标签页可能刷很久）发生的事，刷新完必须重新问后台：
+// 刷新本身不经后台、不续约，也看不到暂停/清空；拿刷新前领到的队头直接拉黑就会越权。
+function refreshHook(h, during) {
+  let n = 0;
+  const buildWhitelist = async (o) => { h.wlCalls.push(o); if (++n === 2) await during(); return new Set([MY]); };
+  const blockOne = async (uid) => { h.blocked.push(uid); if (uid === '1') h.now.advance(3600001); return 'ok'; };
+  return { buildWhitelist, blockOne };
+}
+
+test('运行中刷新白名单期间用户点暂停：刷新完不再发拉黑请求', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const d = refreshHook(h, async () => { h.now.advance(300000); await h.svc.handle({ op: 'pause', myUid: MY }, 2); });
+  const r = await R.runQueue(h.deps(1, d));
+  assert.strictEqual(h.wlCalls.length, 2);
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.strictEqual(r.stopReason, 'not-running');
+  const s = await h.getState();
+  assert.strictEqual(s.pause.code, 'user');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
+});
+
+test('运行中刷新白名单期间用户点清空：被清掉的人不得再被拉黑', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const d = refreshHook(h, async () => { await h.svc.handle({ op: 'clear', myUid: MY }, 2); });
+  await R.runQueue(h.deps(1, d));
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.deepStrictEqual(h.saved, ['1']);
+});
+
+test('运行中刷新白名单超过租约、被另一标签页接手：本标签页刷新完不再发拉黑请求', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3, 4]);
+  const byTab = [];
+  const tag = (tab, blockOne) => async (uid) => { byTab.push([tab, uid]); return blockOne(uid); };
+  let tab2 = null;
+  const d = refreshHook(h, async () => {
+    h.now.advance(31000);
+    // 第二个标签页在租约过期后接手并跑完整个队列
+    tab2 = await R.runQueue(h.deps(2, { blockOne: tag('tab2', h.blockOne) }));
+  });
+  const r1 = await R.runQueue(h.deps(1, { ...d, blockOne: tag('tab1', d.blockOne) }));
+  assert.strictEqual(tab2.stopReason, 'empty');
+  assert.deepStrictEqual(byTab, [['tab1', '1'], ['tab2', '2'], ['tab2', '3'], ['tab2', '4']]);
+  assert.ok(['lock', 'not-running', 'empty'].includes(r1.stopReason), r1.stopReason);
+});
+
+test('blockOne 持续 ratelimited → 冷却用尽后暂停 ratelimited', async () => {
+  const h = setup({ blockResult: () => 'ratelimited' });
+  await h.enqueue([1, 2]);
+  const t0 = h.now();
+  const r = await R.runQueue(h.deps());
+  assert.strictEqual(r.stopReason, 'ratelimited');
+  // COOLDOWN.maxCooldowns = 2：首次 + 2 次冷却后各重试一次 = 3 次请求，不放宽
+  assert.strictEqual(h.blocked.length, core.COOLDOWN.maxCooldowns + 1);
+  assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
+  // 冷却 180s + 360s 全部经后台计时（切片 ≤1s）
+  assert.ok(h.now() - t0 >= core.COOLDOWN.baseMs * 3, `冷却总时长不足：${h.now() - t0}`);
+  assert.ok(h.ops.filter((o) => o.op === 'sleep').every((o) => o.args.ms <= 1000));
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'ratelimited');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['1', '2']);   // 不丢人
+  assert.strictEqual(s.trial.sent, 0);                             // 限流不上报，不计数
+});
+
+test('transient 留在队头重试，连续 3 次后暂停 fails', async () => {
+  const h = setup({ blockResult: () => 'transient' });
+  await h.enqueue([1, 2]);
+  const r = await R.runQueue(h.deps());
+  assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
+  assert.strictEqual(r.stopReason, 'not-running');
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['1', '2']);
+  assert.deepStrictEqual(s.failed, []);
+  assert.deepStrictEqual(h.saved, []);
+});
+
+test('fail 出队进失败列表，不写已拉黑缓存，继续下一个', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'fail' : 'ok') });
+  await h.enqueue([1, 2]);
+  await R.runQueue(h.deps());
+  assert.deepStrictEqual(h.blocked, ['1', '2']);
+  assert.deepStrictEqual(h.saved, ['2']);
+  const s = await h.getState();
+  assert.deepStrictEqual(s.failed.map((f) => f.uid), ['1']);
+  assert.strictEqual(s.status, 'idle');
+});
+
+test('已拉黑缓存写入失败只告警，不影响队列前进', async () => {
+  const h = setup();
+  await h.enqueue([1, 2]);
+  const saveBlocked = async () => { throw new Error('storage 满了'); };
+  const r = await R.runQueue(h.deps(1, { saveBlocked }));
+  assert.strictEqual(r.stopReason, 'empty');
+  assert.deepStrictEqual(h.blocked, ['1', '2']);
+  assert.strictEqual((await h.getState()).counts.done, 2);
+});
+
+test('blockOne 抛出意外错误按 transient 上报（留在队头）', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  const blockOne = async (uid) => { h.blocked.push(uid); throw new Error('意外'); };
+  await R.runQueue(h.deps(1, { blockOne }));
+  assert.deepStrictEqual(h.blocked, ['1', '1', '1']);
+  const s = await h.getState();
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['1']);
+});
+
+test('冷却中被暂停则停下且不改写暂停原因', async () => {
+  const h = setup({ blockResult: () => 'ratelimited' });
+  await h.enqueue([1, 2]);
+  let sleepsInCooldown = 0;
+  let pausedAtCall = null;
+  h.hooks.onSleep = async () => {
+    // 首个 blockOne 已返回 ratelimited → 冷却切片中；第 5 片时用户点暂停（另一个标签页发来）
+    if (h.blocked.length === 1 && ++sleepsInCooldown === 5) {
+      await h.svc.handle({ op: 'pause', myUid: MY }, 2);
+      pausedAtCall = h.ops.length;
+    }
+  };
+  const r = await R.runQueue(h.deps());
+  assert.strictEqual(r.stopReason, 'stopped');
+  assert.strictEqual(h.blocked.length, 1);
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'user');
+  // 约 1 秒内停下：暂停之后不再发任何后台消息（这一片 sleep 的回复就是 keepGoing:false）
+  assert.strictEqual(h.ops.length, pausedAtCall);
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause' || o.op === 'report'));
+});
+
+test('两次请求之间的 1 秒等待中被暂停：不再发下一个拉黑请求', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  h.hooks.onSleep = async () => {
+    if (h.blocked.length === 1) await h.svc.handle({ op: 'pause', myUid: MY }, 2);
+  };
+  const r = await R.runQueue(h.deps());
+  assert.strictEqual(r.stopReason, 'stopped');
+  assert.deepStrictEqual(h.blocked, ['1']);
+  const s = await h.getState();
+  assert.strictEqual(s.pause.code, 'user');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
+});
+
+test('后台不可达时立即退出且不再拉黑', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const real = h.makeCall(1);
+  let nexts = 0;
+  const call = async (op, args) => {
+    if (op === 'next' && ++nexts === 2) throw new Error('Extension context invalidated.');
+    return real(op, args);
+  };
+  const r = await R.runQueue(h.deps(1, { call }));
+  assert.strictEqual(r.stopReason, 'bg-unavailable');
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.strictEqual(nexts, 2);                            // 不空转重试
+});
+
+test('后台在计时睡眠中失联：立即退出且不再拉黑', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const real = h.makeCall(1);
+  let sleeps = 0;
+  const call = async (op, args) => {
+    if (op === 'sleep') { sleeps++; throw new Error('Extension context invalidated.'); }
+    return real(op, args);
+  };
+  const r = await R.runQueue(h.deps(1, { call }));
+  assert.strictEqual(r.stopReason, 'bg-unavailable');
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.strictEqual(sleeps, 1);
+});
+
+test('后台在 claim 时就不可达：不刷白名单、不拉黑', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  const call = async () => { throw new Error('Extension context invalidated.'); };
+  const r = await R.runQueue(h.deps(1, { call }));
+  assert.strictEqual(r.stopReason, 'bg-unavailable');
+  assert.strictEqual(h.wlCalls.length, 0);
+  assert.deepStrictEqual(h.blocked, []);
+});
+
+test('另一个标签页持有执行权时不发任何请求', async () => {
+  const h = setup();
+  await h.enqueue([1, 2]);
+  assert.strictEqual((await h.svc.handle({ op: 'claim', myUid: MY }, 7)).ok, true);
+  const r = await R.runQueue(h.deps(1));
+  assert.strictEqual(r.stopReason, 'not-claimed');
+  assert.deepStrictEqual(h.blocked, []);
+  assert.strictEqual(h.wlCalls.length, 0);
+  assert.strictEqual((await h.getState()).items.length, 2);
+});
+
+test('队列为空或已暂停时 claim 失败，不刷白名单', async () => {
+  const h = setup();
+  let r = await R.runQueue(h.deps());
+  assert.strictEqual(r.stopReason, 'not-claimed');
+  await h.enqueue([1]);
+  await h.svc.handle({ op: 'pause', myUid: MY }, 0);
+  r = await R.runQueue(h.deps());
+  assert.strictEqual(r.stopReason, 'not-claimed');
+  assert.strictEqual(h.wlCalls.length, 0);
+  assert.deepStrictEqual(h.blocked, []);
+});
+
+test('试跑满 300 停下', async () => {
+  const h = setup();
+  await h.enqueue(Array.from({ length: 305 }, (_, i) => 100000 + i));
+  const r = await R.runQueue(h.deps());
+  assert.strictEqual(h.blocked.length, Q.TRIAL_LIMIT);
+  assert.strictEqual(r.stopReason, 'not-running');
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'trial');
+  assert.strictEqual(s.items.length, 5);
+});
+
+test('执行器的白名单刷新间隔与 queue.js 常量一致', () => {
+  assert.strictEqual(R.WHITELIST_MAX_AGE_MS, Q.WHITELIST_MAX_AGE_MS);
+});
+
+test('queueCall：带上 type/op/myUid 发消息；error / lastError / 抛错 / 无 chrome.runtime 一律 reject', async () => {
+  const saved = global.chrome;
+  try {
+    let sent = null;
+    global.chrome = { runtime: { lastError: null, sendMessage: (m, cb) => { sent = m; cb({ state: 'x' }); } } };
+    const r = await R.queueCall('get', { a: 1 }, { myUid: '123' });
+    assert.deepStrictEqual(r, { state: 'x' });
+    assert.deepStrictEqual(sent, { type: 'wb-queue', op: 'get', myUid: '123', a: 1 });
+
+    global.chrome = { runtime: { sendMessage: (m, cb) => cb({ error: '坏' }) } };
+    await assert.rejects(R.queueCall('get', {}, { myUid: '123' }), /坏/);
+
+    const rt = { lastError: null, sendMessage: (m, cb) => { rt.lastError = { message: 'Receiving end does not exist.' }; cb(undefined); rt.lastError = null; } };
+    global.chrome = { runtime: rt };
+    await assert.rejects(R.queueCall('get', {}, { myUid: '123' }), /Receiving end/);
+
+    global.chrome = { runtime: { sendMessage: () => { throw new Error('Extension context invalidated.'); } } };
+    await assert.rejects(R.queueCall('get', {}, { myUid: '123' }), /invalidated/);
+
+    global.chrome = { runtime: { sendMessage: (m, cb) => cb(undefined) } };
+    await assert.rejects(R.queueCall('get', {}, { myUid: '123' }));       // 空回复视为后台不可达
+
+    global.chrome = {};
+    await assert.rejects(R.queueCall('get', {}, { myUid: '123' }));
+    delete global.chrome;
+    await assert.rejects(R.queueCall('get', {}, { myUid: '123' }));
+  } finally {
+    if (saved === undefined) delete global.chrome; else global.chrome = saved;
+  }
+});
+
+test('maybeRunQueue：myUid 为空什么都不做；本标签页已有执行器在跑时不重复启动', async () => {
+  const h = setup();
+  await h.enqueue([1, 2]);
+  let claims = 0;
+  const real = h.makeCall(1);
+  const call = async (op, args) => { if (op === 'claim') claims++; return real(op, args); };
+
+  R.maybeRunQueue(h.deps(1, { call, myUid: '' }));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(claims, 0);
+
+  // 第一次启动后在同一 tick 再调两次：只应有一个执行器
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const buildWhitelist = async () => { await gate; return new Set([MY]); };
+  const d = h.deps(1, { call, myUid: MY, buildWhitelist });
+  R.maybeRunQueue(d);
+  R.maybeRunQueue(d);
+  await new Promise((r) => setImmediate(r));
+  R.maybeRunQueue(d);
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(claims, 1);
+  assert.deepStrictEqual(h.blocked, ['1', '2']);
+
+  // 跑完之后可以再次启动
+  await h.enqueue([3]);
+  R.maybeRunQueue(d);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(claims, 2);
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
+});
+
+test('maybeRunQueue：只在 weibo.com 主站标签页领执行权；子域（s.weibo.com 等）与未知域名一律不 claim', async () => {
+  const h = setup();
+  await h.enqueue([1, 2]);
+  let claims = 0;
+  const real = h.makeCall(1);
+  const call = async (op, args) => { if (op === 'claim') claims++; return real(op, args); };
+  for (const hostname of ['s.weibo.com', 'm.weibo.com', 'passport.weibo.com', 'card.weibo.com', '', undefined]) {
+    R.maybeRunQueue(h.deps(1, { call, myUid: MY, hostname }));
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.strictEqual(claims, 0);
+  assert.deepStrictEqual(h.blocked, []);
+  assert.strictEqual((await h.getState()).status, 'running');   // 子域没去拉白名单失败、没把队列暂停
+
+  R.maybeRunQueue(h.deps(1, { call, myUid: MY, hostname: 'www.weibo.com' }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(claims, 1);
+  assert.deepStrictEqual(h.blocked, ['1', '2']);
+});
+
+test('isQueueHost 与 ui.isSupportedHost 判据一致（执行器与主页面板同只认主站）', () => {
+  const ui = require('../ui.js');
+  for (const h of ['weibo.com', 'www.weibo.com', 's.weibo.com', 'm.weibo.cn', 'weibo.com.evil.com', '']) {
+    assert.strictEqual(R.isQueueHost(h), ui.isSupportedHost(h), h);
+  }
+});
+
+// ── 白名单刷新期间的执行权续约（2026-12-19 对抗审查：多标签页互抢执行权的活锁）──
+// 慢白名单：逐页经注入的 throttle 抓取（每页推进 perPageMs），每页回调 onProgress；
+// shouldStop 为真即按 buildMyWhitelist 的语义抛"被中断"。onPage(p) 供测试在翻页间插入别的标签页/用户操作。
+function slowWhitelist(h, { pages, perPageMs, onPage }) {
+  return async (o) => {
+    h.wlCalls.push(o);
+    const run = (o.throttle && o.throttle.run) ? o.throttle.run : (fn) => fn();
+    for (let p = 1; p <= pages; p++) {
+      if (o.shouldStop && o.shouldStop()) throw new Error('白名单（我的关注）被中断');
+      await run(async () => { h.now.advance(perPageMs); });
+      if (o.onProgress) o.onProgress(p * 20, pages * 20);
+      await new Promise((r) => setImmediate(r));
+      if (onPage) await onPage(p);
+    }
+    if (o.shouldStop && o.shouldStop()) throw new Error('白名单（我的关注）被中断');
+    return new Set([MY]);
+  };
+}
+
+test('白名单刷新超过租约且开着两个标签页：刷新期间持续续约，另一标签页领不到执行权，队列照常推进', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  const tab2Results = [];
+  let lastPoll = h.now();
+  // 刷新 45 页 × 1 秒 = 45 秒 > LEASE_MS；另一标签页按 content.js 的 10 秒轮询尝试接手
+  const buildWhitelist = slowWhitelist(h, {
+    pages: 45, perPageMs: 1000,
+    onPage: async () => {
+      if (h.now() - lastPoll < 10000) return;
+      lastPoll = h.now();
+      tab2Results.push((await R.runQueue(h.deps(2, { buildWhitelist: async () => new Set([MY]) }))).stopReason);
+    },
+  });
+  assert.ok(45 * 1000 > Q.LEASE_MS);
+  const r = await R.runQueue(h.deps(1, { buildWhitelist }));
+  assert.ok(tab2Results.length >= 4, `另一标签页轮询次数 ${tab2Results.length}`);
+  assert.ok(tab2Results.every((x) => x === 'not-claimed'), JSON.stringify(tab2Results));
+  assert.strictEqual(r.stopReason, 'empty');
+  assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
+  assert.strictEqual(h.wlCalls.length, 1);                      // 白名单没有被反复全量重拉
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+});
+
+test('白名单刷新的翻页等待经后台计时（FETCH_PACING 节奏，绕开隐藏标签页节流）', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  let throttleOpts = null;
+  const createThrottle = (o) => { if (!throttleOpts) throttleOpts = o; return core.createThrottle(o); };
+  let sleepsDuringRefresh = null;
+  const buildWhitelist = async (o) => {
+    h.wlCalls.push(o);
+    for (let i = 0; i < 3; i++) await o.throttle.run(async () => {});   // 不推进时钟：后两次须等满间隔
+    sleepsDuringRefresh = h.ops.filter((x) => x.op === 'sleep').map((x) => x.args.ms);
+    return new Set([MY]);
+  };
+  await R.runQueue(h.deps(1, { buildWhitelist, createThrottle }));
+  assert.strictEqual(throttleOpts.concurrency, core.FETCH_PACING.concurrency);
+  assert.strictEqual(throttleOpts.minIntervalMs, core.FETCH_PACING.minIntervalMs);
+  assert.ok(sleepsDuringRefresh.length >= 2, `刷新期间后台计时 ${sleepsDuringRefresh.length} 次`);
+  assert.ok(sleepsDuringRefresh.every((ms) => ms > 0 && ms <= core.FETCH_PACING.minIntervalMs));
+  assert.deepStrictEqual(h.blocked, ['1']);
+});
+
+test('白名单刷新期间用户点暂停：经续约回执及时停下，按 stopped 结束，不改写为「白名单拉取失败」', async () => {
+  const h = setup();
+  await h.enqueue([1, 2]);
+  const buildWhitelist = slowWhitelist(h, {
+    pages: 20, perPageMs: 1000,
+    onPage: async (p) => { if (p === 3) await h.svc.handle({ op: 'pause', myUid: MY }, 2); },
+  });
+  const r = await R.runQueue(h.deps(1, { buildWhitelist }));
+  assert.strictEqual(r.stopReason, 'stopped');
+  assert.deepStrictEqual(h.blocked, []);
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'user');
+  assert.strictEqual(s.items.length, 2);
+  // 暂停后最多再翻一两页就停，不会把 20 页翻完
+  assert.ok(h.now() - 1000 < 10 * 1000, `刷新多跑了 ${h.now() - 1000}ms`);
+});
+
+test('运行中 1 小时刷新白名单期间被另一标签页抢走执行权：按 stopped 结束，不暂停队列', async () => {
+  const h = setup();
+  await h.enqueue([1, 2, 3]);
+  let n = 0;
+  const slow = slowWhitelist(h, {
+    pages: 5, perPageMs: 1000,
+    onPage: async (p) => {
+      if (p !== 2) return;
+      // 模拟执行权被收走（例如本标签页被吊销）：另一标签页领走执行权
+      await h.svc.handle({ op: 'pause', myUid: MY }, 2);
+      await h.svc.handle({ op: 'resume', myUid: MY }, 2);
+      assert.strictEqual((await h.svc.handle({ op: 'claim', myUid: MY }, 2)).ok, true);
+    },
+  });
+  const buildWhitelist = async (o) => (++n === 1 ? (h.wlCalls.push(o), new Set([MY])) : slow(o));
+  const blockOne = async (uid) => { h.blocked.push(uid); if (uid === '1') h.now.advance(3600001); return 'ok'; };
+  const r = await R.runQueue(h.deps(1, { buildWhitelist, blockOne }));
+  assert.strictEqual(r.stopReason, 'stopped');
+  assert.deepStrictEqual(h.blocked, ['1']);
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+  const s = await h.getState();
+  assert.strictEqual(s.status, 'running');
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '3']);
+});
+
+test('白名单刷新期间后台失联：返回 bg-unavailable，不暂停、不拉黑', async () => {
+  const h = setup();
+  await h.enqueue([1]);
+  const real = h.makeCall(1);
+  const call = async (op, args) => {
+    if (op === 'sleep') throw new Error('Extension context invalidated.');
+    return real(op, args);
+  };
+  const buildWhitelist = slowWhitelist(h, { pages: 5, perPageMs: 1000 });
+  const r = await R.runQueue(h.deps(1, { call, buildWhitelist }));
+  assert.strictEqual(r.stopReason, 'bg-unavailable');
+  assert.deepStrictEqual(h.blocked, []);
+  assert.ok(!h.ops.some((o) => o.op === 'autoPause'));
+});

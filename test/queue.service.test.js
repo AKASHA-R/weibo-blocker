@@ -1,0 +1,543 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const Q = require('../queue.js');
+const { createQueueService } = Q;
+
+// 内存版 store，形状同 chrome.storage.local（get(k) -> {[k]: v}）
+function memStore() {
+  const data = {};
+  return {
+    data,
+    sets: 0,
+    get: async (k) => (k in data ? { [k]: JSON.parse(JSON.stringify(data[k])) } : {}),
+    async set(o) { this.sets++; for (const k of Object.keys(o)) data[k] = JSON.parse(JSON.stringify(o[k])); },
+  };
+}
+// 可推进的时钟
+function clock(t = 1000) {
+  const c = () => c.t;
+  c.t = t;
+  c.advance = (ms) => { c.t += ms; };
+  return c;
+}
+function setup() {
+  const store = memStore();
+  const now = clock();
+  const slept = [];
+  const sleep = async (ms) => { slept.push(ms); };
+  const svc = createQueueService({ store, now, sleep });
+  return { store, now, slept, sleep, svc };
+}
+const ents = (...ids) => ids.map((uid) => ({ uid: String(uid), label: `u${uid}` }));
+const KEY = 'wb_queue_9';
+
+test('claim/next/report：持有者逐个取人并出队，状态落盘', async () => {
+  const { store, svc } = setup();
+  const r0 = await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  assert.strictEqual(r0.added, 2);
+  assert.strictEqual(r0.dupes, 0);
+  assert.strictEqual(r0.state.status, 'running');
+  assert.deepStrictEqual(store.data[KEY].items.map((i) => i.uid), ['1', '2']);
+
+  const c = await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  assert.strictEqual(c.ok, true);
+  assert.strictEqual(c.state.items.length, 2);
+
+  const n = await svc.handle({ op: 'next', myUid: '9' }, 1);
+  assert.strictEqual(n.item.uid, '1');
+  assert.strictEqual(n.stop, undefined);
+
+  const rep = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.deepStrictEqual(rep.state.items.map((i) => i.uid), ['2']);
+  assert.deepStrictEqual(store.data[KEY].items.map((i) => i.uid), ['2']);
+  assert.strictEqual(store.data[KEY].counts.done, 1);
+  assert.strictEqual(store.data[KEY].trial.sent, 1);
+
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '2');
+  await svc.handle({ op: 'report', myUid: '9', uid: '2', result: 'already' }, 1);
+  assert.strictEqual(store.data[KEY].status, 'idle');
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'empty' });
+
+  const g = await svc.handle({ op: 'get', myUid: '9' }, 5);
+  assert.deepStrictEqual(g.state, store.data[KEY]);
+});
+
+test('第二个标签页在租约内 claim 失败、next 得 stop:lock；租约过期后可接手', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, true);
+
+  const c2 = await svc.handle({ op: 'claim', myUid: '9' }, 2);
+  assert.strictEqual(c2.ok, false);
+  assert.strictEqual(c2.state.status, 'running');
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 2), { stop: 'lock' });
+
+  // 持有者自己重复 claim 仍成功
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, true);
+
+  now.advance(30000);                                        // 恰好 30 秒：租约仍有效
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  now.advance(1);                                            // 30001 ms 无续约：过期
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 2)).item.uid, '1');
+  // 原持有者回来已拿不到
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+});
+
+test('持有者的 next/report/sleep 续约；get/enqueue 不续约', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  now.advance(20000);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);           // 续约到 now+30000
+  now.advance(20000);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  now.advance(20000);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1)).keepGoing, true);
+  now.advance(20000);
+  // 持有者发 get/enqueue 不续约
+  await svc.handle({ op: 'get', myUid: '9' }, 1);
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(4), source: 's' }, 1);
+  now.advance(10001);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('tabRemoved 立即释放执行权', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  svc.tabRemoved(3);                                         // 非持有者关闭：无影响
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  svc.tabRemoved(1);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('持有者在 sleep 进行中关闭：醒来的 sleep 不得把执行权还给已关闭的标签页，别的标签页立即可接手', async () => {
+  const store = memStore();
+  const now = clock();
+  let wake;
+  const sleep = () => new Promise((r) => { wake = r; });
+  const svc = createQueueService({ store, now, sleep });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 5);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 5)).ok, true);
+  const pending = svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 5);
+  await new Promise((r) => setImmediate(r));
+  svc.tabRemoved(5);                                           // 睡眠中标签页被关
+  wake();
+  assert.deepStrictEqual(await pending, { keepGoing: false });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 6)).ok, true);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 6)).item.uid, '1');
+  // 已关闭标签页迟到的消息一律拿不到执行权
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 5)).ok, false);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 5), { stop: 'lock' });
+});
+
+test('已关闭标签页迟到的 report/next/claim 在无人持有时也不重新取得执行权', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2, 3), source: 's' }, 5);
+  await svc.handle({ op: 'claim', myUid: '9' }, 5);
+  svc.tabRemoved(5);
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 5);   // 迟到的上报照收（applyResult 防重）
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 5), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 5)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 6)).ok, true);
+});
+
+test('sleep：持有者且 running 回 keepGoing:true 并续约；被 pause 后回 false', async () => {
+  const { slept, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: true });
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 5000 }, 1), { keepGoing: true });
+  assert.deepStrictEqual(slept, [1000, 1000]);              // 单次最多睡 1000ms
+  // 非持有者 sleep：不睡满也照样回 false
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 300 }, 2), { keepGoing: false });
+  assert.strictEqual(slept[2], 300);
+
+  await svc.handle({ op: 'pause', myUid: '9' }, 5);
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+});
+
+test('sleep 期间不阻塞其他消息：睡眠中到达的 pause 立即生效，醒来后回 keepGoing:false', async () => {
+  const store = memStore();
+  const now = clock();
+  let wake;
+  const sleep = () => new Promise((r) => { wake = r; });
+  const svc = createQueueService({ store, now, sleep });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const pending = svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1);
+  await new Promise((r) => setImmediate(r));
+  const p = await svc.handle({ op: 'pause', myUid: '9' }, 2);   // 不等 sleep 醒来就处理完
+  assert.strictEqual(p.state.status, 'paused');
+  assert.deepStrictEqual(p.state.pause, { code: 'user', at: 1000 });
+  wake();
+  assert.deepStrictEqual(await pending, { keepGoing: false });
+});
+
+test('pause/clear 释放执行权；paused 时 claim 失败、next 得 stop:not-running', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const p = await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  assert.strictEqual(p.state.status, 'paused');
+  assert.strictEqual(p.state.pause.code, 'user');
+  assert.strictEqual(store.data[KEY].status, 'paused');
+
+  // pause 释放了执行权：原持有者还没发任何消息，继续后另一个标签页即可立即接手（不必等 30 秒）
+  const r = await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  assert.strictEqual(r.state.status, 'running');
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+
+  // clear 同样释放：清空后立即再入队，原持有者（tab 2）未发消息，tab 3 即可接手
+  const c = await svc.handle({ op: 'clear', myUid: '9' }, 3);
+  assert.deepStrictEqual(c.state.items, []);
+  assert.strictEqual(c.state.status, 'idle');
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(3), source: 's' }, 3);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 3)).ok, true);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 2), { stop: 'lock' });
+
+  // paused 时 claim 失败、next 得 stop:not-running；清空后 next 得 stop:empty
+  await svc.handle({ op: 'pause', myUid: '9' }, 3);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 3)).ok, false);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 3), { stop: 'not-running' });
+  await svc.handle({ op: 'resume', myUid: '9' }, 3);
+  await svc.handle({ op: 'clear', myUid: '9' }, 3);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 3), { stop: 'empty' });
+});
+
+test('autoPause/clear 由非持有者发出也会释放执行权', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'whitelist' }, 1);
+  await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('autoPause：ratelimited/whitelist 暂停并释放执行权；其他 code 报错', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const bad = await svc.handle({ op: 'autoPause', myUid: '9', code: 'user' }, 1);
+  assert.ok(bad.error);
+  assert.strictEqual(store.data[KEY].status, 'running');
+
+  const a = await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  assert.strictEqual(a.state.status, 'paused');
+  assert.strictEqual(a.state.pause.code, 'ratelimited');
+  assert.strictEqual(store.data[KEY].pause.code, 'ratelimited');
+  await svc.handle({ op: 'resume', myUid: '9' }, 1);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+  const w = await svc.handle({ op: 'autoPause', myUid: '9', code: 'whitelist' }, 2);
+  assert.strictEqual(w.state.pause.code, 'whitelist');
+});
+
+test('暂停只有继续能解除：paused 时入队、换标签页都不恢复运行', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  const e = await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(2), source: 's' }, 2);
+  assert.strictEqual(e.state.status, 'paused');
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  // 用户 pause 不覆盖已有的自动暂停原因
+  const p = await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  assert.strictEqual(p.state.pause.code, 'ratelimited');
+});
+
+test('requeueFailed：失败的人回到队尾', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  const f = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'fail' }, 1);
+  assert.deepStrictEqual(f.state.failed.map((i) => i.uid), ['1']);
+  const r = await svc.handle({ op: 'requeueFailed', myUid: '9' }, 1);
+  assert.deepStrictEqual(r.state.items.map((i) => i.uid), ['2', '1']);
+  assert.deepStrictEqual(r.state.failed, []);
+});
+
+test('新实例从存储恢复并允许原标签页续跑', async () => {
+  const store = memStore();
+  const now = clock();
+  const sleep = async () => {};
+  const a = createQueueService({ store, now, sleep });
+  await a.handle({ op: 'enqueue', myUid: '9', entries: [{ uid: '1' }, { uid: '2' }], source: 's' }, 1);
+  await a.handle({ op: 'claim', myUid: '9' }, 1);
+  const b = createQueueService({ store, now, sleep });      // 模拟后台被休眠重启
+  assert.deepStrictEqual((await b.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '1');
+  // 恢复后原标签页成为持有者：别的标签页拿不到
+  assert.deepStrictEqual(await b.handle({ op: 'next', myUid: '9' }, 2), { stop: 'lock' });
+  const rep = await b.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.deepStrictEqual(rep.state.items.map((i) => i.uid), ['2']);
+});
+
+test('后台重启后原持有者先到的 report/sleep 也能被接受并重新取得执行权', async () => {
+  const store = memStore();
+  const now = clock();
+  const sleep = async () => {};
+  const a = createQueueService({ store, now, sleep });
+  await a.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await a.handle({ op: 'claim', myUid: '9' }, 1);
+  await a.handle({ op: 'next', myUid: '9' }, 1);
+  const b = createQueueService({ store, now, sleep });
+  const rep = await b.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.deepStrictEqual(rep.state.items.map((i) => i.uid), ['2']);
+  assert.deepStrictEqual(await b.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: true });
+  assert.deepStrictEqual(await b.handle({ op: 'next', myUid: '9' }, 2), { stop: 'lock' });
+});
+
+test('非持有者 report 被拒且不改状态', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const before = JSON.parse(JSON.stringify(store.data[KEY]));
+  const setsBefore = store.sets;
+  const rep = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 2);
+  assert.deepStrictEqual(rep, { stop: 'lock' });
+  assert.deepStrictEqual(store.data[KEY], before);
+  assert.strictEqual(store.sets, setsBefore);
+  assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: '9' }, 2)).state, before);
+});
+
+test('report 不在队头的 uid 被忽略、不落盘', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const setsBefore = store.sets;
+  const rep = await svc.handle({ op: 'report', myUid: '9', uid: '2', result: 'ok' }, 1);
+  assert.deepStrictEqual(rep.state.items.map((i) => i.uid), ['1', '2']);
+  assert.strictEqual(store.sets, setsBefore);
+});
+
+test('myUid 为空或未知 op 返回 error', async () => {
+  const { store, svc } = setup();
+  for (const myUid of [undefined, null, '', '  ']) {
+    const r = await svc.handle({ op: 'enqueue', myUid, entries: ents(1), source: 's' }, 1);
+    assert.ok(r.error, `myUid=${JSON.stringify(myUid)} 应报错`);
+  }
+  assert.deepStrictEqual(store.data, {});
+  assert.ok((await svc.handle({ op: 'nope', myUid: '9' }, 1)).error);
+  assert.ok((await svc.handle({ myUid: '9' }, 1)).error);
+  assert.ok((await svc.handle(null, 1)).error);
+  assert.deepStrictEqual(store.data, {});
+});
+
+test('首次访问从 store 读取已有队列；读不到用空队列', async () => {
+  const store = memStore();
+  const st = Q.enqueue(Q.emptyState(), ents(7), 's', 1).state;
+  store.data[KEY] = JSON.parse(JSON.stringify(st));
+  const svc = createQueueService({ store, now: clock(), sleep: async () => {} });
+  assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state, st);
+  assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: '8' }, 1)).state, Q.emptyState());
+  // myUid 经 normalizeUid：' 9 ' 与 9 指向同一队列
+  assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: ' 9 ' }, 1)).state, st);
+  assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: 9 }, 1)).state, st);
+});
+
+test('两个账号的队列互不干扰（键 wb_queue_${myUid}）', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'enqueue', myUid: '8', entries: ents(3), source: 's' }, 1);
+  assert.deepStrictEqual(store.data.wb_queue_9.items.map((i) => i.uid), ['1', '2']);
+  assert.deepStrictEqual(store.data.wb_queue_8.items.map((i) => i.uid), ['3']);
+  // 执行权按账号独立：tab 1 持有 9 不妨碍 tab 2 持有 8
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, true);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '8' }, 2)).ok, true);
+  await svc.handle({ op: 'pause', myUid: '8' }, 2);
+  assert.strictEqual(store.data.wb_queue_9.status, 'running');
+  assert.strictEqual(store.data.wb_queue_8.status, 'paused');
+});
+
+test('并发到达的 enqueue 不丢人（串行处理）', async () => {
+  // store 读写都异步让出，放大交错窗口
+  const store = memStore();
+  const rawGet = store.get, rawSet = store.set;
+  store.get = async (k) => { await new Promise((r) => setTimeout(r, 5)); return rawGet(k); };
+  store.set = async function (o) { await new Promise((r) => setTimeout(r, 5)); return rawSet.call(this, o); };
+  const svc = createQueueService({ store, now: clock(), sleep: async () => {} });
+  const [a, b] = await Promise.all([
+    svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 'a' }, 1),
+    svc.handle({ op: 'enqueue', myUid: '9', entries: ents(3, 4), source: 'b' }, 2),
+  ]);
+  assert.strictEqual(a.added + b.added, 4);
+  assert.deepStrictEqual(store.data[KEY].items.map((i) => i.uid), ['1', '2', '3', '4']);
+  assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.items.length, 4);
+});
+
+test('store.set 失败时返回 error，内存状态不前进', async () => {
+  const store = memStore();
+  const svc = createQueueService({ store, now: clock(), sleep: async () => {} });
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  store.set = async () => { throw new Error('quota'); };
+  const r = await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(2), source: 's' }, 1);
+  assert.ok(r.error);
+  assert.deepStrictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.items.map((i) => i.uid), ['1']);
+});
+
+// ── 对抗审查补充：sleep 续约、旧执行器吊销、停止型操作落盘失败 ─────────────
+
+test('冷却期间只靠 sleep 续约：连续 40 秒只发 sleep，别的标签页仍接不了手', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  for (let i = 0; i < 40; i++) {
+    now.advance(1000);
+    assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: true });
+  }
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, false);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '1');
+});
+
+// 可手动唤醒的 sleep，用来模拟"睡眠期间发生了别的事"
+function setupWakeable() {
+  const store = memStore();
+  const now = clock();
+  const wakers = [];
+  const sleep = () => new Promise((r) => { wakers.push(r); });
+  const svc = createQueueService({ store, now, sleep });
+  const tick = () => new Promise((r) => setImmediate(r));
+  return { store, now, svc, wakers, tick };
+}
+
+test('睡眠期间被暂停又继续：旧执行器醒来回 keepGoing:false，不能接着跑；别的标签页可立即 claim', async () => {
+  const { svc, wakers, tick } = setupWakeable();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const pending = svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1);
+  await tick();
+  await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  wakers[0]();
+  assert.deepStrictEqual(await pending, { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('被吊销的标签页重新 claim（新一次开跑）后可正常取人', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'pause', myUid: '9' }, 1);
+  await svc.handle({ op: 'resume', myUid: '9' }, 1);
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 1)).ok, true);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '1');
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: true });
+  // 吊销已随新 claim 解除：租约过期后（例如请求卡住超过 30 秒）原标签页的下一条消息仍可重新取得执行权
+  now.advance(30001);
+  assert.strictEqual((await svc.handle({ op: 'next', myUid: '9' }, 1)).item.uid, '1');
+});
+
+test('租约过期被接手的旧执行器，在暂停+继续后同样不能复活', async () => {
+  const { now, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);          // tab 1 发出请求后卡住
+  now.advance(30001);
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+  await svc.handle({ op: 'pause', myUid: '9' }, 3);
+  await svc.handle({ op: 'resume', myUid: '9' }, 3);
+  // tab 1 的旧执行器终于回来：上报照记，但不能取得执行权
+  await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 2), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 3)).ok, true);
+});
+
+test('在途请求期间被暂停又继续：结果照记，但旧执行器不再取得执行权', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  const rep = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.deepStrictEqual(rep.state.items.map((i) => i.uid), ['2']);   // 拉黑确实发生了，照记
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('睡眠期间被清空又重新入队：旧执行器停下，新名单由新一次 claim 开跑', async () => {
+  const { svc, wakers, tick } = setupWakeable();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  const pending = svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1);
+  await tick();
+  await svc.handle({ op: 'clear', myUid: '9' }, 2);
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(50), source: 'new' }, 2);
+  wakers[0]();
+  assert.deepStrictEqual(await pending, { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('report 触发连续失败自动暂停：立即释放执行权，继续后旧执行器不能接着跑', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  let last;
+  for (let i = 0; i < 3; i++) {
+    await svc.handle({ op: 'next', myUid: '9' }, 1);
+    last = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'transient' }, 1);
+  }
+  assert.strictEqual(last.state.pause.code, 'fails');
+  await svc.handle({ op: 'resume', myUid: '9' }, 2);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('report 让队列跑空转 idle：释放执行权，之后新入队由新一次 claim 开跑', async () => {
+  const { svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  await svc.handle({ op: 'next', myUid: '9' }, 1);
+  const rep = await svc.handle({ op: 'report', myUid: '9', uid: '1', result: 'ok' }, 1);
+  assert.strictEqual(rep.state.status, 'idle');
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(2), source: 's' }, 2);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'lock' });
+  assert.strictEqual((await svc.handle({ op: 'claim', myUid: '9' }, 2)).ok, true);
+});
+
+test('store.set 失败时 pause 仍立即生效：执行器 sleep 回 false、next 得 not-running', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  store.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+  const p = await svc.handle({ op: 'pause', myUid: '9' }, 2);
+  assert.strictEqual(p.state.status, 'paused');
+  assert.strictEqual(p.state.pause.code, 'user');
+  assert.match(p.persistError, /QUOTA_BYTES/);
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'not-running' });
+  assert.strictEqual((await svc.handle({ op: 'get', myUid: '9' }, 1)).state.status, 'paused');
+});
+
+test('store.set 失败时 autoPause 仍立即生效并释放执行权', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  store.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+  const a = await svc.handle({ op: 'autoPause', myUid: '9', code: 'ratelimited' }, 1);
+  assert.strictEqual(a.state.pause.code, 'ratelimited');
+  assert.ok(a.persistError);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'not-running' });
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+});
+
+test('store.set 失败时 clear 仍立即生效：执行器取不到人', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', myUid: '9', entries: ents(1, 2), source: 's' }, 1);
+  await svc.handle({ op: 'claim', myUid: '9' }, 1);
+  store.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+  const c = await svc.handle({ op: 'clear', myUid: '9' }, 2);
+  assert.deepStrictEqual(c.state.items, []);
+  assert.ok(c.persistError);
+  assert.deepStrictEqual(await svc.handle({ op: 'next', myUid: '9' }, 1), { stop: 'empty' });
+  assert.deepStrictEqual(await svc.handle({ op: 'sleep', myUid: '9', ms: 1000 }, 1), { keepGoing: false });
+});
