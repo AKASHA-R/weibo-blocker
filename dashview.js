@@ -38,6 +38,7 @@
   const BLOCKED_STATUS = new Set(['done', 'already']);
   const FEED_LIMIT = 8;
   const RATE_MINUTES = 30;
+  const RATE_MINUTES_MAX = 1440;
   const MINUTE_MS = 60000;
 
   // 续抓记录过期时间：与 sweeplog.js 的 SWEEP_TTL_MS 一致（7 天），两处要一起改
@@ -140,6 +141,14 @@
     return (Number.isFinite(n) && n > 0) ? n : 0;
   }
 
+  // 百分比：分子为 0 才是 0%、分子到顶才是 100%，中间值钳到 1–99——还有人没拉完不显示 100%，拉过人不显示 0%
+  // （审查修正：裸 Math.round 会让 199/200 读成「已完成」）。调用方保证 den > 0
+  function _pct(num, den) {
+    if (num <= 0) return 0;
+    if (num >= den) return 100;
+    return Math.min(99, Math.max(1, Math.round(num / den * 100)));
+  }
+
   function _nowOf(now) {
     return (now != null && Number.isFinite(Number(now))) ? Number(now) : Date.now();
   }
@@ -185,7 +194,7 @@
     const reachable = c.pending + c.unverified + blocked + c.failed + c.cleared;
     // 可补拉（「继续这个任务」放回队列的人）= 失败 + 已清空 + 待核对，与 tasklog.resumeCandidates 同一判据
     const resumable = c.failed + c.cleared + c.unverified;
-    const percent = reachable > 0 ? Math.round(blocked / reachable * 100) : 0;
+    const percent = reachable > 0 ? _pct(blocked, reachable) : 0;
 
     // 待核对的人没确定处理完：不能落到「可见部分已拉完」（spec §2「全部处理完」才写；反目标 2）
     let state, stateText;
@@ -270,7 +279,7 @@
       untracked,
       todayBlocked: todayDone,
       // 今天的进度：已拉 ÷（已拉 + 队列剩余）；今天没拉且队列空时没有可说的进度 → null
-      todayPercent: denom > 0 ? Math.round(todayDone / denom * 100) : null,
+      todayPercent: denom > 0 ? _pct(todayDone, denom) : null,
       todaySkipped: todaySkipped(liveByTask, nowMs),
       rateNow: rate[rate.length - 1],
       etaText: qv.status === 'running' ? formatEta(qv.itemCount) : '',   // 每秒 1 个
@@ -339,7 +348,7 @@
   // 同一 uid 出现在多个任务里只算一次（取最晚的那条）。只读记录里的 status，不需要队列。
   function rateSeries(peopleByTask, now, minutes) {
     const m = Math.trunc(Number(minutes));
-    const len = m > 0 ? m : RATE_MINUTES;
+    const len = (m >= 1 && m <= RATE_MINUTES_MAX) ? m : RATE_MINUTES;   // 非有限数 / 越界 → 30
     const t = _nowOf(now);
     const start = t - len * MINUTE_MS;
     const latest = new Map();
@@ -391,14 +400,17 @@
   // 按 updatedAt 降序（缺省用 createdAt）。没有 createdAt 的记录判不了是否过期，不返回。
   // 来源只认 kind follows/likers、status pending/done；given-up 与不认识的状态不进 done/total。
   function sweepRows(sweeps, now) {
-    if (!sweeps || typeof sweeps !== 'object') return [];
+    if (!sweeps || typeof sweeps !== 'object' || Array.isArray(sweeps)) return [];
     const t = _nowOf(now);
     const rows = [];
     for (const key of Object.keys(sweeps)) {
       const rec = sweeps[key];
       if (!rec || typeof rec !== 'object' || Array.isArray(rec) || !Array.isArray(rec.sources)) continue;
+      // 判活与 sweeplog.js 一致：键是数字 uid（拼进链接）且等于归一化后的 targetUid、createdAt 是有限正数。
+      // 键对不上的记录后台与面板都当不存在，「忽略」（按 targetUid 删）也删不掉，不能显示
       const uid = N(rec.targetUid);
-      if (!/^\d+$/.test(uid)) continue;   // 拼进链接，只认数字 uid
+      if (!/^\d+$/.test(key) || uid !== key) continue;
+      if (typeof rec.createdAt !== 'number') continue;
       const createdAt = _posNum(rec.createdAt);
       if (!createdAt || t - createdAt > SWEEP_TTL_MS) continue;
       const updatedAt = _posNum(rec.updatedAt) || createdAt;

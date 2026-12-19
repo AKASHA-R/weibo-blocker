@@ -762,3 +762,78 @@ test('recentEvents(now)：给了 now 时 at > now 的不进流水，at === now �
   assert.deepStrictEqual(V.recentEvents(peopleByTask, 8, NaN).map((e) => e.uid), ['1', '5', '2', '3', '4']);
   assert.strictEqual(JSON.stringify(peopleByTask), snap);
 });
+
+// ── Task 7 审查修正第 1 轮 ──
+test('sweepRows：判活与 sweeplog 一致——键必须是数字 uid 且等于归一化后的 targetUid；createdAt 必须是数字；数组容器不认', () => {
+  // 键与 targetUid 不一致：后台与面板都当它不存在，「忽略」也删不掉 → 不显示
+  assert.deepStrictEqual(V.sweepRows({ 999: SW('100') }, NOW), []);
+  // 同一目标两条（一条键带空格）：只认键与 targetUid 严格相等的那条，不出现两行同一 targetUid
+  const dup = V.sweepRows({ 100: SW('100'), ' 100': SW(' 100 ') }, NOW);
+  assert.deepStrictEqual(dup.map((r) => r.targetUid), ['100']);
+  // 键不是数字 uid
+  assert.deepStrictEqual(V.sweepRows({ abc: SW('abc'), '': SW('') }, NOW), []);
+  // 数组容器
+  assert.deepStrictEqual(V.sweepRows([SW('0')], NOW), []);
+  assert.deepStrictEqual(V.sweepRows(Object.assign([], { 100: SW('100') }), NOW), []);
+  // createdAt 是数字串 / 非有限数
+  assert.deepStrictEqual(V.sweepRows({ 100: SW('100', { createdAt: String(NOW - 1000) }) }, NOW), []);
+  assert.deepStrictEqual(V.sweepRows({ 100: SW('100', { createdAt: Infinity }) }, NOW), []);
+  assert.deepStrictEqual(V.sweepRows({ 100: SW('100', { createdAt: NaN }) }, NOW), []);
+  // 对照：同样的记录、键对得上、createdAt 是数字 → 显示
+  assert.deepStrictEqual(V.sweepRows({ 100: SW('100') }, NOW).map((r) => r.targetUid), ['100']);
+});
+
+test('sweepRows：没有 updatedAt 的记录按 createdAt 参与排序', () => {
+  const rows = V.sweepRows({
+    1: SW('1', { createdAt: NOW - 9000, updatedAt: NOW - 1000 }),
+    2: SW('2', { createdAt: NOW - 5000, updatedAt: undefined }),
+    3: SW('3', { createdAt: NOW - 9000, updatedAt: NOW - 7000 }),
+  }, NOW);
+  assert.deepStrictEqual(rows.map((r) => r.targetUid), ['1', '2', '3']);
+});
+
+test('percent：中间值钳到 1–99——还有人没拉完不显示 100%，拉过人不显示 0%；两端精确', () => {
+  const pct = (people) => row(V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': people }, now: NOW }), 'follows:A');
+  const r1 = pct({ ...many(199, 'done'), ...many(1, 'failed', NOW, 1000) });
+  assert.deepStrictEqual([r1.percent, r1.state], [99, 'failed']);
+  assert.strictEqual(pct({ ...many(1, 'done'), ...many(299, 'cleared', NOW, 1000) }).percent, 1);
+  assert.strictEqual(pct(many(5, 'done')).percent, 100);
+  assert.strictEqual(pct(many(5, 'failed')).percent, 0);
+  assert.strictEqual(pct(many(5, 'skipped')).percent, 0);
+  assert.strictEqual(pct({ ...many(61, 'done'), ...many(120, 'cleared', NOW, 1000) }).percent, 34);
+});
+
+test('todayPercent：中间值钳到 1–99；两端精确；没有数据为 null', () => {
+  const tp = (doneN, queuedN) => {
+    const uids = Array.from({ length: queuedN }, (_, i) => String(5000 + i));
+    return V.summarize({ queue: Q(uids), index: IDX(meta('follows:A')), peopleByTask: { 'follows:A': many(doneN, 'done', NOW - 1000) }, now: NOW }).todayPercent;
+  };
+  assert.strictEqual(tp(199, 1), 99);
+  assert.strictEqual(tp(1, 249), 1);
+  assert.strictEqual(tp(3, 0), 100);
+  assert.strictEqual(tp(0, 3), 0);
+  assert.strictEqual(tp(0, 0), null);
+  assert.strictEqual(tp(61, 120), 34);
+});
+
+test('审查补测：todaySkipped 不算明天；rateSeries 跨任务取最晚的 at；recentEvents limit 0 为空；minutes 钳到 1–1440', () => {
+  const TOMORROW = new Date(2026, 11, 20).getTime();
+  assert.strictEqual(V.todaySkipped({ A: { 1: P('skipped', TOMORROW), 2: P('skipped', TOMORROW - 1) } }, NOW), 1);
+
+  for (const order of [['A', 'B'], ['B', 'A']]) {
+    const byTask = {};
+    byTask[order[0]] = { 7: P('done', NOW - 90000) };
+    byTask[order[1]] = { 7: P('already', NOW - 30000) };
+    const s = V.rateSeries(byTask, NOW);
+    assert.deepStrictEqual([s[28], s[29]], [0, 1], order.join());
+  }
+
+  assert.deepStrictEqual(V.recentEvents({ A: { 1: P('done', 5) } }, 0), []);
+
+  for (const bad of [Infinity, 1e9, -5, 0, NaN, 'x']) {
+    const s = V.rateSeries({}, NOW, bad);
+    assert.strictEqual(s.length, 30, String(bad));
+  }
+  assert.strictEqual(V.rateSeries({}, NOW, 1440).length, 1440);
+  assert.strictEqual(V.rateSeries({}, NOW, 1).length, 1);
+});
