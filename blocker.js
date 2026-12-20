@@ -50,9 +50,24 @@
 
   // 批量拉黑不再在页面里当场跑：审核确认后入后台队列（queue.js），由 queuerunner.js 逐个调用 blockUid，
   // 连续失败停机（queue.js FAIL_STREAK）、418 冷却（core.createThrottle）都在那里（2026-12-18 后台拉黑队列）。
-  // 账号是否已不存在 / 注销（docs/observations.md A.6.9）：profile/info 返回 {ok:1, abnormal:true, message:"用户不存在"}。
-  // 返回原因文案（是）或 ''（不是 / 判断不了）。只在某人拉黑失败后由队列执行器调用 1 次：是则记为「账号不存在」而不是失败（不进失败列表、不计连续失败）。
-  // 其余异常文案（注销冷静期、封禁、投诉等）未采样，不跳过；普通请求错误按"判断不了"返回 ''，限流（418）向上抛。
+  // 账号是否已不存在 / 注销 / 被封。返回原因文案（是）或 ''（不是 / 判断不了）。
+  // 只在某人拉黑失败后由队列执行器调用 1 次：是则记为「账号不存在」而不是失败（不进失败列表、不计连续失败、以后不再入队）。
+  // 两种已实测的形态：
+  //  1. A.6.9：profile/info 返回 {ok:1, abnormal:true, message:"用户不存在"}（从没存在过的 uid）。
+  //  2. A.6.10（2026-12-20 真机）：资料页打不开的账号（已注销 / 被封，filterUser 对他们一律 HTTP 400）——
+  //     profile/info 返回 HTTP 200 + {ok:0, error_type:"link", url:"https://weibo.com/sorry?usernotexists&msg=…&jump_url=…"}。core.weiboGet 遇 ok:0 抛错，
+  //     响应体在 err.body 上。漏了这种形态时，这些人被当成普通失败、堆在队头反复重拉（那次真机故障的成因）。
+  // 判据只能收紧不能放宽：url 必须是主站的 /sorry 且查询串带 usernotexists（去登录页、别的 sorry 原因都不算——
+  // 登录失效 / 被风控时不能把所有人判成不存在）；
+  // 其余异常文案（注销冷静期、投诉等）未采样，不跳过；普通请求错误按"判断不了"返回 ''，限流（418）向上抛。
+  function isSorryBody(body) {
+    if (!body || typeof body !== 'object' || body.ok !== 0 || body.error_type !== 'link' || typeof body.url !== 'string') return false;
+    let u;
+    try { u = new URL(body.url, 'https://weibo.com'); } catch (e) { return false; }
+    return u.protocol === 'https:' && (u.hostname === 'weibo.com' || u.hostname === 'www.weibo.com')
+      && u.pathname === '/sorry' && u.searchParams.has('usernotexists');
+  }
+
   async function checkGone(uid, deps = {}) {
     const u = N(uid);
     if (!u) return '';
@@ -64,11 +79,30 @@
       return (resp && resp.abnormal === true && /用户不存在/.test(msg)) ? msg.slice(0, 60) : '';
     } catch (e) {
       if (e && e.code === 'RATE_LIMITED') throw e;         // 限流要让执行器知道：本次开跑别再查了
+      if (e && isSorryBody(e.body)) return '账号不存在或已被封（资料页打不开）';
       return '';
     }
   }
 
-  const api = { blockUid, getLastBlockError, checkGone };
+  // 对照检查：资料接口此刻对一个"肯定存在"的账号（我自己，或刚拉黑成功的人）能不能正常返回。
+  // 执行器在相信 checkGone 的"不存在"之前先过这一关——登录失效 / 被风控时资料接口可能对谁都打不开，
+  // 那时不能把整条队列判成"账号不存在"跳光。只认正面证据：ok:1 且 data.user 就是这个人。限流向上抛。
+  async function checkAlive(uid, deps = {}) {
+    const u = N(uid);
+    if (!u) return false;
+    const get = deps.weiboGet || core.weiboGet;
+    try {
+      const resp = await get(`/ajax/profile/info?uid=${u}`);
+      const user = resp && resp.ok === 1 && resp.data && resp.data.user;
+      if (!user || typeof user !== 'object') return false;
+      return N(user.idstr) === u || N(user.id) === u;
+    } catch (e) {
+      if (e && e.code === 'RATE_LIMITED') throw e;
+      return false;
+    }
+  }
+
+  const api = { blockUid, getLastBlockError, checkGone, checkAlive };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

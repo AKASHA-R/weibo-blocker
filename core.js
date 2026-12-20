@@ -249,7 +249,10 @@
     // 必须在这里就抛出，不能留给上层当空列表处理。
     if (json && json.ok === 0) {
       warn('weiboGet 接口级错误（ok:0）', path, 'msg:', json.msg);
-      throw new Error(json.msg || '接口返回错误（ok:0）');
+      // 响应体挂在 err.body 上：blocker.checkGone 靠它认"资料页打不开"的账号（A.6.10：ok:0 + error_type:link + url 指向 /sorry）
+      const err = new Error(json.msg || '接口返回错误（ok:0）');
+      err.body = json;
+      throw err;
     }
     return json;
   }
@@ -308,7 +311,14 @@
     }
     if (!res.ok) {
       warn('weiboPost HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
-      throw new Error(`接口返回 HTTP ${res.status}`);
+      // 响应体里若有文案就带上（2026-12-20 真机：只有「接口返回 HTTP 400」，看不出微博到底说了什么）
+      let said = '';
+      try {
+        const j = JSON.parse(text);
+        const m = j && (j.msg || j.message);
+        if (typeof m === 'string') said = m.trim().slice(0, 60);
+      } catch (_) { /* 不是 JSON：只报状态码 */ }
+      throw new Error(`接口返回 HTTP ${res.status}` + (said ? `：${said}` : ''));
     }
     try {
       return JSON.parse(text);
