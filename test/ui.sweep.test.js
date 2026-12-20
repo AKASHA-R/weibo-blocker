@@ -264,45 +264,10 @@ test('确认框取消：不抓取、不入队', async () => {
   assert.strictEqual(log.last, '已取消');
 });
 
-test('prompt 取消：不扫描、不抓取、不入队；输入值经 resolveSweepN', async () => {
-  const run = async (answer) => {
-    const log = { calls: [], modal: [], scan: [], paginate: [], likers: [], msgs: [], confirms: [] };
-    const restore = ui._setDeps(sweepDeps(log, { resolveTargetUser: async () => TARGET }));
-    const prev = { p: global.prompt, c: global.confirm };
-    global.prompt = () => answer;
-    global.confirm = () => false;
-    try {
-      await ui.runProfileSweepEntry('100', { set: (t) => log.msgs.push(t) }, () => false);
-    } finally {
-      restore();
-      if (prev.p === undefined) delete global.prompt; else global.prompt = prev.p;
-      if (prev.c === undefined) delete global.confirm; else global.confirm = prev.c;
-    }
-    return log;
-  };
-  const cancelled = await run(null);
-  assert.strictEqual(cancelled.scan.length, 0);
-  assert.strictEqual(cancelled.calls.length, 0);
-  assert.strictEqual(cancelled.msgs[cancelled.msgs.length - 1], '已取消');
-  assert.deepStrictEqual((await run('999')).scan.map((s) => s.n), [200]);
-  assert.deepStrictEqual((await run('abc')).scan.map((s) => s.n), [50]);
-});
-
-test('入口：目标是自己时中止，不弹输入框', async () => {
-  const log = { calls: [], modal: [], scan: [], paginate: [], likers: [], msgs: [], confirms: [] };
-  const restore = ui._setDeps(sweepDeps(log, { resolveTargetUser: async () => ({ uid: '100', screenName: '我' }) }));
-  let prompted = 0;
-  const prev = global.prompt;
-  global.prompt = () => { prompted++; return '50'; };
-  try {
-    await ui.runProfileSweepEntry('100', { set: (t) => log.msgs.push(t) }, () => false);
-  } finally {
-    restore();
-    if (prev === undefined) delete global.prompt; else global.prompt = prev;
-  }
-  assert.strictEqual(prompted, 0);
-  assert.strictEqual(log.scan.length, 0);
-  assert.match(log.msgs[log.msgs.length - 1], /自己的主页/);
+test('入口：目标是自己时中止，不弹选项框', async () => {
+  const log = await runSweepR({}, { entry: true, target: { uid: '100', screenName: '我' } });
+  assert.deepStrictEqual([log.options, log.prompts, log.scan, log.paginate], [[], [], [], []]);
+  assert.match(log.last, /自己的主页/);
 });
 
 test('stopped：中断后不弹审核、不入队', async () => {
@@ -508,8 +473,14 @@ function sweepOptsOf(opts) {
 
 // 续抓流程的跑法：默认经 runProfileSweep；opts.entry 时经 runProfileSweepEntry（含解析目标 / 问 N）
 async function runSweepR(extra, opts = {}) {
-  const log = { calls: [], modal: [], scan: [], paginate: [], likers: [], msgs: [], confirms: [], prompts: [], sweep: [], warns: [] };
+  const log = { calls: [], modal: [], scan: [], paginate: [], likers: [], msgs: [], confirms: [], prompts: [], options: [], sweep: [], warns: [] };
   const restore = ui._setDeps(sweepDeps(log, {
+    // 入口的选项框桩：缺省返回界面的默认勾选（只勾点赞者、50 条）；opts.options 可给对象或函数
+    showSweepOptionsModal: async (o) => {
+      log.options.push(o);
+      if (typeof opts.options === 'function') return opts.options(o);
+      return opts.options !== undefined ? opts.options : { confirmed: true, follows: false, likers: true, n: '50' };
+    },
     sweepCall: async (op, args) => { log.sweep.push({ op, args, afterConfirms: log.confirms.length }); return { ok: true }; },
     warn: (...a) => log.warns.push(a),
     resolveTargetUser: async () => opts.target || TARGET,
@@ -650,6 +621,7 @@ const RESUME = {
 test('续抓：不问 N、不扫描、不 begin；只抓 pending 的来源；确认框文案含剩余条数与预计人数', async () => {
   const log = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME } });
   assert.deepStrictEqual(log.prompts, []);
+  assert.deepStrictEqual(log.options, []);
   assert.deepStrictEqual(log.scan, []);
   assert.deepStrictEqual(log.paginate, []);
   assert.deepStrictEqual(log.likers.map((l) => l.mid), ['5001', '5002']);
@@ -673,12 +645,13 @@ test('续抓：不问 N、不扫描、不 begin；只抓 pending 的来源；确
   assert.deepStrictEqual([log3.likers, log3.paginate, log3.ops], [[], [], []]);
 });
 
-test('续抓：记录的 targetUid 与解析出的目标不一致 → 当作没有记录，走普通流程（问 N、扫描、begin）', async () => {
+test('续抓：记录的 targetUid 与解析出的目标不一致 → 当作没有记录，走普通流程（弹选项框、扫描、begin）', async () => {
   for (const resume of [{ ...RESUME, targetUid: '999999999' },
     // 记录里已没有 pending 来源：同样当作没有记录
     { ...RESUME, sources: RESUME.sources.map((s) => ({ ...s, status: s.status === 'pending' ? 'done' : s.status })) }]) {
     const log = await runSweepR({}, { entry: true, sweepOpts: { resume } });
-    assert.strictEqual(log.prompts.length, 1);
+    assert.strictEqual(log.options.length, 1);
+    assert.deepStrictEqual(log.prompts, []);
     assert.deepStrictEqual(log.scan, [{ uid: '8100000004', n: 50 }]);
     // 普通流程的缺省选择：只抓点赞者、不抓关注（2026-12-20）
     assert.match(log.confirms[0], /^@示例博主丙：最近 3 条微博里 2 条有赞.*不抓 TA 的关注。开始抓取？$/);
@@ -828,10 +801,11 @@ test('续抓：mblogid 为空的帖子来源，task.postId 与入队标题用 mi
   assert.deepStrictEqual([np.task.postId, np.source], [p.task.postId, p.source]);
 });
 
-test('续抓：过滤后一个合法来源都不剩 → 当作没有记录，走普通流程（问 N、扫描、begin）', async () => {
+test('续抓：过滤后一个合法来源都不剩 → 当作没有记录，走普通流程（弹选项框、扫描、begin）', async () => {
   const allBad = { ...BAD_SHAPES, sources: BAD_SHAPES.sources.filter((s) => !(s.kind === 'follows' && s.key === 'follows') && s.mid !== '7') };
   const log = await runSweepR({}, { entry: true, sweepOpts: { resume: allBad } });
-  assert.strictEqual(log.prompts.length, 1);
+  assert.strictEqual(log.options.length, 1);
+  assert.deepStrictEqual(log.prompts, []);
   assert.strictEqual(log.scan.length, 1);
   assert.deepStrictEqual(log.ops, ['begin', 'mark']);
   assert.match(log.confirms[0], /^@示例博主丙：/);
@@ -978,6 +952,14 @@ test('T1.1 normalizeSweepPick：缺省与非法输入都不含关注；只有严
   }
 });
 
+test('T1.1b 两个都没勾直接调 runProfileSweep：一个请求都不发（连白名单都不建）', async () => {
+  let wl = 0;
+  const log = await runSweepR({ buildMyWhitelist: async () => { wl++; return new Set(); } }, { pick: { follows: false, likers: false } });
+  assert.strictEqual(wl, 0);
+  assert.deepStrictEqual([log.scan, log.paginate, log.likers, log.calls, log.ops, log.confirms, log.modal], [[], [], [], [], [], [], []]);
+  assert.strictEqual(log.last, '没有选择任何来源，已取消');
+});
+
 test('T1.2 不带 opts 调 runProfileSweep：不抓关注，只抓点赞者', async () => {
   const log = await runSweepR({}, { sweepOpts: null });
   assert.deepStrictEqual(log.paginate, []);
@@ -1076,4 +1058,62 @@ test('T1.9 buildSweepRecord：没勾关注（含缺省）时来源里没有关�
     assert.deepStrictEqual(ui.buildSweepRecord(TARGET, picked, '/u/8100000004', pick).sources.map((s) => s.key), ['likers:5001']);
   }
   assert.deepStrictEqual(ui.buildSweepRecord(TARGET, [], '/u/8100000004', { follows: true }).sources.map((s) => s.key), ['follows']);
+});
+
+// ── 入口：选项框取代 prompt ──
+const NOTHING = (log) => [log.scan, log.paginate, log.likers, log.calls, log.ops, log.confirms, log.modal];
+const EMPTY7 = [[], [], [], [], [], [], []];
+
+test('T2.1 入口弹选项框而不是 prompt；默认勾选只抓点赞者', async () => {
+  const log = await runSweepR({}, { entry: true });
+  assert.deepStrictEqual(log.prompts, []);
+  assert.deepStrictEqual(log.options, [{ who: '@示例博主丙' }]);
+  assert.deepStrictEqual(log.paginate, []);
+  assert.deepStrictEqual(log.scan, [{ uid: '8100000004', n: 50 }]);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.kind), ['likers', 'likers']);
+  // 没有昵称时用 UID 称呼
+  const anon = await runSweepR({}, { entry: true, target: { uid: '8100000004', friendsCount: 5 } });
+  assert.deepStrictEqual(anon.options, [{ who: 'UID 8100000004' }]);
+});
+
+test('T2.2 条数与勾选透传：条数过 resolveSweepN；没勾点赞者不扫描；勾了关注才抓关注', async () => {
+  const withN = (n) => runSweepR({}, { entry: true, options: { confirmed: true, follows: false, likers: true, n } });
+  assert.deepStrictEqual((await withN('999')).scan.map((x) => x.n), [200]);
+  assert.deepStrictEqual((await withN('abc')).scan.map((x) => x.n), [50]);
+  assert.deepStrictEqual((await withN('')).scan.map((x) => x.n), [50]);
+  assert.deepStrictEqual((await withN('7')).scan.map((x) => x.n), [7]);
+
+  const onlyFollows = await runSweepR({}, { entry: true, options: { confirmed: true, follows: true, likers: false, n: '120' } });
+  assert.deepStrictEqual(onlyFollows.scan, []);
+  assert.deepStrictEqual(onlyFollows.likers, []);
+  assert.deepStrictEqual(onlyFollows.paginate, ['8100000004']);
+
+  const both = await runSweepR({}, { entry: true, options: { confirmed: true, follows: true, likers: true, n: '50' } });
+  assert.deepStrictEqual(both.paginate, ['8100000004']);
+  assert.deepStrictEqual(both.calls.map((c) => c.args.task.kind), ['follows', 'likers', 'likers']);
+  assert.deepStrictEqual(both.sweep[0].args.record.sources.map((x) => x.key), ['follows', 'likers:5001', 'likers:5002']);
+});
+
+test('T2.3 选项框取消 / 两个都没勾 / 回复残缺：不发请求、不入队', async () => {
+  for (const options of [{ confirmed: false, follows: false, likers: false, n: '' }, null, { confirmed: 1, follows: true, likers: true, n: '50' }]) {
+    const log = await runSweepR({}, { entry: true, options });
+    assert.deepStrictEqual(NOTHING(log), EMPTY7);
+    assert.strictEqual(log.last, '已取消');
+  }
+  // 确认了但一个都没勾；或回复里缺勾选字段（不得落到「缺省只抓点赞者」上，更不得抓关注）；真值但非 true 的不算勾
+  for (const options of [{ confirmed: true, follows: false, likers: false, n: '50' }, { confirmed: true, n: '50' },
+    { confirmed: true, follows: 1, likers: 'true', n: '50' }]) {
+    const log = await runSweepR({}, { entry: true, options });
+    assert.deepStrictEqual(NOTHING(log), EMPTY7);
+    assert.strictEqual(log.last, '没有选择任何来源，已取消');
+  }
+});
+
+test('T2.4 选项框开着时页面跳走：点了下一步也不抓', async () => {
+  const log = await runSweepR({}, { entry: true, options: () => {
+    global.location.pathname = '/u/999';
+    return { confirmed: true, follows: true, likers: true, n: '50' };
+  } });
+  assert.deepStrictEqual(NOTHING(log), EMPTY7);
+  assert.strictEqual(log.last, '页面已跳转，已取消（请在目标主页重新点击）');
 });

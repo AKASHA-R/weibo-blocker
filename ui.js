@@ -885,9 +885,138 @@
     sink.set(msg + noteText);
   }
 
-  // 面板「一键抓取 TA 的受众」点击后、myUid 已取到之后的部分：解析目标 → 自己主页中止 → 问 N → runProfileSweep。
-  // onTarget(target)：解析成功后回调（面板用来刷新目标身份行）。抽出来便于单测 prompt 取消 / 自己主页。
-  // opts.resume：续抓记录。只有解析出的 uid 与记录的 targetUid 一致（且还有 pending 来源）才续抓、不问 N；否则走原流程。
+  // ── 一键抓取的来源选项框（docs/superpowers/specs/2026-12-20-sweep-source-options-design.md §4.1）──
+  // 纯函数。sel：{ follows, likers } 当前勾选（只认严格 true）。至少勾一个才能下一步；没勾点赞者时条数输入禁用。
+  function sweepOptionsView(sel) {
+    const follows = !!sel && sel.follows === true;
+    const likers = !!sel && sel.likers === true;
+    return { canNext: follows || likers, nDisabled: !likers };
+  }
+
+  // 点「一键抓取 TA 的受众」后先弹的选项框：两个勾选项 + 扫最近多少条。
+  // ⚠️ 每次打开都是「关注不勾、点赞者勾」，不记上次的选择——要拉 TA 的关注必须每次自己勾上（2026-12-20 用户要求）。
+  // resolve { confirmed, follows, likers, n }：n 是输入框原文，调用方过 resolveSweepN；取消 / ✕ 一律 confirmed:false。
+  // opts.who：「@昵称」或「UID 123」，只进 textContent（昵称是外部数据）。
+  function showSweepOptionsModal(opts = {}) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const overlay = document.createElement('div');
+      function settle(result) {
+        if (settled) return;
+        settled = true;
+        overlay.remove();
+        resolve(result);
+      }
+      const cancel = () => settle({ confirmed: false, follows: false, likers: false, n: '' });
+
+      overlay.id = 'wb-sweep-options';
+      overlay.style.cssText = ['position:fixed', 'inset:0', 'z-index:100000', 'background:rgba(0,0,0,.4)',
+        'display:flex', 'align-items:center', 'justify-content:center'].join(';');
+
+      const modal = document.createElement('div');
+      modal.style.cssText = ['width:340px', 'display:flex', 'flex-direction:column',
+        'background:#fff', 'border-radius:10px', 'box-shadow:0 8px 30px rgba(0,0,0,.25)',
+        'font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif',
+        'font-size:13px', 'color:#333'].join(';');
+
+      const header = document.createElement('div');
+      header.style.cssText = ['display:flex', 'justify-content:space-between', 'align-items:center',
+        'padding:12px 14px', 'border-bottom:1px solid #eee', 'font-weight:600', 'font-size:14px'].join(';');
+      const title = document.createElement('span');
+      title.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:8px;';
+      title.textContent = `抓取 ${opts.who || 'TA'} 的受众`;
+      const closeBtn = document.createElement('button');
+      closeBtn.id = 'wb-sweep-opt-close';
+      closeBtn.textContent = '✕';
+      closeBtn.style.cssText = 'border:none;background:none;cursor:pointer;font-size:15px;color:#888;padding:0;line-height:1;';
+      closeBtn.addEventListener('click', cancel);
+      header.append(title, closeBtn);
+
+      const bodyEl = document.createElement('div');
+      bodyEl.style.cssText = 'padding:12px 14px 6px;';
+      const mkCheck = (id, text, checked) => {
+        const row = document.createElement('label');
+        row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:7px 0;cursor:pointer;font-size:13px;';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.id = id;
+        box.checked = checked;
+        box.style.cssText = 'width:16px;height:16px;margin:0;flex-shrink:0;cursor:pointer;';
+        const span = document.createElement('span');
+        span.textContent = text;
+        row.append(box, span);
+        return { row, box };
+      };
+      // 关注默认不勾，点赞者默认勾
+      const follows = mkCheck('wb-sweep-opt-follows', `TA 的关注（最多约 ${likersMod.SWEEP.SOURCE_WALL} 人）`, false);
+      const likers = mkCheck('wb-sweep-opt-likers', 'TA 最近微博的点赞者', true);
+
+      const nRow = document.createElement('div');
+      nRow.style.cssText = 'display:flex;align-items:center;gap:6px;padding:2px 0 8px 24px;font-size:12px;color:#666;';
+      const nBefore = document.createElement('span');
+      nBefore.textContent = '扫最近';
+      const nInput = document.createElement('input');
+      nInput.type = 'number';
+      nInput.id = 'wb-sweep-opt-n';
+      nInput.min = '1';
+      nInput.max = String(likersMod.SWEEP.N_MAX);
+      nInput.value = String(likersMod.SWEEP.N_DEFAULT);
+      nInput.style.cssText = 'width:64px;padding:3px 6px;border:1px solid #ddd;border-radius:4px;font-size:12px;color:#333;background:#fff;';
+      const nAfter = document.createElement('span');
+      nAfter.textContent = `条微博（1–${likersMod.SWEEP.N_MAX}）`;
+      nRow.append(nBefore, nInput, nAfter);
+
+      const hint = document.createElement('div');
+      hint.style.cssText = 'padding:6px 0 4px;font-size:12px;color:#999;line-height:1.5;';
+      hint.textContent = '默认只抓点赞者。要连 TA 的关注一起拉黑，需要自己勾上。';
+      bodyEl.append(follows.row, likers.row, nRow, hint);
+
+      const footer = document.createElement('div');
+      footer.style.cssText = ['display:flex', 'gap:8px', 'padding:12px 14px', 'border-top:1px solid #eee'].join(';');
+      const btnCss = (bg) => ['flex:1', 'background:' + bg, 'color:#fff', 'border:none', 'border-radius:6px',
+        'padding:9px 0', 'cursor:pointer', 'font-size:13px', 'font-weight:600'].join(';');
+      const cancelBtn = document.createElement('button');
+      cancelBtn.id = 'wb-sweep-opt-cancel';
+      cancelBtn.textContent = '取消';
+      cancelBtn.style.cssText = btnCss('#999');
+      cancelBtn.addEventListener('click', cancel);
+      const nextBtn = document.createElement('button');
+      nextBtn.id = 'wb-sweep-opt-next';
+      nextBtn.textContent = '下一步';
+      nextBtn.style.cssText = btnCss('#e6162d');
+      footer.append(cancelBtn, nextBtn);
+
+      const current = () => ({ follows: follows.box.checked === true, likers: likers.box.checked === true });
+      function refresh() {
+        const v = sweepOptionsView(current());
+        nextBtn.disabled = !v.canNext;
+        nextBtn.style.opacity = v.canNext ? '1' : '0.5';
+        nextBtn.style.cursor = v.canNext ? 'pointer' : 'not-allowed';
+        nInput.disabled = v.nDisabled;
+        nRow.style.opacity = v.nDisabled ? '0.5' : '1';
+      }
+      follows.box.addEventListener('change', refresh);
+      likers.box.addEventListener('change', refresh);
+      nextBtn.addEventListener('click', () => {
+        const sel = current();
+        if (!sweepOptionsView(sel).canNext) return;   // 两个都没勾：不往下走（按钮此时本就是禁用的，这里是第二道）
+        settle({ confirmed: true, follows: sel.follows, likers: sel.likers, n: String(nInput.value == null ? '' : nInput.value) });
+      });
+
+      refresh();
+      modal.append(header, bodyEl, footer);
+      overlay.appendChild(modal);
+      document.body.appendChild(overlay);
+    });
+  }
+
+  // 面板「一键抓取 TA 的受众」点击后、myUid 已取到之后的部分：
+  // 解析目标 → 自己主页中止 →（续抓直接走）→ 弹选项框勾选来源 → runProfileSweep。
+  // onTarget(target)：解析成功后回调（面板用来刷新目标身份行）。抽出来便于单测选项框取消 / 自己主页。
+  // opts.resume：续抓记录。只有解析出的 uid 与记录的 targetUid 一致（且还有 pending 来源）才续抓、不弹选项框
+  // （续的就是当时勾的那些来源）；否则走原流程。
+  // 选项框经 WB 取（浏览器里就是本文件的 showSweepOptionsModal，单测经 _setDeps 换桩）。它不阻塞页面（旧版是 prompt），
+  // 开着的时候页面可能被前进 / 后退带走，所以返回后复查路径，变了就中止——不替另一个页面开抓。
   async function runProfileSweepEntry(myUid, sink, shouldStop, onTarget, opts) {
     sink.set('解析目标用户…');
     const target = await WB.resolveTargetUser();
@@ -896,9 +1025,16 @@
     if (core.normalizeUid(target.uid) === core.normalizeUid(myUid)) { sink.set('❌ 这是你自己的主页，已中止'); return; }
     const resume = effectiveResume(target, opts);
     if (resume) { await runProfileSweep(target, myUid, sink, shouldStop, undefined, { resume }); return; }
-    const raw = prompt(`扫最近多少条微博？（1–${likersMod.SWEEP.N_MAX}）`, String(likersMod.SWEEP.N_DEFAULT));
-    if (raw === null) { sink.set('已取消'); return; }
-    await runProfileSweep(target, myUid, sink, shouldStop, likersMod.resolveSweepN(raw));
+    const curPath = () => (typeof location !== 'undefined' && location ? String(location.pathname || '') : '');
+    const pathAtOpen = curPath();
+    const who = target.screenName ? '@' + target.screenName : `UID ${target.uid}`;
+    const choice = await (WB.showSweepOptionsModal || showSweepOptionsModal)({ who });
+    if (!choice || choice.confirmed !== true) { sink.set('已取消'); return; }
+    // 勾选字段缺失也按「没勾」算（显式带上两个键，不落到 normalizeSweepPick 的缺省上）；
+    // 两个都没勾由 runProfileSweep 开头拦下（发任何请求之前），这里不重复判断
+    const pick = normalizeSweepPick({ follows: choice.follows, likers: choice.likers });
+    if (curPath() !== pathAtOpen) { sink.set('页面已跳转，已取消（请在目标主页重新点击）'); return; }
+    await runProfileSweep(target, myUid, sink, shouldStop, pick.likers ? likersMod.resolveSweepN(choice.n) : undefined, { pick });
   }
 
   // ── §5 点赞拉黑：mblogid→数字mid → 抓取(带上限/中断) → 人工审核确认 → 入后台队列 ──
@@ -1331,6 +1467,7 @@
     buildReviewList, removeFromReviewList, showBlockReviewModal, isSupportedHost, fetchNote,
     describeQueue, queueBarView, queueBarStyle, queueButtonKind, queueBarVisible, clearConfirmText, describeEnqueue, pausedEnqueueNote, mountQueueBar, refreshQueueBar,
     whitelistSourceNote, buildTaskMeta, enqueueReviewed, mergeSweepSources, runProfileSweep, runProfileSweepEntry, normalizeSweepPick,
+    sweepOptionsView, showSweepOptionsModal,
     sweepCall, buildSweepRecord, sweepMarks, findSweepRecord, sweepButtonState, resolveSweepStart };
   // _setDeps 与按钮文案 / 操作表只给单测（核对 describeQueue 给出的每种按钮都有文案和操作，含 main 的 hold）
   if (typeof module !== 'undefined' && module.exports) module.exports = { ...api, _setDeps, QUEUE_BTN_TEXT, QUEUE_BTN_OP };
