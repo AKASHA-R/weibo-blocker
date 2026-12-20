@@ -300,6 +300,19 @@
   const AUTO_PAUSE_CODES = new Set(['ratelimited', 'whitelist']);
   const MAX_SLEEP_MS = 1000;
   const storeKey = (myUid) => `wb_queue_${myUid}`;
+  const skipKey = (myUid) => `wb_skip_${myUid}`;
+
+  // "不再尝试"名单：{ [uid]: 记入时刻 }。读出时丢掉损坏与过期的条目
+  function reviveSkip(raw, t) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const k of Object.keys(raw)) {
+      const uid = N(k);
+      const at = raw[k];
+      if (uid && typeof at === 'number' && Number.isFinite(at) && t - at < SKIP_TTL_MS) out[uid] = at;
+    }
+    return out;
+  }
 
   // 存储里读出的对象补齐缺省字段，防止旧版本/损坏数据让纯函数崩溃
   function reviveState(raw) {
@@ -341,6 +354,47 @@
     // 已关闭的标签页：Chrome 同一浏览器会话内不复用标签页 id，关闭后它迟到的消息（如关闭时正在睡眠的 sleep）
     // 一律不得再取得执行权，否则会给死标签页续上 30 秒租约、挡住别的标签页接手。只存内存，后台重启后清空。
     const closedTabs = new Set();
+    const skips = new Map();    // myUid -> { [uid]: at }："不再尝试"名单（已从存储加载的）
+
+    async function loadSkip(myUid) {
+      if (skips.has(myUid)) return skips.get(myUid);
+      const key = skipKey(myUid);
+      const rec = (await store.get(key)) || {};
+      const m = reviveSkip(rec[key], now());
+      skips.set(myUid, m);
+      return m;
+    }
+    // 入队用：此刻没过期的 uid 集合。读不出来就当没有（名单是旁路，绝不挡住入队）
+    async function liveSkip(myUid) {
+      try {
+        const m = await loadSkip(myUid);
+        const t = now();
+        return new Set(Object.keys(m).filter((u) => t - m[u] < SKIP_TTL_MS));
+      } catch (e) {
+        console.warn('[WB] 读取"不再尝试"名单失败（本次入队不跳过任何人）', e);
+        return null;
+      }
+    }
+    // 改名单并落盘：顺手清掉过期的、超出 SKIP_MAX 时丢最旧的。任何失败只告警——名单是旁路，绝不影响队列。
+    async function updateSkip(myUid, mutate) {
+      try {
+        const t = now();
+        const m = reviveSkip(await loadSkip(myUid), t);
+        mutate(m, t);
+        let keys = Object.keys(m);
+        if (keys.length > SKIP_MAX) {
+          keys = keys.sort((a, b) => m[b] - m[a]).slice(0, SKIP_MAX);
+          const kept = {};
+          for (const k of keys) kept[k] = m[k];
+          skips.set(myUid, kept);
+        } else {
+          skips.set(myUid, m);
+        }
+        await store.set({ [skipKey(myUid)]: skips.get(myUid) });
+      } catch (e) {
+        console.warn('[WB] 写入"不再尝试"名单失败（不影响队列）', e);
+      }
+    }
 
     function holder(myUid) {
       const l = leases.get(myUid);
@@ -417,9 +471,22 @@
         case 'get':
           return { state: s };
         case 'enqueue': {
-          const r = enqueue(s, msg.entries, msg.source, now());
+          const r = enqueue(s, msg.entries, msg.source, now(), await liveSkip(myUid));
+          // 被跳过的人（之前失败过 / 账号不存在）从消息里剔掉：旁路的任务记录读 msg.entries，不该把他们记成"待拉"
+          if (r.skipped && Array.isArray(msg.entries)) {
+            const sk = new Set(r.skippedUids);
+            msg.entries = msg.entries.filter((e) => !sk.has(N(e && e.uid)));
+          }
           await commit(myUid, r.state, ctx);
-          return { state: r.state, added: r.added, dupes: r.dupes };
+          return { state: r.state, added: r.added, dupes: r.dupes, skipped: r.skipped };
+        }
+        case 'drop': {
+          // 把指定的人从队列与失败列表拿掉（看板「取消这个任务」；名单由后台从任务记录取，background.js 不放行页面直接发）
+          const r = dropUids(s, msg.uids);
+          if (r.state === s) return { state: s, removed: 0, removedFailed: 0 };
+          await commit(myUid, r.state, ctx);
+          if (s.status === 'running' && r.state.status !== 'running') revoke(myUid);   // 拿空了：本次运行到此结束
+          return { state: r.state, removed: r.removed, removedFailed: r.removedFailed };
         }
         case 'pause':
           return commitStop(myUid, pauseQueue(s, 'user', now()), ctx);
@@ -427,8 +494,13 @@
           return { state: await commit(myUid, resumeQueue(s), ctx) };
         case 'clear':
           return commitStop(myUid, clearQueue(s), ctx);
-        case 'requeueFailed':
-          return { state: await commit(myUid, requeueFailed(s, now()), ctx) };
+        case 'requeueFailed': {
+          const next = await commit(myUid, requeueFailed(s, now()), ctx);
+          // 用户明确要再试这些人：从"不再尝试"名单里拿掉（再失败会重新记上）
+          const back = s.failed.map((f) => f.uid);
+          if (back.length) await updateSkip(myUid, (m) => { for (const u of back) delete m[u]; });
+          return { state: next };
+        }
         case 'claim': {
           // 自动重试到点：在这里恢复（各标签页每 10 秒 claim 一次；get 只读不触发）
           const resumed = autoResumeDue(s, now());
@@ -457,6 +529,25 @@
           // 第 1 次（只是排到队尾）保持 transient，任务记录不动
           if (msg.result === 'transient' && next.failed.length > s.failed.length) msg.result = 'fail';
           if (next !== s) await commit(myUid, next, ctx);
+          if (next !== s) {
+            // "不再尝试"名单：这次上报让这个人进了失败列表，或记成了账号不存在 → 记上，之后任何入队都跳过他。
+            // 例外：这次上报触发了整体暂停（连续 FAIL_STREAK 人没成功，多半是登录失效 / 断网，不是这些人的问题）→
+            // 把这一串人从名单里拿掉（他们还在失败列表里，新一批照样不会带回来；清空或手动重新入队后可以再试）。
+            // 这一串按失败列表末尾 consecutiveFail 个算；中间夹着"没收到回应排到队尾"的人时会多拿掉几个更早的失败者，无害。
+            const failedNow = next.failed.length > s.failed.length;
+            const goneNow = msg.result === 'gone' && (next.counts.gone || 0) > (s.counts.gone || 0);
+            const tripped = s.status === 'running' && next.status === 'paused' && !!next.pause && next.pause.code === 'fails';
+            if (failedNow || goneNow || tripped) {
+              const u = N(msg.uid);
+              await updateSkip(myUid, (m, t) => {
+                if (failedNow || goneNow) m[u] = t;
+                if (tripped) {
+                  const k = Math.min(next.consecutiveFail || 0, next.failed.length);
+                  for (const f of (k ? next.failed.slice(-k) : [])) delete m[f.uid];
+                }
+              });
+            }
+          }
           // 本次上报让队列停下（自动暂停 fails/trial，或跑空转 idle）：本次运行到此结束，
           // 之后即使用户点继续/再入队，也要走新的 claim 开跑
           if (s.status === 'running' && next.status !== 'running') revoke(myUid);
@@ -491,7 +582,7 @@
       return reply;
     }
 
-    const OPS = new Set(['get', 'enqueue', 'pause', 'resume', 'clear', 'requeueFailed',
+    const OPS = new Set(['get', 'enqueue', 'pause', 'resume', 'clear', 'requeueFailed', 'drop',
       'claim', 'next', 'report', 'autoPause', 'sleep']);
 
     async function handle(msg, tabId) {

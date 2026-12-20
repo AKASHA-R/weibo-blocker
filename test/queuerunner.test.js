@@ -242,30 +242,35 @@ test('一个人拉黑出错：只发 1 次请求就移入失败列表（带错�
   assert.deepStrictEqual(h.saved, ['2', '3']);
 });
 
-test('所有人都被拒绝（登录失效等全局性故障）：连续 10 个人失败后暂停 fails，共发 10 次请求，不再往下打', async () => {
+// 不用 9：那是测试里"我自己"的 uid，在白名单里
+const manyIds = (n) => Array.from({ length: n }, (_, i) => 100 + i);
+test('所有人都被拒绝（登录失效等全局性故障）：连续 FAIL_STREAK（30）个人失败后暂停 fails，共发 30 次请求，不再往下打', async () => {
   const h = setup({ blockResult: () => 'fail' });
-  await h.enqueue([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);   // 不用 9：那是测试里"我自己"的 uid，在白名单里
+  const ids = manyIds(Q.FAIL_STREAK + 2);
+  await h.enqueue(ids);
   const r = await R.runQueue(h.deps(1, { lastError: () => '接口返回 HTTP 403' }));
-  assert.deepStrictEqual(h.blocked, ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20']);
+  assert.deepStrictEqual(h.blocked, ids.slice(0, Q.FAIL_STREAK).map(String));
+  assert.strictEqual(h.blocked.length, 30);
   const s = await h.getState();
   assert.strictEqual(s.pause.code, 'fails');
   assert.ok(Number.isFinite(s.pause.retryAt));                  // 整体性暂停：到点自动重试
   assert.notStrictEqual(r.stopReason, 'empty');
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['21', '22']);
-  assert.strictEqual(s.failed.length, 10);
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ids.slice(-2).map(String));
+  assert.strictEqual(s.failed.length, Q.FAIL_STREAK);
   assert.strictEqual(s.lastError.message, '接口返回 HTTP 403');
 });
 
-test('断网（谁都没收到回应）：发 10 次请求后暂停 fails，没有人进失败列表，12 个人都还在队列里；不去查账号是否存在', async () => {
+test('断网（谁都没收到回应）：发 30 次请求后暂停 fails，没有人进失败列表，所有人都还在队列里；不去查账号是否存在', async () => {
   const h = setup({ blockResult: () => 'transient' });
-  await h.enqueue([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
+  const ids = manyIds(Q.FAIL_STREAK + 2);
+  await h.enqueue(ids);
   const checked = [];
   await R.runQueue(h.deps(1, { lastError: () => '没收到微博的回应（Failed to fetch）', checkGone: async (uid) => { checked.push(uid); return ''; } }));
-  assert.deepStrictEqual(h.blocked, ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20']);
+  assert.deepStrictEqual(h.blocked, ids.slice(0, Q.FAIL_STREAK).map(String));
   const s = await h.getState();
   assert.strictEqual(s.pause.code, 'fails');
   assert.deepStrictEqual(s.failed, []);
-  assert.strictEqual(s.items.length, 12);
+  assert.strictEqual(s.items.length, ids.length);
   assert.deepStrictEqual(checked, []);                          // 网都不通，再发读请求没有意义
   assert.strictEqual(s.lastError.message, '没收到微博的回应（Failed to fetch）');
 });

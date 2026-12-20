@@ -151,7 +151,7 @@ const PAUSE_TEXT = {
   user: '已暂停',
   trial: '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续',
   ratelimited: '触发微博限流，冷却后仍未恢复，已暂停',
-  fails: '连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停',
+  fails: '连续 30 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停',
   whitelist: '白名单（我的关注）拉取失败，已暂停以防误伤',
 };
 for (const [code, text] of Object.entries(PAUSE_TEXT)) {
@@ -565,9 +565,9 @@ test('describeQueue：连续失败暂停时带上最近一次的错误原因（�
   const s = { ...Q2.emptyState(), status: 'paused', pause: { code: 'fails', at: 0 },
     items: [{ uid: '2', label: '', source: 's', addedAt: 0 }], lastError: { uid: '1', message: '接口返回 HTTP 400', at: 0 } };
   assert.strictEqual(describeQueue(s).line2,
-    '⏸ 连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停；最近错误：接口返回 HTTP 400（剩余 1 人已保留）');
+    '⏸ 连续 30 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停；最近错误：接口返回 HTTP 400（剩余 1 人已保留）');
   assert.strictEqual(describeQueue({ ...s, lastError: null }).line2,
-    '⏸ 连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停（剩余 1 人已保留）');
+    '⏸ 连续 30 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停（剩余 1 人已保留）');
 });
 
 test('describeQueue：只有连续失败暂停才显示最近错误；用户暂停/限流暂停不显示', () => {
