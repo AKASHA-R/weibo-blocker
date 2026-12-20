@@ -54,7 +54,8 @@ function setup(opts = {}) {
   const enqueue = (ids) => svc.handle({ op: 'enqueue', myUid: MY, entries: ents(...ids), source: 's' }, 0);
   const deps = (tabId = 1, extra = {}) => ({
     // checkGone 缺省给桩：不注入的话失败的人会走真实的 blocker.checkGone → 真的向 weibo.com 发请求（单测不得联网）
-    call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, hostname: 'weibo.com', checkGone: async () => '', ...extra,
+    call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, hostname: 'weibo.com', myUid: MY,
+    checkGone: async () => '', checkAlive: async () => true, lastPersonal: () => false, ...extra,
   });
   return { store, now, hooks, svc, ops, makeCall, blocked, blockOne, wlCalls, buildWhitelist, saved, saveBlocked, getState, enqueue, deps };
 }
@@ -241,30 +242,35 @@ test('一个人拉黑出错：只发 1 次请求就移入失败列表（带错�
   assert.deepStrictEqual(h.saved, ['2', '3']);
 });
 
-test('所有人都被拒绝（登录失效等全局性故障）：连续 10 个人失败后暂停 fails，共发 10 次请求，不再往下打', async () => {
+// 不用 9：那是测试里"我自己"的 uid，在白名单里
+const manyIds = (n) => Array.from({ length: n }, (_, i) => 100 + i);
+test('所有人都被拒绝（登录失效等全局性故障）：连续 FAIL_STREAK（30）个人失败后暂停 fails，共发 30 次请求，不再往下打', async () => {
   const h = setup({ blockResult: () => 'fail' });
-  await h.enqueue([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);   // 不用 9：那是测试里"我自己"的 uid，在白名单里
+  const ids = manyIds(Q.FAIL_STREAK + 2);
+  await h.enqueue(ids);
   const r = await R.runQueue(h.deps(1, { lastError: () => '接口返回 HTTP 403' }));
-  assert.deepStrictEqual(h.blocked, ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20']);
+  assert.deepStrictEqual(h.blocked, ids.slice(0, Q.FAIL_STREAK).map(String));
+  assert.strictEqual(h.blocked.length, 30);
   const s = await h.getState();
   assert.strictEqual(s.pause.code, 'fails');
   assert.ok(Number.isFinite(s.pause.retryAt));                  // 整体性暂停：到点自动重试
   assert.notStrictEqual(r.stopReason, 'empty');
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['21', '22']);
-  assert.strictEqual(s.failed.length, 10);
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ids.slice(-2).map(String));
+  assert.strictEqual(s.failed.length, Q.FAIL_STREAK);
   assert.strictEqual(s.lastError.message, '接口返回 HTTP 403');
 });
 
-test('断网（谁都没收到回应）：发 10 次请求后暂停 fails，没有人进失败列表，12 个人都还在队列里；不去查账号是否存在', async () => {
+test('断网（谁都没收到回应）：发 30 次请求后暂停 fails，没有人进失败列表，所有人都还在队列里；不去查账号是否存在', async () => {
   const h = setup({ blockResult: () => 'transient' });
-  await h.enqueue([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
+  const ids = manyIds(Q.FAIL_STREAK + 2);
+  await h.enqueue(ids);
   const checked = [];
   await R.runQueue(h.deps(1, { lastError: () => '没收到微博的回应（Failed to fetch）', checkGone: async (uid) => { checked.push(uid); return ''; } }));
-  assert.deepStrictEqual(h.blocked, ['11', '12', '13', '14', '15', '16', '17', '18', '19', '20']);
+  assert.deepStrictEqual(h.blocked, ids.slice(0, Q.FAIL_STREAK).map(String));
   const s = await h.getState();
   assert.strictEqual(s.pause.code, 'fails');
   assert.deepStrictEqual(s.failed, []);
-  assert.strictEqual(s.items.length, 12);
+  assert.strictEqual(s.items.length, ids.length);
   assert.deepStrictEqual(checked, []);                          // 网都不通，再发读请求没有意义
   assert.strictEqual(s.lastError.message, '没收到微博的回应（Failed to fetch）');
 });
@@ -744,7 +750,7 @@ test('查账号是否存在时撞限流：本次开跑不再查（不拿 GET 去
 
 // 对抗审查 51c192a：每个失败的人查 1 次资料接口（GET，不经节流器）。失败就跳过之后，高失败率时最多约每秒 1 次，
 // 5 分钟 270 次，叠加白名单全量（约 159 次）会自己撞上 418（A.6.4：约 300 次 GET / 5 分钟）。给它一个预算。
-test('查账号是否存在有预算：5 分钟内最多 100 次，超出的人不查、按普通失败进失败列表；窗口过去后恢复', async () => {
+test('查账号是否存在有预算：5 分钟内最多 100 次；用完时等窗口腾出位置再查，不把人直接记成失败', async () => {
   assert.deepStrictEqual(R.GONE_CHECK_BUDGET, { max: 100, windowMs: 5 * 60 * 1000 });
   const h = setup({ blockResult: (uid) => (Number(uid) % 2 ? 'fail' : 'ok') });   // 一半人失败，夹着成功，不触发连续失败保险
   const ids = Array.from({ length: 900 }, (_, i) => 1000 + i);
@@ -754,14 +760,61 @@ test('查账号是否存在有预算：5 分钟内最多 100 次，超出的人�
   await R.runQueue(h.deps(1, { checkGone: async () => { checkedAt.push(h.now()); return ''; } }));
   const s = await h.getState();
   assert.strictEqual(s.status, 'idle');
-  assert.strictEqual(s.failed.length, 450);                     // 没查的人照样进失败列表
+  assert.strictEqual(s.failed.length, 450);
   for (const t of checkedAt) {
     const inWindow = checkedAt.filter((x) => x <= t && t - x < 5 * 60 * 1000).length;
     assert.ok(inWindow <= 100, `5 分钟窗口内查了 ${inWindow} 次`);
   }
-  // 约 900 秒的队列跨了 3 个窗口：前 100 次用完预算后要等最早那次满 5 分钟才能再查
-  assert.ok(checkedAt.length > 200 && checkedAt.length < 450, `共查 ${checkedAt.length} 次`);
+  assert.strictEqual(checkedAt.length, 450, '每个失败的人都查到了（等位置，不跳过）');
   assert.ok(checkedAt[100] - checkedAt[0] >= 5 * 60 * 1000, '第 101 次查询与第 1 次至少隔 5 分钟');
+});
+
+// 2026-12-20 真机：队头连着 92 + 35 = 127 个资料页打不开的账号。预算用完就把剩下的人记成失败的话，
+// 连续 30 个"失败"又会触发整体暂停，暂停原因还写成"断网、登录失效或风控"（对抗审查 edade45 第 2 条）。
+test('队头连着 200 个账号不存在的人：预算用完后等窗口，全部记成账号不存在，不暂停、没有人进失败列表', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  const ids = Array.from({ length: 200 }, (_, i) => 1000 + i);
+  await h.enqueue(ids);
+  let gets = 0; const at = [];
+  const r = await R.runQueue(h.deps(1, {
+    checkGone: async () => { gets++; at.push(h.now()); return '账号不存在或已被封（资料页打不开）'; },
+    checkAlive: async () => { gets++; at.push(h.now()); return true; },
+  }));
+  const s = await h.getState();
+  assert.strictEqual(r.stopReason, 'empty');
+  assert.deepStrictEqual([s.status, s.pause, s.counts.gone, s.failed.length], ['idle', null, 200, 0]);
+  for (const t of at) assert.ok(at.filter((x) => x <= t && t - x < 5 * 60 * 1000).length <= 100, '任何 5 分钟窗口内 GET 不超过 100 次');
+});
+
+test('预算满了是在发下一个人的拉黑请求之前等，不是之后：等待期间没有"发过请求还没上报"的人（对抗复审 d62c1d0：否则暂停再继续时别的标签页会对同一个人重发）', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue(Array.from({ length: 150 }, (_, i) => 1000 + i));
+  let gets = 0, waits = 0;
+  h.hooks.onSleep = async () => {
+    if (gets < 99) return;
+    waits++;
+    const head = (await h.getState()).items[0];
+    assert.ok(head && !h.blocked.includes(head.uid), `等预算时队头 ${head && head.uid} 的拉黑请求已经发出去了`);
+  };
+  await R.runQueue(h.deps(1, { checkGone: async () => { gets++; return '用户不存在'; }, checkAlive: async () => { gets++; return true; } }));
+  const s = await h.getState();
+  assert.ok(waits > 50, `应当等过预算（等了 ${waits} 次）`);
+  assert.deepStrictEqual([s.status, s.counts.gone, s.failed.length], ['idle', 150, 0]);
+  assert.strictEqual(h.blocked.length, 150, '每人只发 1 次拉黑请求');
+});
+
+test('等预算期间用户点了暂停：直接结束本次开跑，队头那个人还没发过请求、不上报、留在队列里', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue(Array.from({ length: 150 }, (_, i) => 1000 + i));
+  let gets = 0, sleepsAfterFull = 0;
+  h.hooks.onSleep = async () => { if (gets >= 99 && ++sleepsAfterFull === 5) await h.svc.handle({ op: 'pause', myUid: MY }, 0); };
+  const r = await R.runQueue(h.deps(1, { checkGone: async () => { gets++; return '用户不存在'; }, checkAlive: async () => { gets++; return true; } }));
+  const s = await h.getState();
+  assert.strictEqual(r.stopReason, 'stopped');
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.failed.length, 0);
+  assert.strictEqual(h.blocked.length, s.counts.gone, '发过拉黑请求的人都已上报');
+  assert.ok(!h.blocked.includes(s.items[0].uid));
 });
 
 test('blockOne 返回不认识的结果：按 fail 上报，只发 1 次、直接进失败列表（不当成"没收到回应"再试）', async () => {
@@ -771,4 +824,152 @@ test('blockOne 返回不认识的结果：按 fail 上报，只发 1 次、直�
   assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
   const s = await h.getState();
   assert.deepStrictEqual([s.status, s.failed.map((x) => x.uid)], ['idle', ['1']]);
+});
+
+
+// ── 2026-12-20：相信"账号不存在"之前先做对照检查 ─────────────────────────
+// 真机：队头连着 92 个资料页打不开的账号。旧的保险是"最近 10 人里 8 个不存在就暂停等人确认"——正好每次都停。
+// 换成对照检查：先确认资料接口对一个肯定存在的账号（刚拉黑成功的人，没有就用我自己）能正常返回，再相信"不存在"。
+test('对照检查：本次开跑第一次判"不存在"之前查一次对照账号（还没人成功 → 查我自己），通过才记 gone', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue([1, 2, 3]);
+  const order = [];
+  await R.runQueue(h.deps(1, {
+    checkGone: async (uid) => { order.push(`gone?${uid}`); return '用户不存在'; },
+    checkAlive: async (uid) => { order.push(`alive?${uid}`); return true; },
+  }));
+  assert.deepStrictEqual(order, ['gone?1', `alive?${MY}`, 'gone?2', 'gone?3']);
+  const s = await h.getState();
+  assert.strictEqual(s.counts.gone, 3);
+  assert.strictEqual(s.failed.length, 0);
+});
+
+test('对照检查：有人拉黑成功过就拿最近成功的那个人当对照（他的资料页刚才还在）', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' || uid === '2' ? 'ok' : 'fail') });
+  await h.enqueue([1, 2, 3]);
+  const alive = [];
+  await R.runQueue(h.deps(1, { checkGone: async () => '用户不存在', checkAlive: async (uid) => { alive.push(uid); return true; } }));
+  assert.deepStrictEqual(alive, ['2']);
+  assert.strictEqual((await h.getState()).counts.gone, 1);
+});
+
+test('对照检查没通过：这个人按普通失败记（不是 gone），本次开跑不再查"是否存在"', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue([1, 2, 3, 4]);
+  const goneChecks = [], aliveChecks = [];
+  await R.runQueue(h.deps(1, {
+    checkGone: async (uid) => { goneChecks.push(uid); return '用户不存在'; },
+    checkAlive: async (uid) => { aliveChecks.push(uid); return false; },
+    lastError: () => '接口返回 HTTP 400',
+  }));
+  assert.deepStrictEqual(goneChecks, ['1'], '对照没过之后不再查');
+  assert.deepStrictEqual(aliveChecks, [MY]);
+  const s = await h.getState();
+  assert.strictEqual(s.counts.gone, 0, '一个都不能记成账号不存在');
+  assert.deepStrictEqual(s.failed.map((f) => f.uid), ['1', '2', '3', '4']);
+  assert.strictEqual(s.failed[0].reason, '接口返回 HTTP 400');
+});
+
+test('对照检查撞限流 / 抛错：同样不相信，这个人按普通失败记，本次开跑不再查', async () => {
+  for (const err of [Object.assign(new Error('接口限流 HTTP 418'), { code: 'RATE_LIMITED' }), new Error('boom')]) {
+    const h = setup({ blockResult: () => 'fail' });
+    await h.enqueue([1, 2]);
+    let goneChecks = 0;
+    await R.runQueue(h.deps(1, { checkGone: async () => { goneChecks++; return '用户不存在'; }, checkAlive: async () => { throw err; } }));
+    const s = await h.getState();
+    assert.strictEqual(s.counts.gone, 0);
+    assert.strictEqual(s.failed.length, 2);
+    assert.strictEqual(goneChecks, 1);
+  }
+});
+
+test('对照检查每 GONE_CONTROL_EVERY（25）个"不存在"重做一次：51 个连着的"不存在"恰好查 3 次（第 1、26、51 个之前）', async () => {
+  assert.strictEqual(R.GONE_CONTROL_EVERY, 25);
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue(Array.from({ length: 51 }, (_, i) => 100 + i));
+  let alive = 0;
+  await R.runQueue(h.deps(1, {
+    checkGone: async () => '用户不存在', checkAlive: async () => { alive++; return true; },
+    createThrottle: () => ({ run: (fn) => fn() }),              // 不走节拍：时间不动，排除"信任过期"的影响
+  }));
+  assert.strictEqual((await h.getState()).counts.gone, 51);
+  assert.strictEqual(alive, 3);
+});
+
+test('对照检查的信任有时限（GONE_CONTROL_TTL_MS = 60 秒）：恰好 60 秒还算数，多 1 毫秒就重新查，不沿用几小时前的结论', async () => {
+  assert.strictEqual(R.GONE_CONTROL_TTL_MS, 60000);
+  const h = setup({ blockResult: (uid) => (['101', '103', '105'].includes(uid) ? 'fail' : 'ok') });
+  await h.enqueue([101, 102, 103, 104, 105]);
+  const alive = [];
+  let passedAt = 0;
+  await R.runQueue(h.deps(1, {
+    // 103：把时钟拨到"对照通过后恰好 60 秒"；105：拨到"上次对照通过后 60 秒零 1 毫秒"
+    checkGone: async (uid) => {
+      if (uid === '103') h.now.t = passedAt + R.GONE_CONTROL_TTL_MS;
+      if (uid === '105') h.now.t = passedAt + R.GONE_CONTROL_TTL_MS + 1;
+      return '用户不存在';
+    },
+    checkAlive: async (uid) => { alive.push(uid); passedAt = h.now(); return true; },
+  }));
+  // 101：第一次，查（还没人成功 → 查我自己）；103：恰好 60 秒，不查；105：超过 60 秒，重新查（对照是刚成功的 104）
+  assert.deepStrictEqual(alive, [MY, '104']);
+  assert.strictEqual((await h.getState()).counts.gone, 3);
+});
+
+test('执行器上报失败时带上"是不是针对这个人的拒绝"（personal）：只有 blocker 说是才带 true；账号不存在 / 没收到回应 / 意外错误不带', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '3' ? 'transient' : 'fail') });
+  await h.enqueue([1, 2, 3]);
+  let n = 0;
+  await R.runQueue(h.deps(1, { lastPersonal: () => (++n === 1), lastError: () => 'x' }));
+  const reps = h.ops.filter((o) => o.op === 'report').map((o) => [o.args.uid, o.args.result, o.args.personal]);
+  assert.deepStrictEqual(reps.slice(0, 3), [['1', 'fail', true], ['2', 'fail', undefined], ['3', 'transient', undefined]]);
+  const g = setup({ blockResult: () => 'fail' });
+  await g.enqueue([1]);
+  await R.runQueue(g.deps(1, { lastPersonal: () => true, checkGone: async () => '用户不存在' }));
+  assert.deepStrictEqual(g.ops.filter((o) => o.op === 'report').map((o) => [o.args.result, o.args.personal]), [['gone', undefined]]);
+  const u = setup({ blockResult: () => { throw new Error('boom'); } });
+  await u.enqueue([1]);
+  await R.runQueue(u.deps(1, { lastPersonal: () => true }));
+  assert.deepStrictEqual(u.ops.filter((o) => o.op === 'report').map((o) => [o.args.result, o.args.personal]), [['fail', undefined]]);
+});
+
+test('对照账号：重复拉黑成功（already）的人也算"肯定存在"', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' ? 'already' : 'fail') });
+  await h.enqueue([1, 2]);
+  const alive = [];
+  await R.runQueue(h.deps(1, { checkGone: async () => '用户不存在', checkAlive: async (uid) => { alive.push(uid); return true; } }));
+  assert.deepStrictEqual(alive, ['1']);
+});
+
+test('对照检查轮不到预算（等满一个窗口还是没位置）：不相信"不存在"，这个人按普通失败记', async () => {
+  const saved = R.GONE_CHECK_BUDGET.max;
+  R.GONE_CHECK_BUDGET.max = 1;                                  // 只够查这个人自己，对照检查没有位置
+  try {
+    const h = setup({ blockResult: () => 'fail' });
+    await h.enqueue([1]);
+    let alive = 0;
+    await R.runQueue(h.deps(1, {
+      checkGone: async () => '用户不存在', checkAlive: async () => { alive++; return true; },
+      now: () => 5000,                                          // 时间不走：窗口永远腾不出位置
+    }));
+    const s = await h.getState();
+    assert.strictEqual(alive, 0);
+    assert.strictEqual(s.counts.gone, 0);
+    assert.deepStrictEqual(s.failed.map((f) => f.uid), ['1']);
+  } finally { R.GONE_CHECK_BUDGET.max = saved; }
+});
+
+test('对照检查也记进"查账号是否存在"的 5 分钟预算', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  const n = R.GONE_CHECK_BUDGET.max + 20;
+  await h.enqueue(Array.from({ length: n }, (_, i) => 1000 + i));
+  let gets = 0;
+  await R.runQueue(h.deps(1, {
+    checkGone: async () => { gets++; return '用户不存在'; },
+    checkAlive: async () => { gets++; return true; },
+    now: (() => { const t = 5000; return () => t; })(),          // 时间不走：全落在同一个 5 分钟窗口里
+    createThrottle: () => ({ run: (fn) => fn() }),
+  }));
+  assert.ok(gets <= R.GONE_CHECK_BUDGET.max, `两种 GET 合计 ${gets} 次，不得超过预算 ${R.GONE_CHECK_BUDGET.max}`);
+  assert.ok(gets >= R.GONE_CHECK_BUDGET.max - 1);
 });

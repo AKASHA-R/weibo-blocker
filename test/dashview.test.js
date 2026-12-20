@@ -106,7 +106,7 @@ test('暂停文案逐字沿用 ui.js 的 QUEUE_PAUSE_TEXT', () => {
   assert.strictEqual(pt('user'), '已暂停');
   assert.strictEqual(pt('trial'), '首次试跑已满 300 人：请到微博抽查几个人是否真被拉黑、有无异常提示，没问题再点继续');
   assert.strictEqual(pt('ratelimited'), '触发微博限流，冷却后仍未恢复，已暂停');
-  assert.strictEqual(pt('fails'), '连续 10 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停');
+  assert.strictEqual(pt('fails'), '连续 30 个人没拉黑成功（中间没有人成功），可能是断网、登录失效或触发了风控，已暂停');
   assert.strictEqual(pt('whitelist'), '白名单（我的关注）拉取失败，已暂停以防误伤');
 });
 
@@ -481,7 +481,7 @@ test('口径 §5.1：被清空的人进分母——拉 61 清 120 显示 61/181�
   assert.strictEqual(r.stateText, '已清空，120 人未拉');
 });
 
-test('resumable = 失败 + 已清空 + 待核对；待拉、已拉、跳过、dup 不算', () => {
+test('resumable = 已清空 + 待核对；失败的人不补拉（2026-12-20）；待拉、已拉、跳过、dup 不算', () => {
   const index = IDX(meta('follows:A'));
   const people = {
     ...many(2, 'failed', NOW, 0),       // 1-2
@@ -496,7 +496,7 @@ test('resumable = 失败 + 已清空 + 待核对；待拉、已拉、跳过、du
   const r = row(V.summarize({ queue, index, peopleByTask: { 'follows:A': people }, now: NOW }), 'follows:A');
   assert.deepStrictEqual({ failed: r.failed, cleared: r.cleared, unverified: r.unverified, pending: r.pending },
     { failed: 2, cleared: 3, unverified: 4, pending: 5 });
-  assert.strictEqual(r.resumable, 9);
+  assert.strictEqual(r.resumable, 7);
   // 没有可补拉的人 → 0
   const r0 = row(V.summarize({ queue: Q([]), index, peopleByTask: { 'follows:A': many(3, 'done') }, now: NOW }), 'follows:A');
   assert.strictEqual(r0.resumable, 0);
@@ -872,7 +872,7 @@ test('合入 main：gone 不进可拉分母，任务行 percent 与可补拉人�
   const r = row(V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: people, now: NOW }), 'follows:A');
   assert.strictEqual(r.reachable, 2);          // done + failed
   assert.strictEqual(r.percent, 50);
-  assert.strictEqual(r.resumable, 1);          // 只有 failed；gone 不补拉
+  assert.strictEqual(r.resumable, 0);          // failed 与 gone 都不补拉
   assert.strictEqual(r.skipped, 2);
   assert.strictEqual(r.state, 'failed');
 });

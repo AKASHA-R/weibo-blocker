@@ -37,8 +37,9 @@
     codes: ['ratelimited', 'fails', 'whitelist'],                 // 只有这三种暂停会自动重试
     dailyMax: 6,                                                  // 24 小时内最多自动恢复几次（不管中间有没有成功）
   };
-  // 整体性故障保险：连续这么多个人拉黑失败、中间没人成功才自动暂停（queue.js 判定；ui.js / dashview.js 的暂停文案同源）
-  const QUEUE_FAIL_STREAK = 10;
+  // 整体性故障保险：连续这么多个人拉黑失败、中间没人成功才自动暂停（queue.js 判定；ui.js / dashview.js 的暂停文案同源）。
+  // 2026-12-20 用户嫌 10 太小（「失败的阈值太小了，动不动就会失败」），调到 30——代价是真出整体性故障时多白发 20 个请求。
+  const QUEUE_FAIL_STREAK = 30;
   // 暂停说明里关于自动重试的那一句（拼在暂停原因后面）；没有相关信息返回 ''。
   function queueRetryNote(pause, autoRetries) {
     const p = pause || {};
@@ -249,7 +250,10 @@
     // 必须在这里就抛出，不能留给上层当空列表处理。
     if (json && json.ok === 0) {
       warn('weiboGet 接口级错误（ok:0）', path, 'msg:', json.msg);
-      throw new Error(json.msg || '接口返回错误（ok:0）');
+      // 响应体挂在 err.body 上：blocker.checkGone 靠它认"资料页打不开"的账号（A.6.10：ok:0 + error_type:link + url 指向 /sorry）
+      const err = new Error(json.msg || '接口返回错误（ok:0）');
+      err.body = json;
+      throw err;
     }
     return json;
   }
@@ -308,7 +312,17 @@
     }
     if (!res.ok) {
       warn('weiboPost HTTP错误', path, 'status:', res.status, 'first200:', text.slice(0, 200));
-      throw new Error(`接口返回 HTTP ${res.status}`);
+      // 响应体里若有文案就带上（2026-12-20 真机：只有「接口返回 HTTP 400」，看不出微博到底说了什么）
+      let said = '';
+      try {
+        const j = JSON.parse(text);
+        const m = j && (j.msg || j.message);
+        if (typeof m === 'string') said = m.trim().slice(0, 60);
+      } catch (_) { /* 不是 JSON：只报状态码 */ }
+      // 状态码挂在 err.status 上：blocker.js 靠它认"针对这个人的拒绝"（目前只认实测过的 400，A.6.10）
+      const err = new Error(`接口返回 HTTP ${res.status}` + (said ? `：${said}` : ''));
+      err.status = res.status;
+      throw err;
     }
     try {
       return JSON.parse(text);

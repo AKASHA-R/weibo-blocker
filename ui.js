@@ -137,7 +137,10 @@
   // 入队回复 → 面板/点赞状态条上的一句话
   function describeEnqueue(reply) {
     const r = reply || {};
-    return `已加入队列 ${r.added || 0} 人（重复 ${r.dupes || 0} 人），后台每秒拉黑 1 个` + pausedEnqueueNote(r.state);
+    // skipped：之前拉黑失败过 / 账号不存在的人，队列不再入队（queue.js 的"不再尝试"，2026-12-20）
+    const skipped = Number(r.skipped) || 0;
+    return `已加入队列 ${r.added || 0} 人（重复 ${r.dupes || 0} 人${skipped > 0 ? `；另有 ${skipped} 人之前失败过或账号不存在，不再拉` : ''}），后台每秒拉黑 1 个`
+      + pausedEnqueueNote(r.state);
   }
 
   // 白名单来源说明（whitelist.js 的 onSource 回调），拼进结果文案，让用户看得到这次有没有重抓
@@ -800,7 +803,7 @@
 
     // 按来源分组入队：每组只入用户保留的人，组被移空就不发；逐组串行，中途失败要说清哪些组已入队
     const keep = new Set(finalIds);
-    let followsAdded = 0, postGroups = 0, postAdded = 0, dupes = 0, lastReply = null;
+    let followsAdded = 0, postGroups = 0, postAdded = 0, dupes = 0, skipped = 0, lastReply = null;
     const doneGroups = [];
     sink.set(`正在加入队列 ${finalIds.length} 人…`);
     for (let k = 0; k < groups.length; k++) {
@@ -827,12 +830,14 @@
       }
       const added = (reply && reply.added) || 0;
       dupes += (reply && reply.dupes) || 0;
+      skipped += Number(reply && reply.skipped) || 0;
       lastReply = reply;
       if (isFollows) { followsAdded += added; doneGroups.push(`关注 ${added} 人`); }
       else { postGroups++; postAdded += added; doneGroups.push(`帖子 mid ${s.postId} ${added} 人`); }
     }
     let msg = `已加入队列 ${followsAdded + postAdded} 人（关注 ${followsAdded}、帖子 ${postGroups} 条共 ${postAdded}）`
-      + (dupes ? `，重复 ${dupes} 人` : '') + '，后台每秒拉黑 1 个';
+      + (dupes ? `，重复 ${dupes} 人` : '')
+      + (skipped ? `，另有 ${skipped} 人之前失败过或账号不存在、不再拉` : '') + '，后台每秒拉黑 1 个';
     msg += pausedEnqueueNote(lastReply && lastReply.state);
     await markSweep(groups.length);
     sink.set(msg + noteText);
