@@ -37,8 +37,9 @@
     codes: ['ratelimited', 'fails', 'whitelist'],                 // 只有这三种暂停会自动重试
     dailyMax: 6,                                                  // 24 小时内最多自动恢复几次（不管中间有没有成功）
   };
-  // 整体性故障保险：连续这么多个人拉黑失败、中间没人成功才自动暂停（queue.js 判定；ui.js / dashview.js 的暂停文案同源）
-  const QUEUE_FAIL_STREAK = 10;
+  // 整体性故障保险：连续这么多个人拉黑失败、中间没人成功才自动暂停（queue.js 判定；ui.js / dashview.js 的暂停文案同源）。
+  // 2026-12-20 用户嫌 10 太小（「失败的阈值太小了，动不动就会失败」），调到 30——代价是真出整体性故障时多白发 20 个请求。
+  const QUEUE_FAIL_STREAK = 30;
   // 暂停说明里关于自动重试的那一句（拼在暂停原因后面）；没有相关信息返回 ''。
   function queueRetryNote(pause, autoRetries) {
     const p = pause || {};

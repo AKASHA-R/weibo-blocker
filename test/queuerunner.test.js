@@ -54,7 +54,8 @@ function setup(opts = {}) {
   const enqueue = (ids) => svc.handle({ op: 'enqueue', myUid: MY, entries: ents(...ids), source: 's' }, 0);
   const deps = (tabId = 1, extra = {}) => ({
     // checkGone 缺省给桩：不注入的话失败的人会走真实的 blocker.checkGone → 真的向 weibo.com 发请求（单测不得联网）
-    call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, hostname: 'weibo.com', checkGone: async () => '', ...extra,
+    call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, hostname: 'weibo.com', myUid: MY,
+    checkGone: async () => '', checkAlive: async () => true, ...extra,
   });
   return { store, now, hooks, svc, ops, makeCall, blocked, blockOne, wlCalls, buildWhitelist, saved, saveBlocked, getState, enqueue, deps };
 }
@@ -771,4 +772,91 @@ test('blockOne 返回不认识的结果：按 fail 上报，只发 1 次、直�
   assert.deepStrictEqual(h.blocked, ['1', '2', '3']);
   const s = await h.getState();
   assert.deepStrictEqual([s.status, s.failed.map((x) => x.uid)], ['idle', ['1']]);
+});
+
+
+// ── 2026-12-20：相信"账号不存在"之前先做对照检查 ─────────────────────────
+// 真机：队头连着 92 个资料页打不开的账号。旧的保险是"最近 10 人里 8 个不存在就暂停等人确认"——正好每次都停。
+// 换成对照检查：先确认资料接口对一个肯定存在的账号（刚拉黑成功的人，没有就用我自己）能正常返回，再相信"不存在"。
+test('对照检查：本次开跑第一次判"不存在"之前查一次对照账号（还没人成功 → 查我自己），通过才记 gone', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue([1, 2, 3]);
+  const order = [];
+  await R.runQueue(h.deps(1, {
+    checkGone: async (uid) => { order.push(`gone?${uid}`); return '用户不存在'; },
+    checkAlive: async (uid) => { order.push(`alive?${uid}`); return true; },
+  }));
+  assert.deepStrictEqual(order, ['gone?1', `alive?${MY}`, 'gone?2', 'gone?3']);
+  const s = await h.getState();
+  assert.strictEqual(s.counts.gone, 3);
+  assert.strictEqual(s.failed.length, 0);
+});
+
+test('对照检查：有人拉黑成功过就拿最近成功的那个人当对照（他的资料页刚才还在）', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '1' || uid === '2' ? 'ok' : 'fail') });
+  await h.enqueue([1, 2, 3]);
+  const alive = [];
+  await R.runQueue(h.deps(1, { checkGone: async () => '用户不存在', checkAlive: async (uid) => { alive.push(uid); return true; } }));
+  assert.deepStrictEqual(alive, ['2']);
+  assert.strictEqual((await h.getState()).counts.gone, 1);
+});
+
+test('对照检查没通过：这个人按普通失败记（不是 gone），本次开跑不再查"是否存在"', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue([1, 2, 3, 4]);
+  const goneChecks = [], aliveChecks = [];
+  await R.runQueue(h.deps(1, {
+    checkGone: async (uid) => { goneChecks.push(uid); return '用户不存在'; },
+    checkAlive: async (uid) => { aliveChecks.push(uid); return false; },
+    lastError: () => '接口返回 HTTP 400',
+  }));
+  assert.deepStrictEqual(goneChecks, ['1'], '对照没过之后不再查');
+  assert.deepStrictEqual(aliveChecks, [MY]);
+  const s = await h.getState();
+  assert.strictEqual(s.counts.gone, 0, '一个都不能记成账号不存在');
+  assert.deepStrictEqual(s.failed.map((f) => f.uid), ['1', '2', '3', '4']);
+  assert.strictEqual(s.failed[0].reason, '接口返回 HTTP 400');
+});
+
+test('对照检查撞限流 / 抛错：同样不相信，这个人按普通失败记，本次开跑不再查', async () => {
+  for (const err of [Object.assign(new Error('接口限流 HTTP 418'), { code: 'RATE_LIMITED' }), new Error('boom')]) {
+    const h = setup({ blockResult: () => 'fail' });
+    await h.enqueue([1, 2]);
+    let goneChecks = 0;
+    await R.runQueue(h.deps(1, { checkGone: async () => { goneChecks++; return '用户不存在'; }, checkAlive: async () => { throw err; } }));
+    const s = await h.getState();
+    assert.strictEqual(s.counts.gone, 0);
+    assert.strictEqual(s.failed.length, 2);
+    assert.strictEqual(goneChecks, 1);
+  }
+});
+
+test('对照检查每 GONE_CONTROL_EVERY 个"不存在"重做一次；判"存在"的人不触发对照', async () => {
+  assert.strictEqual(R.GONE_CONTROL_EVERY, 25);
+  const h = setup({ blockResult: () => 'fail' });
+  const ids = Array.from({ length: 60 }, (_, i) => 100 + i);
+  await h.enqueue(ids);
+  let alive = 0;
+  // 奇数位的人"不存在"，偶数位的人只是普通失败——但普通失败连着 30 个会暂停，所以让偶数位的人成功
+  const hh = setup({ blockResult: (uid) => (Number(uid) % 2 ? 'fail' : 'ok') });
+  await hh.enqueue(ids);
+  await R.runQueue(hh.deps(1, { checkGone: async () => '用户不存在', checkAlive: async () => { alive++; return true; } }));
+  const s = await hh.getState();
+  assert.strictEqual(s.counts.gone, 30);
+  assert.strictEqual(alive, 2, '第 1 个和第 26 个"不存在"之前各查一次');
+});
+
+test('对照检查也记进"查账号是否存在"的 5 分钟预算', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  const n = R.GONE_CHECK_BUDGET.max + 20;
+  await h.enqueue(Array.from({ length: n }, (_, i) => 1000 + i));
+  let gets = 0;
+  await R.runQueue(h.deps(1, {
+    checkGone: async () => { gets++; return '用户不存在'; },
+    checkAlive: async () => { gets++; return true; },
+    now: (() => { const t = 5000; return () => t; })(),          // 时间不走：全落在同一个 5 分钟窗口里
+    createThrottle: () => ({ run: (fn) => fn() }),
+  }));
+  assert.ok(gets <= R.GONE_CHECK_BUDGET.max, `两种 GET 合计 ${gets} 次，不得超过预算 ${R.GONE_CHECK_BUDGET.max}`);
+  assert.ok(gets >= R.GONE_CHECK_BUDGET.max - 1);
 });

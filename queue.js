@@ -22,11 +22,14 @@
   // 整体性暂停的自动重试（2026-12-19 用户同意）：限流 / 连续 FAIL_STREAK 人失败 / 白名单核对失败 这三种暂停，
   // 隔 10 分钟 → 30 分钟 → 1 小时自动恢复一次；连续 3 次自动恢复之间没有任何人拉黑成功，就不再自动恢复，等用户点继续。
   // 用户自己点的暂停（user）和首次试跑闸门（trial）永不自动恢复。
-  const RATE_WINDOW = 10;                // gone 保险看的窗口：最近多少个有结论的人
-  // 账号不存在（gone）的保险：最近 RATE_WINDOW 个有结论的人里 ≥ GONE_TRIP 个是 gone 就暂停（原因 gone，不自动重试）——
-  // 万一判断出了问题（登录失效时资料接口对谁都说不存在），不能让队列一声不响把所有人跳光。
-  // 用户点「继续」= 确认这批确实很多不存在的账号，本批不再拦（goneOk），新一批重新把关。
-  const GONE_TRIP = 8;
+  // 账号不存在（gone）不再触发暂停（2026-12-20）：原来"最近 10 人里 8 个是 gone 就暂停等人确认"，真机上队头连着 92 个
+  // 已注销 / 被封的账号，每次都停。判断可不可信改由执行器的对照检查把关（queuerunner.js 的 GONE_CONTROL_EVERY：
+  // 相信"不存在"之前先确认资料接口对一个肯定存在的账号能正常返回）。旧存储里停在 gone 暂停的队列，点继续照常恢复。
+  // 状态里的 recent / goneOk 两个字段只为兼容旧数据保留，不再参与判断。
+  // "不再尝试"名单（服务层，wb_skip_${myUid}）：拉黑失败 / 账号不存在的人记进去，之后任何入队都跳过他们
+  // （用户原话：「之前失败的人就不要再拉了…把这个人从任务里面删掉，不要再有这个人了」）。条目 SKIP_TTL_MS 后过期，最多 SKIP_MAX 条。
+  const SKIP_TTL_MS = 30 * 24 * 3600 * 1000;
+  const SKIP_MAX = 20000;
   // 另有每日上限 AUTO_RETRY.dailyMax：只有"新拉黑成功"（ok）才清连续计数——重复拉黑（already）不走风控，说明不了问题；
   // 即使每轮都成功 1 人，24 小时内自动恢复也不超过 dailyMax 次（对抗审查：否则全天每 20 分钟去碰一次风控）。
   const AUTO_RETRY_DELAYS_MS = core.AUTO_RETRY.delaysMs;
@@ -48,8 +51,8 @@
       failed: [],
       consecutiveFail: 0,
       trial: { sent: 0, passed: false },
-      recent: [],                                          // 最近 RATE_WINDOW 个有结论的人：0 成功 / 1 失败 / 2 账号不存在（继续后清空；gone 保险用）
-      goneOk: false,                                       // 用户已确认"这批很多账号不存在"，本批不再触发 gone 保险
+      recent: [],                                          // 已不用（旧版 gone 保险的窗口），保留字段兼容旧数据
+      goneOk: false,                                       // 已不用（同上）
       autoRetries: 0,                                      // 连续自动重试次数；有人新拉黑成功或用户点继续即清零
       autoLog: [],                                         // 最近 24 小时内每次自动恢复的时间（每日上限用）
       lastError: null,                                     // 最近一次失败 { uid, message, at }；成功后清空
@@ -82,29 +85,51 @@
     return (state && state.items && state.items.length) ? state.items[0] : null;
   }
 
-  function enqueue(state, entries, source, now) {
+  // skip（可选）："不再尝试"名单（uid 的 Set）。名单里的人、以及已在失败列表里的人一律不入队（计入 skipped）——
+  // 失败过一次的人不会被新一批、补拉悄悄带回来；想再试只有手动点「失败的重新入队」。
+  function enqueue(state, entries, source, now, skip) {
     const s = clone(state);
     const wasEmpty = s.items.length === 0;
     const inQueue = new Set(s.items.map((i) => i.uid));
-    const taken = new Set();
+    const inFailed = new Set(s.failed.map((f) => f.uid));
+    const skipped = new Set();
     let added = 0, dupes = 0;
     for (const entry of entries || []) {
       const uid = N(entry && entry.uid);
       if (!uid) continue;                                  // 空 uid 直接丢弃，不计入 added/dupes
       if (inQueue.has(uid)) { dupes++; continue; }
+      if (inFailed.has(uid) || (skip && typeof skip.has === 'function' && skip.has(uid))) { skipped.add(uid); continue; }
       inQueue.add(uid);
-      taken.add(uid);
       s.items.push({ uid, label: String((entry && entry.label) || ''), source: String(source || ''), addedAt: now });
       added++;
     }
-    // 已在失败列表里的人重新入队：从失败列表收回，避免同一人同时出现在两处
-    if (taken.size) s.failed = s.failed.filter((f) => !taken.has(f.uid));
     bumpBatch(s, wasEmpty, added);
     // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
-    if (s.status === 'idle' && s.items.length) {           // 新一批：各计数与窗口重新来，不带上一批的旧账
+    if (s.status === 'idle' && s.items.length) {           // 新一批：各计数重新来，不带上一批的旧账
       s.status = 'running'; s.autoRetries = 0; s.recent = []; s.goneOk = false; s.consecutiveFail = 0;
     }
-    return { state: s, added, dupes };
+    return { state: s, added, dupes, skipped: skipped.size, skippedUids: [...skipped] };
+  }
+
+  // 把指定的人从队列和失败列表里拿掉（看板「取消这个任务」用）。没有命中任何人 → 原样返回同一个引用。
+  // batch.total 减去从队列里拿掉的人数（不小于剩余人数）；累计计数 counts 是历史，不改。
+  // 拿空了：运行中转 idle；暂停中保持暂停（暂停只有用户点「继续」能解除）。
+  function dropUids(state, uids) {
+    const want = new Set((Array.isArray(uids) ? uids : []).map(N).filter(Boolean));
+    const none = { state, removed: 0, removedFailed: 0, removedUids: [] };
+    if (!want.size || !state) return none;
+    const removedUids = state.items.filter((i) => want.has(i.uid)).map((i) => i.uid);
+    const removedFailed = state.failed.filter((f) => want.has(f.uid)).length;
+    if (!removedUids.length && !removedFailed) return none;
+    const s = clone(state);
+    s.items = s.items.filter((i) => !want.has(i.uid));
+    s.failed = s.failed.filter((f) => !want.has(f.uid));
+    if (s.batch) {
+      if (!s.items.length) delete s.batch;
+      else s.batch = { total: Math.max(s.items.length, s.batch.total - removedUids.length) };
+    }
+    if (s.status === 'running' && !s.items.length) s.status = 'idle';
+    return { state: s, removed: removedUids.length, removedFailed, removedUids };
   }
 
   // detail（可选）：这次失败的原因文案（执行器从 blocker.getLastBlockError 取），记进 lastError 与失败条目的 reason。
@@ -136,13 +161,6 @@
     return s;
   }
 
-  function pushRecent(s, v) {
-    const r = Array.isArray(s.recent) ? s.recent.slice(-(RATE_WINDOW - 1)) : [];   // 旧存储没有 recent
-    r.push(v);
-    s.recent = r;
-  }
-  const countOf = (arr, v) => (Array.isArray(arr) ? arr.filter((x) => x === v).length : 0);
-
   function toFailed(item, now, detail) {
     const { tries, deferred, ...rest } = item;             // eslint-disable-line no-unused-vars
     const f = { ...rest, failedAt: now };
@@ -168,16 +186,14 @@
       s.consecutiveFail = 0;
       if (result === 'ok') s.autoRetries = 0;
       s.lastError = null;
-      pushRecent(s, 0);
     } else if (result === 'skipped') {
       s.items.shift();
       s.counts.skipped++;
     } else if (result === 'gone') {
       // 账号不存在 / 已注销（执行器在拉黑失败后查资料接口确认，A.6.9）：直接出队，
-      // 不进失败列表、不算连续失败、不算失败率——这是那个人的问题，不是风控信号（另有 gone 保险，见 GONE_TRIP）
+      // 不进失败列表、不算连续失败——这是那个人的问题，不是风控信号。判断可不可信由执行器的对照检查把关。
       s.items.shift();
       s.counts.gone = (s.counts.gone || 0) + 1;
-      pushRecent(s, 2);
     } else if (result === 'transient' && !h.deferred) {
       // 没收到微博的回应、且是这个人第 1 次：排到队尾再试 1 次（不进失败列表、不计失败数）。
       // 计 1 个连续失败——断网时连续 FAIL_STREAK 次就整体暂停，人都还在队列里。
@@ -191,7 +207,6 @@
       s.failed.push(toFailed(h, now, detail));
       s.counts.failed++;
       s.consecutiveFail++;
-      pushRecent(s, 1);
     }
     if ((result === 'fail' || result === 'transient') && detail != null && String(detail)) {
       s.lastError = { uid: h.uid, message: String(detail).slice(0, 120), at: now };
@@ -201,8 +216,6 @@
     if (s.status === 'running') {
       if (s.consecutiveFail >= FAIL_STREAK) {
         s.status = 'paused'; s.pause = makePause(s, 'fails', now);
-      } else if (!s.goneOk && countOf(s.recent, 2) >= GONE_TRIP) {
-        s.status = 'paused'; s.pause = { code: 'gone', at: now };   // 不自动重试：要人看一眼
       } else if (!s.trial.passed && s.trial.sent >= TRIAL_LIMIT && SENT_RESULTS.has(result)) {
         s.status = 'paused'; s.pause = { code: 'trial', at: now };
       } else if (!s.items.length) {
@@ -231,7 +244,6 @@
     const s = clone(state);
     if (s.status !== 'paused') return s;
     if (s.pause && s.pause.code === 'trial') s.trial.passed = true;   // 试跑暂停后点继续 = 试跑通过
-    if (s.pause && s.pause.code === 'gone') s.goneOk = true;          // 用户确认：这批确实很多不存在的账号
     s.pause = null;
     s.autoRetries = 0;                                     // 用户亲自点了继续：自动重试重新计数
     s.autoLog = [];                                        // 人在场确认过：每日上限也重新计
@@ -510,9 +522,9 @@
   }
 
   const api = {
-    TRIAL_LIMIT, FAIL_STREAK, WHITELIST_MAX_AGE_MS, LEASE_MS,
+    TRIAL_LIMIT, FAIL_STREAK, WHITELIST_MAX_AGE_MS, LEASE_MS, SKIP_TTL_MS, SKIP_MAX,
     AUTO_RETRY_DELAYS_MS, autoResumeDue,
-    emptyState, head, enqueue, applyResult, pauseQueue, resumeQueue, clearQueue, requeueFailed, reviveState,
+    emptyState, head, enqueue, dropUids, applyResult, pauseQueue, resumeQueue, clearQueue, requeueFailed, reviveState,
     createQueueService,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

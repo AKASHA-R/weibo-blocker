@@ -16,7 +16,7 @@ const uids = (n, from = 1) => Array.from({ length: n }, (_, i) => e(String(from 
 
 test('常量与 Global Constraints 一致', () => {
   assert.strictEqual(Q.TRIAL_LIMIT, 300);
-  assert.strictEqual(Q.FAIL_STREAK, 10);
+  assert.strictEqual(Q.FAIL_STREAK, 30);
   assert.strictEqual(Q.WHITELIST_MAX_AGE_MS, 3600000);
   assert.strictEqual(Q.LEASE_MS, 30000);
 });
@@ -55,13 +55,14 @@ test('enqueue：空 uid 被丢弃；全部无效时空闲队列不转 running', 
   assert.deepStrictEqual(r.state.items, []);
 });
 
-test('入队去重并从失败列表收回', () => {
+// 2026-12-20：失败列表里的人不再被新一批收回（用户：「之前失败的人就不要再拉了」）——原来这里是"从失败列表收回"
+test('入队去重；失败列表里的人不收回', () => {
   let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
   s = Q.applyResult(s, '1', 'fail', 2);                       // 1 进失败列表
   const r = Q.enqueue(s, [e('2'), e(' 2 '), e('1'), e('3')], 's2', 3);
-  assert.strictEqual(r.added, 2);  assert.strictEqual(r.dupes, 2);
-  assert.deepStrictEqual(r.state.items.map((i) => i.uid), ['2', '1', '3']);
-  assert.deepStrictEqual(r.state.failed, []);
+  assert.strictEqual(r.added, 1);  assert.strictEqual(r.dupes, 2);  assert.strictEqual(r.skipped, 1);
+  assert.deepStrictEqual(r.state.items.map((i) => i.uid), ['2', '3']);
+  assert.deepStrictEqual(r.state.failed.map((f) => f.uid), ['1']);
 });
 
 test('applyResult：ok/already 出队计数并清零连续失败；skipped 出队不计请求', () => {
@@ -114,14 +115,14 @@ test('applyResult：fail 出队进失败列表，计 1 个连续失败的人和 
   assert.strictEqual(t.status, 'idle');                         // 队列跑空
 });
 
-test('applyResult：连续第 10 个人失败时自动暂停 fails', () => {
-  let s = Q.enqueue(Q.emptyState(), uids(12), 's', 1).state;
-  s = reportN(s, 9, 'fail', 2);
-  assert.strictEqual(s.status, 'running');                     // 才 9 个人失败
-  s = Q.applyResult(s, '10', 'fail', 50);
+test('applyResult：连续第 30 个人失败时自动暂停 fails', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(32), 's', 1).state;
+  s = reportN(s, 29, 'fail', 2);
+  assert.strictEqual(s.status, 'running');                     // 才 29 个人失败
+  s = Q.applyResult(s, '30', 'fail', 50);
   assert.strictEqual(s.status, 'paused');
   assert.deepStrictEqual(s.pause, { code: 'fails', at: 50, retryAt: 50 + 10 * 60 * 1000 });
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['11', '12']);   // 剩下的人保留
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['31', '32']);   // 剩下的人保留
 });
 
 test('applyResult：用户已暂停时，连续失败不改写暂停原因', () => {
@@ -260,8 +261,8 @@ test('resumeQueue：仅 paused→running（队列空则 idle）；clearQueue 清
 
 test('暂停中「清空」不解除暂停：清空后再入队仍 paused，只有继续能解除（含试跑闸门）', () => {
   // fails / ratelimited / whitelist 暂停：清空 + 入队不得变回 running
-  let f = Q.enqueue(Q.emptyState(), uids(12), 's', 1).state;
-  f = reportN(f, 10, 'fail');
+  let f = Q.enqueue(Q.emptyState(), uids(32), 's', 1).state;
+  f = reportN(f, 30, 'fail');
   assert.deepStrictEqual([f.status, f.pause.code], ['paused', 'fails']);
   for (const code of ['ratelimited', 'whitelist']) {
     const p = Q.pauseQueue(Q.enqueue(Q.emptyState(), uids(2), 's', 1).state, code, 2);
@@ -464,8 +465,8 @@ test('自动重试：ratelimited / whitelist / fails 暂停带 retryAt（首次 
   assert.deepStrictEqual(Q.pauseQueue(three(), 'ratelimited', 1000).pause, { code: 'ratelimited', at: 1000, retryAt: 1000 + 10 * MIN });
   assert.deepStrictEqual(Q.pauseQueue(three(), 'whitelist', 1000).pause, { code: 'whitelist', at: 1000, retryAt: 1000 + 10 * MIN });
   assert.deepStrictEqual(Q.pauseQueue(three(), 'user', 1000).pause, { code: 'user', at: 1000 });
-  const f = reportN(three(), 10, 'fail', 500);
-  assert.deepStrictEqual(f.pause, { code: 'fails', at: 509, retryAt: 509 + 10 * MIN });
+  const f = reportN(three(), 30, 'fail', 500);
+  assert.deepStrictEqual(f.pause, { code: 'fails', at: 529, retryAt: 529 + 10 * MIN });
   let t = Q.enqueue(Q.emptyState(), uids(400), 's', 1).state;
   t = reportN(t, 300, 'ok');
   assert.deepStrictEqual(Object.keys(t.pause).sort(), ['at', 'code']);          // trial：不自动恢复
@@ -547,11 +548,11 @@ test('零星失败不暂停：每 7 人 1 个失败，2000 人跑完；白名单
     assert.strictEqual(a.pause, null, pattern);
   }
 });
-test('全部失败：第 10 个人就停，只发 10 次请求，其余 1990 人留在队列里', () => {
+test('全部失败：第 30 个人就停，只发 30 次请求，其余 1970 人留在队列里', () => {
   const { s, requests } = feed(big(), 'F', 1000);
   assert.strictEqual(s.pause.code, 'fails');
-  assert.strictEqual(requests, 10);
-  assert.strictEqual(s.items.length, 1990);
+  assert.strictEqual(requests, 30);
+  assert.strictEqual(s.items.length, 1970);
 });
 
 // ── 2026-12-19 对抗审查 2c5d8a9（自动重试）──
@@ -599,10 +600,10 @@ test('连续 3 次自动重试无人成功后再暂停：标 exhausted', () => {
   for (let i = 0; i < 3; i++) { s = Q.autoResumeDue(s, s.pause.retryAt); s = Q.pauseQueue(s, 'ratelimited', s.autoLog[s.autoLog.length - 1] + 5); }
   assert.deepStrictEqual([s.pause.retryAt, s.pause.exhausted], [undefined, true]);
 });
-test('试跑闸门待确认时不自动重试：第 300 个请求同时触发连续 10 人失败暂停 → 不带 retryAt', () => {
+test('试跑闸门待确认时不自动重试：第 300 个请求同时触发连续 30 人失败暂停 → 不带 retryAt', () => {
   let s = Q.enqueue(Q.emptyState(), uids(400), 's', 1).state;
-  s = reportN(s, 290, 'ok');
-  s = reportN(s, 10, 'fail');
+  s = reportN(s, 270, 'ok');
+  s = reportN(s, 30, 'fail');
   assert.strictEqual(s.trial.sent, 300);
   assert.strictEqual(s.pause.code, 'fails');
   assert.strictEqual(s.pause.retryAt, undefined);
@@ -633,19 +634,7 @@ test('gone（账号不存在）：直接出队记入 counts.gone，不进失败�
 });
 
 // ── 2026-12-19 合并前终审 ──
-test('账号不存在的保险：最近 10 个有结论的人里 8 个是 gone → 暂停（原因 gone，不自动重试）；用户点继续确认后本批不再拦', () => {
-  let s = reportN(big(), 2, 'ok');
-  s = reportN(s, 8, 'gone');
-  assert.strictEqual(s.status, 'paused');
-  assert.strictEqual(s.pause.code, 'gone');
-  assert.strictEqual(s.pause.retryAt, undefined);
-  assert.strictEqual(Q.autoResumeDue(s, 1e15), s);
-  s = Q.resumeQueue(s);
-  s = reportN(s, 50, 'gone');
-  assert.strictEqual(s.status, 'running');                       // 用户确认过：这批确实很多注销账号，不再反复拦
-  const fresh = Q.enqueue(Q.clearQueue(s), uids(20), 's', 9).state;
-  assert.strictEqual(reportN(fresh, 10, 'gone').pause.code, 'gone');   // 新一批重新把关
-});
+// （2026-12-20：「最近 10 人里 8 个 gone 就暂停」那道保险已去掉，改由执行器的对照检查把关，见文件末尾与 test/queuerunner.test.js）
 test('零星的账号不存在不触发保险：每 3 人 1 个 gone，跑完不暂停', () => {
   let s = Q.enqueue(Q.emptyState(), uids(300), 's', 1).state; s.trial.passed = true;
   for (let i = 0; i < 100 && s.status === 'running'; i++) { s = reportN(s, 2, 'ok'); s = reportN(s, 1, 'gone'); }
@@ -685,14 +674,13 @@ test('合入 main：gone 出队不改 batch.total（算已处理），total 始�
   assert.ok(batchOk(s));
 });
 
-test('合入 main：gone 保险暂停（8/10）→ 继续（goneOk）全程 batch 不变；清空删掉 batch 并清 goneOk', () => {
+test('合入 main：连着 8 个 gone 不暂停，batch 不变；旧数据的 gone 暂停点继续后 batch 也不变；清空删掉 batch', () => {
   let s = Q.enqueue(Q.emptyState(), uids(12), 's', 1).state;
   s = reportN(s, 8, 'gone');
-  assert.strictEqual(s.status, 'paused');
-  assert.strictEqual(s.pause.code, 'gone');
+  assert.strictEqual(s.status, 'running');
   assert.deepStrictEqual(s.batch, { total: 12 });
-  s = Q.resumeQueue(s);
-  assert.strictEqual(s.goneOk, true);
+  s = Q.resumeQueue({ ...s, status: 'paused', pause: { code: 'gone', at: 9 } });
+  assert.strictEqual(s.status, 'running');
   assert.deepStrictEqual(s.batch, { total: 12 });
   const c = Q.clearQueue(s);
   assert.strictEqual('batch' in c, false);
@@ -763,9 +751,9 @@ test('合入 main：随机混合 ok/already/fail/transient/gone/skipped 与暂�
 // ── 2026-12-19 用户要求：拉黑失败就直接跳过，不对同一个人重试（每失败一次都白占一次请求额度）。
 // 微博给了答复的失败（fail：明确拒绝、HTTP 错误、返回看不懂的内容）：这个人只发 1 次请求，立刻进失败列表，队列接着拉下一个。
 // 只留一道整体性故障保险：连续 FAIL_STREAK 个人没拉黑成功、中间没有任何人新拉黑成功（ok）才暂停。
-test('失败就跳过：常量 FAIL_STREAK = 10，与 core.QUEUE_FAIL_STREAK 同源；不再有按人 / 按请求的失败率常量', () => {
-  assert.strictEqual(Q.FAIL_STREAK, 10);
-  assert.strictEqual(require('../core.js').QUEUE_FAIL_STREAK, 10);
+test('失败就跳过：常量 FAIL_STREAK = 30（2026-12-20 由 10 调大），与 core.QUEUE_FAIL_STREAK 同源；不再有按人 / 按请求的失败率常量', () => {
+  assert.strictEqual(Q.FAIL_STREAK, 30);
+  assert.strictEqual(require('../core.js').QUEUE_FAIL_STREAK, 30);
   assert.strictEqual(Q.FAIL_ABORT, undefined);
 });
 test('失败就跳过：fail 一次就出队进失败列表（带原因），不留队头、不记重试次数', () => {
@@ -789,22 +777,22 @@ test('失败就跳过：每人恰好 1 次请求——3 人里 2 人失败，200
   assert.strictEqual(s.failed.length, 1333);
   assert.strictEqual(s.counts.done, 667);
 });
-test('整体性故障保险：连续 10 个人失败才暂停 fails（带自动重试），第 9 人时还在跑；剩下的人保留', () => {
-  let s = Q.enqueue(Q.emptyState(), uids(15), 's', 1).state; s.trial.passed = true;
-  s = reportN(s, 9, 'fail', 5);
+test('整体性故障保险：连续 30 个人失败才暂停 fails（带自动重试），第 29 人时还在跑；剩下的人保留', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(35), 's', 1).state; s.trial.passed = true;
+  s = reportN(s, 29, 'fail', 5);
   assert.strictEqual(s.status, 'running');
-  s = Q.applyResult(s, '10', 'fail', 70, '接口返回 HTTP 403');
+  s = Q.applyResult(s, '30', 'fail', 70, '接口返回 HTTP 403');
   assert.strictEqual(s.status, 'paused');
   assert.deepStrictEqual(s.pause, { code: 'fails', at: 70, retryAt: 70 + 10 * 60 * 1000 });
-  assert.deepStrictEqual(s.items.map((i) => i.uid), ['11', '12', '13', '14', '15']);
-  assert.strictEqual(s.failed.length, 10);
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['31', '32', '33', '34', '35']);
+  assert.strictEqual(s.failed.length, 30);
 });
-test('整体性故障保险按"连续"算：9 人失败 + 1 人新拉黑成功 + 9 人失败不暂停；账号不存在 / 白名单跳过既不清零也不计入', () => {
-  let s = Q.enqueue(Q.emptyState(), uids(60), 's', 1).state; s.trial.passed = true;
-  s = reportN(s, 9, 'fail'); s = reportN(s, 1, 'ok'); s = reportN(s, 9, 'fail');
+test('整体性故障保险按"连续"算：29 人失败 + 1 人新拉黑成功 + 29 人失败不暂停；账号不存在 / 白名单跳过既不清零也不计入', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(100), 's', 1).state; s.trial.passed = true;
+  s = reportN(s, 29, 'fail'); s = reportN(s, 1, 'ok'); s = reportN(s, 29, 'fail');
   assert.strictEqual(s.status, 'running');
   s = reportN(s, 3, 'gone'); s = reportN(s, 3, 'skipped');
-  assert.strictEqual(s.consecutiveFail, 9);
+  assert.strictEqual(s.consecutiveFail, 29);
   assert.strictEqual(s.status, 'running');
   s = reportN(s, 1, 'fail');
   assert.strictEqual(s.pause.code, 'fails');
@@ -819,28 +807,28 @@ test('整体性故障保险：重复拉黑（already）清零连续失败——�
   let s = Q.enqueue(Q.emptyState(), uids(1000), 's', 1).state; s.trial.passed = true;
   for (let i = 0; i < 100; i++) { s = reportN(s, 9, 'already'); s = reportN(s, 1, 'fail'); }
   assert.deepStrictEqual([s.status, s.pause, s.failed.length, s.counts.done], ['idle', null, 100, 900]);
-  let t = Q.enqueue(Q.emptyState(), uids(40), 's', 1).state; t.trial.passed = true;
-  t = reportN(t, 9, 'fail'); t = reportN(t, 1, 'already'); t = reportN(t, 9, 'fail');
-  assert.deepStrictEqual([t.status, t.consecutiveFail], ['running', 9]);
-  assert.strictEqual(reportN(t, 1, 'fail').pause.code, 'fails');   // 连续 10 个仍然停
+  let t = Q.enqueue(Q.emptyState(), uids(100), 's', 1).state; t.trial.passed = true;
+  t = reportN(t, 29, 'fail'); t = reportN(t, 1, 'already'); t = reportN(t, 29, 'fail');
+  assert.deepStrictEqual([t.status, t.consecutiveFail], ['running', 29]);
+  assert.strictEqual(reportN(t, 1, 'fail').pause.code, 'fails');   // 连续 30 个仍然停
 });
 test('整体性故障保险：手动继续、自动恢复、清空、新一批入队之后连续失败重新计', () => {
-  const tripped = () => reportN(big(), 10, 'fail');
-  assert.strictEqual(reportN(Q.resumeQueue(tripped()), 9, 'fail').status, 'running');
+  const tripped = () => reportN(big(), 30, 'fail');
+  assert.strictEqual(reportN(Q.resumeQueue(tripped()), 29, 'fail').status, 'running');
   const p = tripped();
-  assert.strictEqual(reportN(Q.autoResumeDue(p, p.pause.retryAt), 9, 'fail').status, 'running');
-  const c = Q.enqueue(Q.clearQueue(reportN(big(), 9, 'fail')), uids(5), 's', 9).state;
+  assert.strictEqual(reportN(Q.autoResumeDue(p, p.pause.retryAt), 29, 'fail').status, 'running');
+  const c = Q.enqueue(Q.clearQueue(reportN(big(), 29, 'fail')), uids(5), 's', 9).state;
   assert.strictEqual(Q.applyResult(c, '1', 'fail', 10).status, 'running');
-  // 上一批跑空（idle）时带着 9 个连续失败：新一批不带旧账（对抗审查 51c192a：否则新一批第 1 个人失败就停）
-  let idle = Q.enqueue(Q.emptyState(), uids(10), 's', 1).state; idle.trial.passed = true;
-  idle = reportN(idle, 1, 'ok'); idle = reportN(idle, 9, 'fail');
-  assert.deepStrictEqual([idle.status, idle.consecutiveFail], ['idle', 9]);
+  // 上一批跑空（idle）时带着 29 个连续失败：新一批不带旧账（对抗审查 51c192a：否则新一批第 1 个人失败就停）
+  let idle = Q.enqueue(Q.emptyState(), uids(30), 's', 1).state; idle.trial.passed = true;
+  idle = reportN(idle, 1, 'ok'); idle = reportN(idle, 29, 'fail');
+  assert.deepStrictEqual([idle.status, idle.consecutiveFail], ['idle', 29]);
   const fresh = Q.enqueue(idle, uids(5, 100), 's', 9).state;
   assert.strictEqual(fresh.consecutiveFail, 0);
   assert.strictEqual(Q.applyResult(fresh, '100', 'fail', 10).status, 'running');
   // 暂停中入队不算新一批：不清
-  const paused = Q.pauseQueue(reportN(big(), 9, 'fail'), 'user', 5);
-  assert.strictEqual(Q.enqueue(paused, uids(2, 5000), 's', 9).state.consecutiveFail, 9);
+  const paused = Q.pauseQueue(reportN(big(), 29, 'fail'), 'user', 5);
+  assert.strictEqual(Q.enqueue(paused, uids(2, 5000), 's', 9).state.consecutiveFail, 29);
 });
 test('失败的重新入队把空闲队列拉起来时也算新一批：连续失败与自动重试计数清零（80936f9 复审：否则第 1 个人失败就停）', () => {
   let s = Q.enqueue(Q.emptyState(), uids(10), 's', 1).state; s.trial.passed = true;
@@ -926,19 +914,19 @@ test('没回应的人各自有问题（别人都正常）：每人恰好 2 次�
   assert.deepStrictEqual([s.status, s.counts.done, s.failed.length], ['idle', 54, 6]);
   assert.strictEqual(Math.max(...Object.values(sent)), 2);
 });
-test('断网：连续 10 个人没收到回应 → 暂停 fails（带自动重试），一个人都没进失败列表，全部还在队列里', () => {
-  let s = Q.enqueue(Q.emptyState(), uids(30), 's', 1).state; s.trial.passed = true;
-  s = reportN(s, 9, 'transient');
+test('断网：连续 30 个人没收到回应 → 暂停 fails（带自动重试），一个人都没进失败列表，全部还在队列里', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(60), 's', 1).state; s.trial.passed = true;
+  s = reportN(s, 29, 'transient');
   assert.strictEqual(s.status, 'running');
   s = reportN(s, 1, 'transient', 100);
   assert.strictEqual(s.pause.code, 'fails');
   assert.ok(Number.isFinite(s.pause.retryAt));
   assert.strictEqual(s.failed.length, 0);
-  assert.strictEqual(s.items.length, 30);
-  assert.strictEqual(Q.head(s).uid, '11');
-  assert.deepStrictEqual(s.items.slice(-10).map((i) => [i.uid, i.deferred]), uids(10).map((u) => [u.uid, true]));
+  assert.strictEqual(s.items.length, 60);
+  assert.strictEqual(Q.head(s).uid, '31');
+  assert.deepStrictEqual(s.items.slice(-30).map((i) => [i.uid, i.deferred]), uids(30).map((u) => [u.uid, true]));
 });
-test('没收到回应：请求数有上限——每个人第 1 次都没回应、第 2 次成功，N 人恰好 2N 次请求；全程没回应则在连续 10 次时停', () => {
+test('没收到回应：请求数有上限——每个人第 1 次都没回应、第 2 次成功，N 人恰好 2N 次请求；全程没回应则在连续 30 次时停', () => {
   let s = Q.enqueue(Q.emptyState(), uids(200), 's', 1).state; s.trial.passed = true;
   let requests = 0;
   while (s.status === 'running' && Q.head(s)) {
@@ -951,7 +939,7 @@ test('没收到回应：请求数有上限——每个人第 1 次都没回应�
   let t = Q.enqueue(Q.emptyState(), uids(200), 's', 1).state; t.trial.passed = true;
   let n = 0;
   while (t.status === 'running' && Q.head(t)) { t = Q.applyResult(t, Q.head(t).uid, 'transient', 5); n++; }
-  assert.deepStrictEqual([n, t.pause.code, t.items.length, t.failed.length], [10, 'fails', 200, 0]);
+  assert.deepStrictEqual([n, t.pause.code, t.items.length, t.failed.length], [30, 'fails', 200, 0]);
 });
 test('deferred 标记不外泄：进失败列表、失败重新入队后都不带；纯函数不改入参', () => {
   let s = Q.enqueue(Q.emptyState(), [e('1')], 's', 1).state;
@@ -962,4 +950,132 @@ test('deferred 标记不外泄：进失败列表、失败重新入队后都不�
   assert.deepStrictEqual(Object.keys(f.failed[0]).sort(), ['addedAt', 'failedAt', 'label', 'reason', 'source', 'uid']);
   const back = Q.requeueFailed(f, 20);
   assert.deepStrictEqual(Object.keys(back.items[0]).sort(), ['addedAt', 'label', 'source', 'uid']);   // 重新入队 = 重新给 1 次没回应的机会
+});
+
+// ── 2026-12-20：失败的人不再回来 / 取消任务 / 阈值调大 / 去掉 gone 暂停 ─────────────────
+// 用户原话：「失败的阈值太小了，动不动就会失败」「之前失败的人就不要再拉了，只要失败一次就直接跳过，
+// 把这个人从任务里面删掉，不要再有这个人了」「允许跳过某个任务或者直接取消某个任务」。
+test('阈值调大：FAIL_STREAK = 30，与 core.QUEUE_FAIL_STREAK 同源；第 29 人失败还在跑，第 30 人才暂停', () => {
+  assert.strictEqual(Q.FAIL_STREAK, 30);
+  assert.strictEqual(require('../core.js').QUEUE_FAIL_STREAK, 30);
+  let s = Q.enqueue(Q.emptyState(), uids(100), 's', 1).state;
+  s = reportN(s, 29, 'fail');
+  assert.strictEqual(s.status, 'running');
+  s = reportN(s, 1, 'fail');
+  assert.strictEqual(s.status, 'paused');
+  assert.strictEqual(s.pause.code, 'fails');
+  assert.ok(Number.isFinite(s.pause.retryAt));
+  assert.strictEqual(s.items.length, 70);
+});
+
+test('失败的人不再回来：新一批里有失败列表里的人 → 不入队、留在失败列表，计入 skipped', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2, 'HTTP 400');
+  const before = JSON.stringify(s);
+  const r = Q.enqueue(s, [e('2'), e('1'), e(' 1 '), e('3')], 's2', 3);
+  assert.strictEqual(r.added, 1);
+  assert.strictEqual(r.dupes, 1);
+  assert.strictEqual(r.skipped, 1, '同一个人在一批里出现两次只算 1 个');
+  assert.deepStrictEqual(r.skippedUids, ['1']);
+  assert.deepStrictEqual(r.state.items.map((i) => i.uid), ['2', '3']);
+  assert.deepStrictEqual(r.state.failed.map((f) => f.uid), ['1']);
+  assert.strictEqual(r.state.failed[0].reason, 'HTTP 400');
+  assert.strictEqual(JSON.stringify(s), before, '不改入参');
+});
+
+test('失败的人不再回来：传入的"不再尝试"名单里的人不入队；全被跳过时空闲队列不转 running、不带 batch', () => {
+  const skip = new Set(['2', '3']);
+  const r = Q.enqueue(Q.emptyState(), [e('1'), e('2'), e('3')], 's', 1, skip);
+  assert.strictEqual(r.added, 1);
+  assert.strictEqual(r.skipped, 2);
+  assert.deepStrictEqual(r.skippedUids, ['2', '3']);
+  assert.deepStrictEqual(r.state.items.map((i) => i.uid), ['1']);
+  assert.deepStrictEqual(r.state.batch, { total: 1 });
+  const none = Q.enqueue(Q.emptyState(), [e('2'), e('3')], 's', 1, skip);
+  assert.strictEqual(none.added, 0);
+  assert.strictEqual(none.skipped, 2);
+  assert.strictEqual(none.state.status, 'idle');
+  assert.strictEqual(none.state.batch, undefined);
+  assert.strictEqual(Q.enqueue(Q.emptyState(), [e('1')], 's', 1).skipped, 0, '不传名单 = 没人被跳过');
+});
+
+test('已在队列里的人优先算重复，不算跳过（即使也在"不再尝试"名单里）', () => {
+  const s = Q.enqueue(Q.emptyState(), [e('1')], 's', 1).state;
+  const r = Q.enqueue(s, [e('1')], 's', 2, new Set(['1']));
+  assert.strictEqual(r.dupes, 1);
+  assert.strictEqual(r.skipped, 0);
+});
+
+test('「失败的重新入队」仍是手动的出路：失败列表的人放回队尾，不受"不再尝试"影响', () => {
+  let s = Q.enqueue(Q.emptyState(), [e('1'), e('2')], 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2);
+  s = Q.requeueFailed(s, 3);
+  assert.deepStrictEqual(s.items.map((i) => i.uid), ['2', '1']);
+  assert.deepStrictEqual(s.failed, []);
+});
+
+test('去掉 gone 暂停：连着 200 个账号不存在也不停（可信度由执行器的对照检查把关），都不进失败列表', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(300), 's', 1).state; s.trial.passed = true;
+  s = reportN(s, 200, 'gone');
+  assert.strictEqual(s.status, 'running');
+  assert.strictEqual(s.counts.gone, 200);
+  assert.strictEqual(s.failed.length, 0);
+  assert.strictEqual(s.consecutiveFail, 0);
+});
+
+test('旧存储里停在 gone 暂停的队列：点继续照常恢复（之后不再因为 gone 暂停）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(50), 's', 1).state; s.trial.passed = true;
+  s = { ...s, status: 'paused', pause: { code: 'gone', at: 5 } };
+  assert.strictEqual(Q.autoResumeDue(s, 1e15), s, 'gone 暂停不自动恢复');
+  s = Q.resumeQueue(s);
+  assert.strictEqual(s.status, 'running');
+  s = reportN(s, 40, 'gone');
+  assert.strictEqual(s.status, 'running');
+});
+
+test('dropUids：把指定的人从队列和失败列表里拿掉，别人不动；batch.total 相应减少；不改入参', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(6), 's', 1).state;
+  s = Q.applyResult(s, '1', 'fail', 2);                       // 失败：1；队列：2..6
+  s = Q.applyResult(s, '2', 'ok', 3);                         // 队列：3..6，batch.total 6
+  const before = JSON.stringify(s);
+  const r = Q.dropUids(s, ['1', ' 4 ', 5, '99', '', null]);
+  assert.strictEqual(r.removed, 2);
+  assert.strictEqual(r.removedFailed, 1);
+  assert.deepStrictEqual(r.removedUids, ['4', '5']);
+  assert.deepStrictEqual(r.state.items.map((i) => i.uid), ['3', '6']);
+  assert.deepStrictEqual(r.state.failed, []);
+  assert.deepStrictEqual(r.state.batch, { total: 4 });
+  assert.strictEqual(r.state.status, 'running');
+  assert.strictEqual(r.state.counts.failed, 1, '累计失败数是历史，不往回改');
+  assert.strictEqual(JSON.stringify(s), before);
+});
+
+test('dropUids：拿空了 → 运行中的队列转 idle、去掉 batch；暂停中的队列保持暂停（暂停只有继续能解除）', () => {
+  const run = Q.enqueue(Q.emptyState(), uids(2), 's', 1).state;
+  const r = Q.dropUids(run, ['1', '2']);
+  assert.strictEqual(r.state.status, 'idle');
+  assert.strictEqual(r.state.batch, undefined);
+  const paused = Q.pauseQueue(run, 'user', 2);
+  const p = Q.dropUids(paused, ['1', '2']);
+  assert.strictEqual(p.state.status, 'paused');
+  assert.strictEqual(p.state.pause.code, 'user');
+  assert.deepStrictEqual(p.state.items, []);
+});
+
+test('dropUids：没有命中任何人 → 原样返回同一个引用', () => {
+  const s = Q.enqueue(Q.emptyState(), uids(2), 's', 1).state;
+  const r = Q.dropUids(s, ['7', '8']);
+  assert.strictEqual(r.state, s);
+  assert.strictEqual(r.removed, 0);
+  assert.strictEqual(r.removedFailed, 0);
+  assert.strictEqual(Q.dropUids(s, null).state, s);
+  assert.strictEqual(Q.dropUids(s, 'abc').state, s);
+});
+
+test('dropUids：batch.total 不小于剩余人数（旧数据 / 缺 batch 时也不出负数）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(5), 's', 1).state;
+  s = { ...s, batch: { total: 2 } };                          // 损坏的旧值
+  assert.deepStrictEqual(Q.dropUids(s, ['1']).state.batch, { total: 4 });
+  const nb = { ...s }; delete nb.batch;
+  assert.strictEqual(Q.dropUids(nb, ['1']).state.batch, undefined);
 });
