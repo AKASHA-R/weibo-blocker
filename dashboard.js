@@ -107,15 +107,55 @@
   // 不能说「点继续后开跑」；不是布尔值（看板说不清）时只说处于暂停，不声称要点继续（Task 13 修复轮 1）
   function resumeFlash(reply, opts) {
     const r = (reply && typeof reply === 'object') ? reply : {};
-    const added = Number(r.added) || 0, dupes = Number(r.dupes) || 0;
+    const added = Number(r.added) || 0, dupes = Number(r.dupes) || 0, skipped = Number(r.skipped) || 0;
+    // skipped：之前拉黑失败过 / 账号不存在的人，队列不再放回（queue.js 的"不再尝试"）
+    const SKIP_WHY = '之前失败过或账号不存在，不再放回';
     if (added > 0) {
-      if (r.status !== 'paused') return `已把 ${added} 人放回队列；${RESUME_HINT}`;
+      const head = `已把 ${added} 人放回队列` + (skipped > 0 ? `（另有 ${skipped} 人${SKIP_WHY}）` : '');
+      if (r.status !== 'paused') return `${head}；${RESUME_HINT}`;
       const pending = opts && typeof opts === 'object' ? opts.autoRetryPending : undefined;
-      if (pending === true) return `已把 ${added} 人放回队列；队列暂停中，到点自动重试时会一起开跑（不想自动开跑请点「停止自动重试」）`;
-      if (pending === false) return `已把 ${added} 人放回队列；队列处于暂停，点「继续」后开跑`;
-      return `已把 ${added} 人放回队列；队列处于暂停`;
+      if (pending === true) return `${head}；队列暂停中，到点自动重试时会一起开跑（不想自动开跑请点「停止自动重试」）`;
+      if (pending === false) return `${head}；队列处于暂停，点「继续」后开跑`;
+      return `${head}；队列处于暂停`;
     }
-    return dupes > 0 ? `没有可放回的人（${dupes} 人已在队列里）` : '没有可放回的人';
+    const why = [];
+    if (dupes > 0) why.push(`${dupes} 人已在队列里`);
+    if (skipped > 0) why.push(`${skipped} 人${SKIP_WHY}`);
+    return why.length ? `没有可放回的人（${why.join('；')}）` : '没有可放回的人';
+  }
+
+  // 「取消这个任务」（2026-12-20）：这个任务名下（index.owner）还在队列 items 里的人数、还在队列失败名单里的人数。
+  // 与 canRemoveTask 同一份数据：有任何一个 → 显示「取消这个任务」；都没有 → 显示「移除这个任务的记录」。
+  function cancelCounts(index, taskId, queue) {
+    const owner = (index && index.owner && typeof index.owner === 'object') ? index.owner : {};
+    const uids = (arr) => new Set((Array.isArray(arr) ? arr : []).map((x) => N(x && x.uid)).filter(Boolean));
+    const inQ = uids(queue && queue.items), inF = uids(queue && queue.failed);
+    let pending = 0, failed = 0;
+    for (const u of Object.keys(owner)) {
+      if (owner[u] !== taskId) continue;
+      if (inQ.has(N(u))) pending++; else if (inF.has(N(u))) failed++;
+    }
+    return { pending, failed };
+  }
+  function cancelButtonState(counts) {
+    const c = counts || {};
+    return { show: (Number(c.pending) || 0) + (Number(c.failed) || 0) > 0, label: '取消这个任务' };
+  }
+  function cancelConfirmText(title, counts) {
+    const c = counts || {};
+    const p = Number(c.pending) || 0, f = Number(c.failed) || 0;
+    const parts = [];
+    if (p > 0) parts.push(`还在排队的 ${p} 人会从队列里拿掉（之后可以点「继续这个任务」放回来）`);
+    if (f > 0) parts.push(`失败的 ${f} 人不再处理`);
+    return `取消「${title}」？\n${parts.join('；')}。\n已经拉黑的人不受影响。`;
+  }
+  function cancelFlash(reply) {
+    const r = (reply && typeof reply === 'object') ? reply : {};
+    const n = Number(r.removed) || 0, f = Number(r.removedFailed) || 0;
+    const parts = [];
+    if (n > 0) parts.push(`从队列拿掉 ${n} 人`);
+    if (f > 0) parts.push(`失败的 ${f} 人不再处理`);
+    return parts.length ? `已取消：${parts.join('，')}` : '这个任务已经没有人在队列里了';
   }
 
   // 详情头部「继续这个任务」按钮：可补拉（row.resumable > 0）才显示；这个任务的补拉还在途（已点、存储还没追上）时禁用，
@@ -148,7 +188,8 @@
   }
 
   const api = { PAGE_SIZE, accountsFromKeys, isWatchedKey, formatPersonTime, formatDateTime, pageOf, progressWidths,
-    canRemoveTask, resumeFlash, resumeButtonState, ringGeometry, sparkPoints };
+    canRemoveTask, resumeFlash, resumeButtonState, cancelCounts, cancelButtonState, cancelConfirmText, cancelFlash,
+    ringGeometry, sparkPoints };
   if (isNode) { module.exports = api; return; }
   Object.assign(root, api);
 
@@ -793,13 +834,26 @@
     if (meta.targetUid) sub.push(`UID ${meta.targetUid}`);
     left.appendChild(el('div', 'sub num', sub.join(' · ')));
     dh.append(left, el('span', 'spacer'));
-    // 补拉这个任务没拉成的人（失败 + 已清空 + 待核对）：名单由后台从任务记录取，看板只发 taskId（反目标 X1）
+    // 补拉这个任务没拉成的人（已清空 + 待核对；失败的人不补拉）：名单由后台从任务记录取，看板只发 taskId（反目标 X1）
     const rb = resumeButtonState(row, ui.resuming && ui.resuming.uid === d.uid ? ui.resuming.taskId : null);
     if (rb.show) {
       const b = el('button', 'btn cta', rb.label);
       b.dataset.fk = 'op:resumeTask';
       b.disabled = rb.disabled;
       b.addEventListener('click', () => resumeTask(b, d.uid, row.id));
+      dh.appendChild(b);
+    }
+    // 取消这个任务：把它还在队列里的人（排队中的 + 失败名单里的）拿掉。拿掉谁由后台从任务记录取，看板只发 taskId
+    const cc = cancelCounts(d.index, row.id, d.queue);
+    if (cancelButtonState(cc).show) {
+      const b = el('button', 'btn', cancelButtonState(cc).label);
+      b.dataset.fk = 'op:cancelTask';
+      b.addEventListener('click', async () => {
+        if (!confirm(cancelConfirmText(row.title, cc))) return;
+        const reply = await dashAct(b, 'cancelTask', { taskId: row.id });
+        if (reply && !reply.error && !reply.persistError) setFlash(cancelFlash(reply), 15000);
+        render();
+      });
       dh.appendChild(b);
     }
     if (canRemoveTask(d.index, row.id, d.queue)) {

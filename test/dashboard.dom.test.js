@@ -147,6 +147,8 @@ function loadDashboard(store, reply, opts) {
     Date, Math, JSON, Promise, Object, Array, Set, Map, WeakMap, Number, String, Error, RegExp, Symbol, Intl,
   };
   win.window = win;
+  // 确认框：默认点「确定」；o.confirm 可注入（记录文案 / 点取消）
+  win.confirm = (text) => (o.confirm ? o.confirm(text) : true);
   win.chrome = {
     runtime: {
       id: 'ext', lastError: undefined,
@@ -215,6 +217,7 @@ function storeWith(queueOver) {
       1: { label: 'a', status: 'failed', at: now - 500 },
       2: { label: 'b', status: 'done', at: now - 400 },
       3: { label: 'c', status: 'queued', at: now - 300 },
+      4: { label: 'd', status: 'cleared', at: now - 200 },   // 可补拉的人（2026-12-20 起失败的人不再补拉）
     } },
   };
 }
@@ -555,4 +558,52 @@ test('看板 DOM 舞台事件：未来时间的记录不交给 stage.update，�
   const uids = ups[ups.length - 1][1].events.map((e) => e.uid);
   assert.ok(uids.includes('2'), `过去的 done 应在：${uids}`);
   assert.ok(!uids.includes('4'), `未来时间的不应在：${uids}`);
+});
+
+
+// ── 2026-12-20：取消这个任务 ─────────────────────────
+test('看板 DOM：任务还有人在队列里 → 有「取消这个任务」、没有「移除这个任务的记录」；点它先确认，再只发 taskId', async () => {
+  const asked = [];
+  const d = loadDashboard(storeWith({ status: 'running', failed: [{ uid: '1', label: 'a', source: 's', addedAt: 1, failedAt: 2 }] }),
+    (msg) => (msg.op === 'cancelTask' ? { removed: 1, removedFailed: 1, status: 'idle' } : {}),
+    { confirm: (t) => { asked.push(t); return true; } });
+  await settle();
+  const b = d.app.querySelector('[data-fk="op:cancelTask"]');
+  assert.ok(b, '应有「取消这个任务」按钮');
+  assert.strictEqual(b.textContent, '取消这个任务');
+  assert.strictEqual(d.app.querySelector('[data-fk="op:remove"]'), null);
+  b.click();
+  await settle();
+  assert.deepStrictEqual(d.sent, [{ type: 'wb-dash', op: 'cancelTask', myUid: ME, taskId: TASK }]);
+  assert.strictEqual(asked.length, 1);
+  assert.ok(asked[0].includes('还在排队的 1 人会从队列里拿掉'), asked[0]);
+  assert.ok(asked[0].includes('失败的 1 人不再处理'), asked[0]);
+  assert.ok(notes(d.app).join('\n').includes('已取消：从队列拿掉 1 人，失败的 1 人不再处理'));
+});
+
+test('看板 DOM：确认框点取消 → 什么都不发；后台回 error → 显示操作失败，不说已取消', async () => {
+  const d = loadDashboard(storeWith({ status: 'running' }), () => ({}), { confirm: () => false });
+  await settle();
+  d.app.querySelector('[data-fk="op:cancelTask"]').click();
+  await settle();
+  assert.deepStrictEqual(d.sent, []);
+  const e = loadDashboard(storeWith({ status: 'running' }), (msg) => (msg.op === 'cancelTask' ? { error: '任务不存在或已被移除' } : {}));
+  await settle();
+  e.app.querySelector('[data-fk="op:cancelTask"]').click();
+  await settle();
+  const text = notes(e.app).join('\n');
+  assert.ok(text.includes('操作失败：任务不存在或已被移除'), text);
+  assert.ok(!text.includes('已取消'), text);
+});
+
+test('看板 DOM：任务已经没有人在队列里 → 没有「取消这个任务」，有「移除这个任务的记录」；只有失败的人时不出现「继续这个任务」', async () => {
+  const store = storeWith({ status: 'idle', items: [] });
+  store[`wb_tasks_${ME}`].owner = {};
+  delete store[`wb_task_${ME}_${TASK}`].people['4'];
+  store[`wb_task_${ME}_${TASK}`].people['3'] = { label: 'c', status: 'done', at: 5 };
+  const d = loadDashboard(store, () => ({}));
+  await settle();
+  assert.strictEqual(d.app.querySelector('[data-fk="op:cancelTask"]'), null);
+  assert.ok(d.app.querySelector('[data-fk="op:remove"]'));
+  assert.strictEqual(d.app.querySelector('[data-fk="op:resumeTask"]'), null, '任务里只剩失败的人：不再提供补拉');
 });

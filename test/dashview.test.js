@@ -481,7 +481,7 @@ test('口径 §5.1：被清空的人进分母——拉 61 清 120 显示 61/181�
   assert.strictEqual(r.stateText, '已清空，120 人未拉');
 });
 
-test('resumable = 失败 + 已清空 + 待核对；待拉、已拉、跳过、dup 不算', () => {
+test('resumable = 已清空 + 待核对；失败的人不补拉（2026-12-20）；待拉、已拉、跳过、dup 不算', () => {
   const index = IDX(meta('follows:A'));
   const people = {
     ...many(2, 'failed', NOW, 0),       // 1-2
@@ -496,7 +496,7 @@ test('resumable = 失败 + 已清空 + 待核对；待拉、已拉、跳过、du
   const r = row(V.summarize({ queue, index, peopleByTask: { 'follows:A': people }, now: NOW }), 'follows:A');
   assert.deepStrictEqual({ failed: r.failed, cleared: r.cleared, unverified: r.unverified, pending: r.pending },
     { failed: 2, cleared: 3, unverified: 4, pending: 5 });
-  assert.strictEqual(r.resumable, 9);
+  assert.strictEqual(r.resumable, 7);
   // 没有可补拉的人 → 0
   const r0 = row(V.summarize({ queue: Q([]), index, peopleByTask: { 'follows:A': many(3, 'done') }, now: NOW }), 'follows:A');
   assert.strictEqual(r0.resumable, 0);
@@ -872,7 +872,7 @@ test('合入 main：gone 不进可拉分母，任务行 percent 与可补拉人�
   const r = row(V.summarize({ queue: Q([]), index: IDX(meta('follows:A')), peopleByTask: people, now: NOW }), 'follows:A');
   assert.strictEqual(r.reachable, 2);          // done + failed
   assert.strictEqual(r.percent, 50);
-  assert.strictEqual(r.resumable, 1);          // 只有 failed；gone 不补拉
+  assert.strictEqual(r.resumable, 0);          // failed 与 gone 都不补拉
   assert.strictEqual(r.skipped, 2);
   assert.strictEqual(r.state, 'failed');
 });

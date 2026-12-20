@@ -207,11 +207,11 @@ test('queueBarVisible：队列非空、或暂停、或失败列表非空时显�
   assert.strictEqual(queueBarVisible(null), false);
 });
 
-test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.6.1', () => {
+test('manifest：内容脚本加载顺序含 queuerunner.js（blocker/likers 之后、ui 之前），版本 2.6.2', () => {
   const m = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'manifest.json'), 'utf8'));
   assert.deepStrictEqual(m.content_scripts[1].js, ['core.js', 'uid.js', 'whitelist.js', 'blockedcache.js', 'blocker.js',
     'likers.js', 'queuerunner.js', 'ui.js', 'content.js']);
-  assert.strictEqual(m.version, '2.6.1');
+  assert.strictEqual(m.version, '2.6.2');
 });
 
 test('describeEnqueue：入队回复 → 状态行文案（新增 / 重复人数）；队列暂停中时提示要点继续', () => {
@@ -668,4 +668,44 @@ test('describeEnqueue：暂停且待自动重试 → 说到点会一起开跑、
     const s = st(pause);
     assert.strictEqual(describeEnqueue({ added: 5, dupes: 0, state: s }) === pending, describeQueue(s).buttons.includes('hold'), JSON.stringify(pause));
   }
+});
+
+
+// ── 2026-12-20：取消任务 / 失败的人不再回来 ─────────────────────────
+test('看板 resumeFlash：有人因为之前失败过 / 账号不存在没被放回时，如实说出来', () => {
+  assert.strictEqual(dash.resumeFlash({ added: 4, dupes: 0, skipped: 2, status: 'running' }),
+    '已把 4 人放回队列（另有 2 人之前失败过或账号不存在，不再放回）；需要至少开着一个微博页面，约 10 秒内开始');
+  assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 0, skipped: 3, status: 'idle' }), '没有可放回的人（3 人之前失败过或账号不存在，不再放回）');
+  assert.strictEqual(dash.resumeFlash({ added: 0, dupes: 1, skipped: 3, status: 'idle' }), '没有可放回的人（1 人已在队列里；3 人之前失败过或账号不存在，不再放回）');
+  assert.strictEqual(dash.resumeFlash({ added: 2, dupes: 0, skipped: 1, status: 'paused' }, { autoRetryPending: false }),
+    '已把 2 人放回队列（另有 1 人之前失败过或账号不存在，不再放回）；队列处于暂停，点「继续」后开跑');
+});
+
+test('看板 cancelCounts / cancelButtonState：这个任务名下还在队列里的人、还在失败名单里的人；都没有就不显示「取消这个任务」', () => {
+  const index = { owner: { 1: 'T', 2: 'T', 3: 'T', 4: 'OTHER', 5: 'T' } };
+  const queue = { items: [{ uid: '1' }, { uid: 2 }, { uid: '4' }], failed: [{ uid: '3' }, { uid: '9' }] };
+  assert.deepStrictEqual(dash.cancelCounts(index, 'T', queue), { pending: 2, failed: 1 });
+  assert.deepStrictEqual(dash.cancelCounts(index, 'OTHER', queue), { pending: 1, failed: 0 });
+  assert.deepStrictEqual(dash.cancelCounts(index, 'NONE', queue), { pending: 0, failed: 0 });
+  assert.deepStrictEqual(dash.cancelCounts(null, 'T', null), { pending: 0, failed: 0 });
+  assert.deepStrictEqual(dash.cancelButtonState({ pending: 2, failed: 1 }), { show: true, label: '取消这个任务' });
+  assert.strictEqual(dash.cancelButtonState({ pending: 0, failed: 0 }).show, false);
+  // 与「能否移除记录」互补：能取消 ⇔ 不能移除
+  for (const id of ['T', 'OTHER', 'NONE']) {
+    const c = dash.cancelCounts(index, id, queue);
+    assert.strictEqual(dash.cancelButtonState(c).show, !dash.canRemoveTask(index, id, queue), id);
+  }
+});
+
+test('看板 cancelConfirmText / cancelFlash：说清楚拿掉多少人、失败的不再处理、已拉黑的不受影响', () => {
+  assert.strictEqual(dash.cancelConfirmText('@T 的一条微博', { pending: 12, failed: 3 }),
+    '取消「@T 的一条微博」？\n还在排队的 12 人会从队列里拿掉（之后可以点「继续这个任务」放回来）；失败的 3 人不再处理。\n已经拉黑的人不受影响。');
+  assert.strictEqual(dash.cancelConfirmText('X', { pending: 5, failed: 0 }),
+    '取消「X」？\n还在排队的 5 人会从队列里拿掉（之后可以点「继续这个任务」放回来）。\n已经拉黑的人不受影响。');
+  assert.strictEqual(dash.cancelConfirmText('X', { pending: 0, failed: 2 }),
+    '取消「X」？\n失败的 2 人不再处理。\n已经拉黑的人不受影响。');
+  assert.strictEqual(dash.cancelFlash({ removed: 12, removedFailed: 3 }), '已取消：从队列拿掉 12 人，失败的 3 人不再处理');
+  assert.strictEqual(dash.cancelFlash({ removed: 12, removedFailed: 0 }), '已取消：从队列拿掉 12 人');
+  assert.strictEqual(dash.cancelFlash({ removed: 0, removedFailed: 3 }), '已取消：失败的 3 人不再处理');
+  assert.strictEqual(dash.cancelFlash({ removed: 0, removedFailed: 0 }), '这个任务已经没有人在队列里了');
 });

@@ -929,3 +929,25 @@ test('pausedEnqueueNote：不暂停 → 空；待自动重试 → 自动开跑�
   // describeEnqueue 用的是同一句
   assert.strictEqual(ui.describeEnqueue({ added: 1, dupes: 0, state: pending }), '已加入队列 1 人（重复 0 人），后台每秒拉黑 1 个' + pausedEnqueueNote(pending));
 });
+
+// ── 2026-12-20：之前失败过 / 账号不存在的人不再入队，入队提示如实说出来 ─────────────────────────
+test('describeEnqueue：有人被跳过（之前失败过或账号不存在）时带上人数；没有时文案不变', () => {
+  assert.strictEqual(ui.describeEnqueue({ added: 5, dupes: 1, skipped: 3, state: { status: 'running' } }),
+    '已加入队列 5 人（重复 1 人；另有 3 人之前失败过或账号不存在，不再拉），后台每秒拉黑 1 个');
+  assert.strictEqual(ui.describeEnqueue({ added: 5, dupes: 1, skipped: 0, state: { status: 'running' } }),
+    '已加入队列 5 人（重复 1 人），后台每秒拉黑 1 个');
+  assert.strictEqual(ui.describeEnqueue({ added: 5, dupes: 1, state: { status: 'running' } }),
+    '已加入队列 5 人（重复 1 人），后台每秒拉黑 1 个');
+});
+
+test('一键抓取入队汇总：各组被跳过的人数加总后说出来', async () => {
+  const log = await runSweep({
+    paginate: async () => fetchedOf(['x1', 'x2'], { x1: '甲', x2: '乙' }),
+    fetchPostLikers: async (mid) => fetchedOf(mid === '5001' ? ['x2', 'x3'] : ['x3', 'x1', 'x4']),
+    queueCall: async (op, args) => {
+      const n = args.entries.length;
+      return n >= 2 ? { added: n - 1, dupes: 0, skipped: 1, state: { status: 'running' } } : { added: n, dupes: 0, skipped: 0, state: { status: 'running' } };
+    },
+  });
+  assert.match(log.last, /已加入队列 3 人（关注 1、帖子 2 条共 2），另有 1 人之前失败过或账号不存在、不再拉，后台每秒拉黑 1 个/);
+});

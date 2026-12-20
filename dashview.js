@@ -196,8 +196,9 @@
     // 可拉 = queued(含待核对) + done + already + failed + cleared；skipped/dup 不进分母。
     // cleared 进分母：被清空的人能一键补拉，属于「没拉完」（spec 2026-12-19-dashboard-v2-and-resume-design.md §5.1，取代旧 §10.1）
     const reachable = c.pending + c.unverified + blocked + c.failed + c.cleared;
-    // 可补拉（「继续这个任务」放回队列的人）= 失败 + 已清空 + 待核对，与 tasklog.resumeCandidates 同一判据
-    const resumable = c.failed + c.cleared + c.unverified;
+    // 可补拉（「继续这个任务」放回队列的人）= 已清空 + 待核对，与 tasklog.resumeCandidates 同一判据。
+    // 失败的人不算（2026-12-20 用户：「只要失败一次就直接跳过…不要再有这个人了」）
+    const resumable = c.cleared + c.unverified;
     const percent = reachable > 0 ? _pct(blocked, reachable) : 0;
 
     // 待核对的人没确定处理完：不能落到「可见部分已拉完」（spec §2「全部处理完」才写；反目标 2）
