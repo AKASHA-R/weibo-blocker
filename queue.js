@@ -302,14 +302,15 @@
   const storeKey = (myUid) => `wb_queue_${myUid}`;
   const skipKey = (myUid) => `wb_skip_${myUid}`;
 
-  // "不再尝试"名单：{ [uid]: 记入时刻 }。读出时丢掉损坏与过期的条目
+  // "不再尝试"名单：{ [uid]: { at: 记入时刻, k: 'g' 账号不存在 | 'f' 拉黑失败 } }。读出时丢掉损坏与过期的条目
   function reviveSkip(raw, t) {
     const out = {};
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-    for (const k of Object.keys(raw)) {
-      const uid = N(k);
-      const at = raw[k];
-      if (uid && typeof at === 'number' && Number.isFinite(at) && t - at < SKIP_TTL_MS) out[uid] = at;
+    for (const key of Object.keys(raw)) {
+      const uid = N(key);
+      const v = raw[key];
+      const at = v && typeof v === 'object' ? v.at : NaN;
+      if (uid && typeof at === 'number' && Number.isFinite(at) && t - at < SKIP_TTL_MS) out[uid] = { at, k: v.k === 'g' ? 'g' : 'f' };
     }
     return out;
   }
@@ -364,12 +365,14 @@
       skips.set(myUid, m);
       return m;
     }
-    // 入队用：此刻没过期的 uid 集合。读不出来就当没有（名单是旁路，绝不挡住入队）
+    // 入队用：此刻没过期的条目（uid -> 'g' | 'f'）。读不出来就当没有（名单是旁路，绝不挡住入队）
     async function liveSkip(myUid) {
       try {
         const m = await loadSkip(myUid);
         const t = now();
-        return new Set(Object.keys(m).filter((u) => t - m[u] < SKIP_TTL_MS));
+        const out = new Map();
+        for (const u of Object.keys(m)) if (t - m[u].at < SKIP_TTL_MS) out.set(u, m[u].k);
+        return out;
       } catch (e) {
         console.warn('[WB] 读取"不再尝试"名单失败（本次入队不跳过任何人）', e);
         return null;
@@ -383,7 +386,7 @@
         mutate(m, t);
         let keys = Object.keys(m);
         if (keys.length > SKIP_MAX) {
-          keys = keys.sort((a, b) => m[b] - m[a]).slice(0, SKIP_MAX);
+          keys = keys.sort((a, b) => m[b].at - m[a].at).slice(0, SKIP_MAX);
           const kept = {};
           for (const k of keys) kept[k] = m[k];
           skips.set(myUid, kept);
@@ -471,11 +474,14 @@
         case 'get':
           return { state: s };
         case 'enqueue': {
-          const r = enqueue(s, msg.entries, msg.source, now(), await liveSkip(myUid));
-          // 被跳过的人（之前失败过 / 账号不存在）从消息里剔掉：旁路的任务记录读 msg.entries，不该把他们记成"待拉"
+          const skip = await liveSkip(myUid);
+          const r = enqueue(s, msg.entries, msg.source, now(), skip);
+          // 被跳过的人（之前失败过 / 账号不存在）从消息里剔掉：旁路的任务记录读 msg.entries，不该把他们记成"待拉"。
+          // 另附 msg.skipped（uid + 该记成什么状态），任务记录据此把本任务里原本"可补拉"的这些人改掉，免得补拉按钮永远亮着
           if (r.skipped && Array.isArray(msg.entries)) {
             const sk = new Set(r.skippedUids);
             msg.entries = msg.entries.filter((e) => !sk.has(N(e && e.uid)));
+            msg.skipped = r.skippedUids.map((uid) => ({ uid, status: (skip && skip.get(uid) === 'g') ? 'gone' : 'failed' }));
           }
           await commit(myUid, r.state, ctx);
           return { state: r.state, added: r.added, dupes: r.dupes, skipped: r.skipped };
@@ -540,7 +546,7 @@
             if (failedNow || goneNow || tripped) {
               const u = N(msg.uid);
               await updateSkip(myUid, (m, t) => {
-                if (failedNow || goneNow) m[u] = t;
+                if (failedNow || goneNow) m[u] = { at: t, k: goneNow ? 'g' : 'f' };
                 if (tripped) {
                   const k = Math.min(next.consecutiveFail || 0, next.failed.length);
                   for (const f of (k ? next.failed.slice(-k) : [])) delete m[f.uid];

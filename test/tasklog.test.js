@@ -160,7 +160,7 @@ test('recordReport：uid 不在 owner 里时原样返回', () => {
   assert.strictEqual(T.ownerOf(st.index, 1), A_ID);
 });
 
-test('recordClear：所有 queued 与 failed 改为 cleared，owner 清空，其余状态不动', () => {
+test('recordClear：queued 改为 cleared；failed 保持 failed（失败过的人不再放回队列）；owner 清空，其余状态不动', () => {
   let st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3', '4'), [], 10);
   st = enq(st.index, st.peopleByTask, taskB, ent('5', '1'), ['1', '2', '3', '4'], 11);   // B: 5 queued, 1 dup
   let r = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'ok', 12);
@@ -172,8 +172,8 @@ test('recordClear：所有 queued 与 failed 改为 cleared，owner 清空，其
   assert.deepStrictEqual(c.index.owner, {});
   assert.strictEqual(A['1'].status, 'done');
   assert.strictEqual(A['1'].at, 12);
-  assert.deepStrictEqual(A['2'], { label: 'n2', status: 'cleared', at: 99 });
-  assert.strictEqual(A['3'].status, 'cleared');
+  assert.deepStrictEqual(A['2'], { label: 'n2', status: 'failed', at: 13 });
+  assert.deepStrictEqual(A['3'], { label: 'n3', status: 'cleared', at: 99 });
   assert.strictEqual(A['4'].status, 'cleared');
   assert.strictEqual(B['5'].status, 'cleared');
   assert.strictEqual(B['1'].status, 'dup');
@@ -463,14 +463,15 @@ test('createTaskLog.removeTask：store.set 抛错时解析为 removed:false 与�
   assert.ok(store.data[IDX].tasks.some((m) => m.id === A_ID), '写失败时索引不变');
 });
 
-test('removeTask：本任务还有失败的人（仍在队列失败列表里）时拒绝移除，提示先重新入队', () => {
+test('removeTask：本任务还有失败的人（仍在队列失败列表里）时拒绝移除，提示先取消这个任务', () => {
   let s = enq(T.emptyIndex(), {}, task, ent('1', '2'), [], 1);
   let rep = T.recordReport(s.index, s.peopleByTask[A_ID], '1', 'fail', 2);
   rep = T.recordReport(rep.index, rep.people, '2', 'ok', 3);
   const r = T.removeTask(rep.index, A_ID, [], [' 1 ']);
   assert.strictEqual(r.removed, false);
   assert.match(r.reason, /失败/);
-  assert.match(r.reason, /重新入队/);
+  assert.match(r.reason, /取消这个任务/);
+  assert.doesNotMatch(r.reason, /重新入队/, '不再引导用户把失败的人放回队列');
   // 失败列表里已经没有他（例如被清空）时可以移除
   assert.strictEqual(T.removeTask(rep.index, A_ID, [], []).removed, true);
 });
@@ -547,7 +548,7 @@ test('recordEnqueue：同来源再入队没带昵称时，不用空昵称与兜�
 });
 
 // ── 2026-12-19 补拉：取出一个任务里没拉成的人（spec §5.4）──
-test('resumeCandidates：failed / cleared / 记为 queued 但不在队列里的人入选，其余不选', () => {
+test('resumeCandidates：cleared / 记为 queued 但不在队列里的人入选；failed（失败过的人）与其余状态不选', () => {
   const index = { tasks: [{ id: A_ID, kind: 'follows', title: '@X 的关注', targetUid: '8100000003' }], owner: {} };
   const people = {
     1: { label: 'a', status: 'failed', at: 1 }, 2: { label: 'b', status: 'cleared', at: 1 },
@@ -556,7 +557,7 @@ test('resumeCandidates：failed / cleared / 记为 queued 但不在队列里的�
     7: { label: 'g', status: 'skipped', at: 1 }, 8: { label: 'h', status: 'dup', at: 1 }, 9: { label: 'i', status: 'weird', at: 1 },
   };
   const r = T.resumeCandidates(index, people, A_ID, ['4']);          // 4 仍在队列里
-  assert.deepStrictEqual(r.entries, [{ uid: '1', label: 'a' }, { uid: '2', label: 'b' }, { uid: '3', label: 'c' }]);
+  assert.deepStrictEqual(r.entries, [{ uid: '2', label: 'b' }, { uid: '3', label: 'c' }]);
   assert.strictEqual(r.meta.id, A_ID);
 });
 
@@ -630,12 +631,12 @@ test('服务 resumeCandidates：读存储、按队列状态判断待核对，不
   const warns = [];
   const log = T.createTaskLog({ store, warn: (...a) => warns.push(a) });
   const r = await log.resumeCandidates(' 9 ', A_ID, { items: [{ uid: 3 }], failed: [{ uid: '1' }] });
-  assert.deepStrictEqual(r.entries.map((e) => e.uid), ['1', '2']);
-  assert.deepStrictEqual(r.entries[0], { uid: '1', label: 'a' });
+  assert.deepStrictEqual(r.entries.map((e) => e.uid), ['2']);
+  assert.deepStrictEqual(r.entries[0], { uid: '2', label: 'b' });
   assert.strictEqual(r.meta.id, A_ID);
   // 队列状态缺失时按空队列处理：3 也入选
   const r2 = await log.resumeCandidates('9', A_ID, null);
-  assert.deepStrictEqual(r2.entries.map((e) => e.uid), ['1', '2', '3']);
+  assert.deepStrictEqual(r2.entries.map((e) => e.uid), ['2', '3']);
   // 任务不存在
   assert.deepStrictEqual(await log.resumeCandidates('9', B_ID, { items: [] }), { error: '任务不存在或已被移除' });
   // myUid 为空
@@ -663,7 +664,7 @@ test('recordReport：gone → 状态 gone 并移出 owner（看板归到「跳�
 // ── 2026-12-19 合入 main（auto-retry）：gone 不是补拉候选 ──
 test('合入 main：resumeCandidates 不把 gone（账号不存在，已跳过）当候选；上报 gone 后再补拉也取不到他', () => {
   const index = { tasks: [{ id: A_ID, kind: 'follows', title: 't', targetUid: '8100000003' }], owner: {} };
-  const people = { 1: { label: 'a', status: 'gone', at: 1 }, 2: { label: 'b', status: 'failed', at: 1 } };
+  const people = { 1: { label: 'a', status: 'gone', at: 1 }, 2: { label: 'b', status: 'cleared', at: 1 } };
   assert.deepStrictEqual(T.resumeCandidates(index, people, A_ID, []).entries, [{ uid: '2', label: 'b' }]);
 
   const st = T.recordEnqueue(T.emptyIndex(), {}, { task: { kind: 'follows', targetUid: '8100000003' }, source: 's', entries: ent('5', '6'), inQueueBefore: [] }, 1);
@@ -671,4 +672,104 @@ test('合入 main：resumeCandidates 不把 gone（账号不存在，已跳过�
   const id = r.index.tasks[0].id;
   // 6 仍在队列里（不是候选）；5 是 gone（不是候选）
   assert.deepStrictEqual(T.resumeCandidates(r.index, r.people, id, ['6']).entries, []);
+});
+
+
+// ── 2026-12-20：失败的人不再回来 / 取消任务 ─────────────────────────
+test('失败后清空再补拉：失败的人不回来（清空前他是 failed，清空后还是 failed，不是可补拉的 cleared）', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3'), [], 10);
+  let r = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'fail', 11);
+  const c = T.recordClear(r.index, { [A_ID]: r.people }, 20);
+  assert.strictEqual(c.peopleByTask[A_ID]['1'].status, 'failed');
+  assert.deepStrictEqual(T.resumeCandidates(c.index, c.peopleByTask[A_ID], A_ID, []).entries.map((x) => x.uid), ['2', '3']);
+});
+
+test('ownedUids：一个任务此刻负责的人（排队中的 + 失败的），不含已拉完 / 别的任务的人', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3'), [], 10);
+  st = enq(st.index, st.peopleByTask, taskB, ent('5'), ['1', '2', '3'], 11);
+  let r = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'ok', 12);
+  r = T.recordReport(r.index, r.people, '2', 'fail', 13);
+  assert.deepStrictEqual(T.ownedUids(r.index, A_ID).sort(), ['2', '3']);
+  assert.deepStrictEqual(T.ownedUids(r.index, B_ID), ['5']);
+  assert.deepStrictEqual(T.ownedUids(r.index, 'nope'), []);
+  assert.deepStrictEqual(T.ownedUids(null, A_ID), []);
+});
+
+test('recordDrop：从队列拿掉的人 queued → cleared，从失败列表拿掉的人保持 failed；两类人的 owner 都删；别人不动；不改入参', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1', '2', '3', '4'), [], 10);
+  st = enq(st.index, st.peopleByTask, taskB, ent('5'), ['1', '2', '3', '4'], 11);
+  const r = T.recordReport(st.index, st.peopleByTask[A_ID], '1', 'fail', 12);
+  const pbt = { ...st.peopleByTask, [A_ID]: r.people };
+  const snap = deepCopy({ index: r.index, pbt });
+  const d = T.recordDrop(r.index, pbt, [' 2 ', '3'], ['1'], 99);
+  const A = d.peopleByTask[A_ID];
+  assert.deepStrictEqual(A['2'], { label: 'n2', status: 'cleared', at: 99 });
+  assert.deepStrictEqual(A['3'], { label: 'n3', status: 'cleared', at: 99 });
+  assert.strictEqual(A['1'].status, 'failed');
+  assert.strictEqual(A['1'].at, 12);
+  assert.strictEqual(A['4'].status, 'queued');
+  assert.deepStrictEqual(d.index.owner, { 4: A_ID, 5: B_ID });
+  assert.deepStrictEqual(d.changed, [A_ID]);
+  assert.strictEqual(d.index.tasks.find((m) => m.id === A_ID).updatedAt, 99);
+  assert.strictEqual(d.peopleByTask[B_ID], pbt[B_ID], '没动的任务不拷贝');
+  assert.deepStrictEqual({ index: r.index, pbt }, snap);
+  // 没有 owner 的人 / 空名单：原样返回
+  assert.strictEqual(T.recordDrop(r.index, pbt, ['77'], [], 99).index, r.index);
+  assert.strictEqual(T.recordDrop(r.index, pbt, null, null, 99).index, r.index);
+});
+
+test('服务：队列 drop 提交后，任务记录把被拿掉的人改成 cleared / 保持 failed，并清 owner；ownedUids 读得到', async () => {
+  const store = memStore();
+  const warns = [];
+  const log = T.createTaskLog({ store, warn: (...a) => warns.push(a), now: () => 50 });
+  let s = Q.emptyState();
+  const e1 = qEnqueue(s, task, ent('1', '2', '3')); s = e1.after;
+  log.onQueueCommit(e1.evt);
+  const r1 = qReport(s, '1', 'fail'); s = r1.after;
+  log.onQueueCommit(r1.evt);
+  await log.idle('9');
+  assert.deepStrictEqual((await log.ownedUids('9', A_ID)).uids.sort(), ['1', '2', '3']);
+  assert.deepStrictEqual(await log.ownedUids('9', 'nope'), { error: '任务不存在或已被移除' });
+  assert.deepStrictEqual(await log.ownedUids('', A_ID), { error: 'myUid 为空' });
+  const before = s;
+  s = Q.dropUids(s, ['1', '2']).state;
+  log.onQueueCommit({ op: 'drop', myUid: '9', msg: { op: 'drop', myUid: '9', uids: ['1', '2'] }, before, after: s });
+  await log.idle('9');
+  assert.deepStrictEqual(warns, []);
+  const P = store.data[PK(A_ID)].people;
+  assert.strictEqual(P['1'].status, 'failed');
+  assert.strictEqual(P['2'].status, 'cleared');
+  assert.strictEqual(P['3'].status, 'queued');
+  assert.deepStrictEqual(store.data[IDX].owner, { 3: A_ID });
+  assert.deepStrictEqual((await log.ownedUids('9', A_ID)).uids, ['3']);
+});
+
+test('recordEnqueue：入队时被跳过的人（之前失败过 / 账号不存在）——本任务里原本可补拉的记录改成对应状态，不再可补拉；没记录的人不新建', () => {
+  const index = { tasks: [{ id: A_ID, kind: 'follows', title: '@X 的关注', targetUid: '8100000003', createdAt: 1, updatedAt: 1 }], owner: { 3: A_ID } };
+  const people = {
+    1: { label: 'a', status: 'cleared', at: 1 }, 2: { label: 'b', status: 'cleared', at: 1 },
+    3: { label: 'c', status: 'queued', at: 1 },                 // 记为待拉但已不在队列里（待核对）
+    4: { label: 'd', status: 'done', at: 1 },
+  };
+  const r = T.recordEnqueue(index, people, {
+    task, source: 's', entries: [], inQueueBefore: [],
+    skipped: [{ uid: '1', status: 'gone' }, { uid: ' 2 ', status: 'failed' }, { uid: '3', status: 'gone' },
+      { uid: '4', status: 'gone' }, { uid: '5', status: 'gone' }, { uid: '6', status: 'weird' }, null],
+  }, 50);
+  assert.deepStrictEqual(r.people['1'], { label: 'a', status: 'gone', at: 50 });
+  assert.deepStrictEqual(r.people['2'], { label: 'b', status: 'failed', at: 50 });
+  assert.deepStrictEqual(r.people['3'], { label: 'c', status: 'gone', at: 50 });
+  assert.deepStrictEqual(r.people['4'], { label: 'd', status: 'done', at: 1 }, '已拉黑的人不改');
+  assert.strictEqual(r.people['5'], undefined, '没记录的人不新建');
+  assert.strictEqual(r.people['6'], undefined);
+  assert.deepStrictEqual(r.index.owner, {}, '待核对的 3 不再归这个任务负责');
+  assert.deepStrictEqual(T.resumeCandidates(r.index, r.people, A_ID, []).entries, []);
+  assert.strictEqual(people['1'].status, 'cleared', '不改入参');
+});
+
+test('recordEnqueue：仍在队列里的人即使出现在 skipped 里也不改（防御：队列说了算）', () => {
+  let st = enq(T.emptyIndex(), {}, task, ent('1'), [], 10);
+  const r = T.recordEnqueue(st.index, st.peopleByTask[A_ID], { task, source: 's', entries: [], inQueueBefore: ['1'], skipped: [{ uid: '1', status: 'gone' }] }, 20);
+  assert.strictEqual(r.people['1'].status, 'queued');
+  assert.strictEqual(r.index.owner['1'], A_ID);
 });

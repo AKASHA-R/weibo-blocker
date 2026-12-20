@@ -12,7 +12,7 @@
 // 3. 任务看板（docs/superpowers/specs/2026-12-19-task-dashboard-design.md）：
 //    - 任务记录（tasklog.js）是队列的旁路：队列服务每次提交后经 onCommit 回调更新，写失败只告警。
 //    - 看板页面（本扩展的 dashboard.html）走独立的 {type:'wb-dash'} 消息，只能暂停/继续/失败重新入队/
-//      移除任务记录/补拉一个任务剩下的人；它没有标签页执行权，不能 claim/next/report/sleep/clear。
+//      移除任务记录/补拉一个任务剩下的人/取消一个任务（把它还在队列里的人拿掉）；它没有标签页执行权，不能 claim/next/report/sleep/clear。
 //      看板不能发入队名单（不能 enqueue）：只能发 resumeTask{taskId}，名单由后台从任务记录取。
 //    - wb-queue 消息必须来自微博页面（sender.url），看板即使在标签页里打开也不能冒充执行标签页。
 //    - 内容脚本发 {type:'wb-open-dashboard'} 请后台代开看板（内容脚本不能直接开扩展页面）。
@@ -91,6 +91,8 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     const tabId = sender.tab && sender.tab.id;
     if (tabId == null) return { error: '队列消息必须来自微博标签页' };
     if (!deps.queue) return { error: '队列服务不可用' };
+    // drop（按人从队列拿掉）只能经看板的 cancelTask 走到，名单由后台从任务记录取；页面不能直接指定拿掉谁
+    if (msg.op === 'drop') return { error: '不允许的队列操作：drop' };
     rememberLastUid(msg.myUid, deps);
     try {
       return await deps.queue.handle(msg, tabId);
@@ -125,6 +127,7 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
     const op = msg.op;
     if (op === 'removeTask') return removeTaskFromDash(msg, deps);
     if (op === 'resumeTask') return resumeTaskFromDash(msg, deps);
+    if (op === 'cancelTask') return cancelTaskFromDash(msg, deps);
     if (op === 'dismissSweep') return dismissSweepFromDash(msg, deps);
     if (!DASH_QUEUE_OPS.has(op)) return { error: `看板不允许的操作：${op}` };
     if (!deps.queue) return { error: '队列服务不可用' };
@@ -174,7 +177,33 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
       const { source, task } = TL.resumeEnqueueArgs(c.meta);
       const r = await deps.queue.handle({ op: 'enqueue', myUid, entries: c.entries, source, ...(task ? { task } : {}) }, DASHBOARD_TAB_ID);
       if (!r || r.error) return { error: (r && r.error) || '入队失败' };
-      return { added: r.added, dupes: r.dupes, status: (r.state || g.state).status };
+      // skipped（之前失败过 / 账号不存在，这次没放回的人）只在大于 0 时带上
+      const reply = { added: r.added, dupes: r.dupes, status: (r.state || g.state).status };
+      if (Number(r.skipped) > 0) reply.skipped = Number(r.skipped);
+      return reply;
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
+    }
+  }
+
+  // 取消这个任务（2026-12-20 用户：「允许跳过某个任务或者直接取消某个任务，然后把剩下那些失败的就直接不处理了」）：
+  // 把这个任务此刻负责的人（还在排队的 + 失败名单里的）从队列拿掉。只读 msg.taskId 与 msg.myUid——
+  // 拿掉谁由后台从任务记录取（tasklog.ownedUids），消息里夹带的 uids 一律不读。不解除暂停、不撤销已拉黑的人。
+  // 回复只带 { removed, removedFailed, status }；任何失败回 { error }。
+  async function cancelTaskFromDash(msg, deps) {
+    try {
+      const taskId = msg.taskId;
+      if (typeof taskId !== 'string' || !taskId) return { error: '任务 id 为空' };
+      const myUid = N(msg.myUid);
+      if (!myUid) return { error: 'myUid 为空' };
+      if (!deps.queue) return { error: '队列服务不可用' };
+      if (!deps.tasklog || typeof deps.tasklog.ownedUids !== 'function') return { error: '任务记录服务不可用' };
+      const o = await deps.tasklog.ownedUids(myUid, taskId);
+      if (!o || o.error) return { error: (o && o.error) || '读取任务记录失败' };
+      if (!Array.isArray(o.uids)) return { error: '读取任务记录失败：无名单' };
+      const r = await deps.queue.handle({ op: 'drop', myUid, uids: o.uids }, DASHBOARD_TAB_ID);
+      if (!r || r.error) return { error: (r && r.error) || '取消失败' };
+      return { removed: Number(r.removed) || 0, removedFailed: Number(r.removedFailed) || 0, status: r.state ? r.state.status : undefined };
     } catch (e) {
       return { error: String((e && e.message) || e) };
     }

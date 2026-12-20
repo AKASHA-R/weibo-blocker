@@ -849,7 +849,7 @@ test('不再尝试：失败 / 账号不存在的人记进 wb_skip；之后入队
   await runOne(svc, 2, 'gone', '用户不存在');
   await runOne(svc, 3, 'ok');
   assert.deepStrictEqual(Object.keys(store.data[SKIP]).sort(), ['1', '2']);
-  assert.strictEqual(store.data[SKIP]['1'], now());
+  assert.deepStrictEqual(store.data[SKIP], { 1: { at: now(), k: 'f' }, 2: { at: now(), k: 'g' } });
   await svc.handle({ op: 'clear', ...U }, 1);
   assert.deepStrictEqual(Object.keys(store.data[SKIP]).sort(), ['1', '2'], '清空不清"不再尝试"名单');
   const r = await svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2, 3, 4), source: 's2' }, 1);
@@ -880,6 +880,14 @@ test('不再尝试：被跳过的人不会出现在给任务记录的入队消�
   assert.strictEqual(events.length, 1);
   assert.deepStrictEqual(events[0].msg.entries.map((x) => x.uid), ['2', '3'], '1 被跳过；2 是重复，照旧交给任务记录判断');
   assert.strictEqual(events[0].reply.skipped, 1);
+  assert.deepStrictEqual(events[0].msg.skipped, [{ uid: '1', status: 'failed' }], '附上被跳过的人和该记成的状态');
+  // 账号不存在的人被跳过时标 gone
+  await runOne(svc, 2, 'gone');
+  await runOne(svc, 3, 'ok');
+  events.length = 0;
+  await svc.handle({ op: 'enqueue', ...U, entries: ents(2, 4), source: 's3' }, 1);
+  assert.deepStrictEqual(events[0].msg.skipped, [{ uid: '2', status: 'gone' }]);
+  assert.deepStrictEqual(events[0].msg.entries.map((x) => x.uid), ['4']);
 });
 
 test('不再尝试：没收到回应的人第 1 次只是排到队尾，不记；第 2 次仍没回应（进失败列表）才记', async () => {
@@ -956,7 +964,7 @@ test('不再尝试：名单损坏（不是对象 / 值不是数字）当成没�
   const r = await svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2), source: 's' }, 1);
   assert.strictEqual(r.added, 2);
   const h2 = setup();
-  h2.store.data[SKIP] = { 1: 'abc', 2: null, 3: Infinity };
+  h2.store.data[SKIP] = { 1: 'abc', 2: null, 3: { at: Infinity, k: 'g' }, 4: 12345, 5: { k: 'g' } };
   assert.strictEqual((await h2.svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2, 3), source: 's' }, 1)).added, 3);
 
   const h3 = setup();

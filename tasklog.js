@@ -108,7 +108,7 @@
   //   本次重新入队，队列会把他从失败列表收回），返回 moved: { uid: 原任务 id }，由调用方把原任务里的
   //   这个人改记为 dup。
   function recordEnqueue(index, people, opts, now) {
-    const { task, source, entries, inQueueBefore } = opts || {};
+    const { task, source, entries, inQueueBefore, skipped } = opts || {};
     const taskId = taskIdFor(task, source);
     const inQ = new Set((inQueueBefore || []).map(N));
     const seen = new Set();
@@ -143,6 +143,18 @@
         idx.owner[uid] = taskId;
       }
     }
+    // 入队时被队列跳过的人（之前失败过 / 账号不存在，queue.js 的"不再尝试"）：本任务里原本可补拉的记录
+    // （cleared，或记为 queued 但已不在队列里）改成对应状态——否则「继续这个任务」永远亮着却放不回任何人。
+    // 没有记录的人不新建（用户：「把这个人从任务里面删掉」）；已拉黑 / 仍在队列里的人不动。
+    for (const sk of Array.isArray(skipped) ? skipped : []) {
+      const uid = N(sk && sk.uid);
+      const status = sk && sk.status;
+      if (!uid || (status !== 'gone' && status !== 'failed') || inQ.has(uid)) continue;
+      const cur = p[uid];
+      if (!cur || (cur.status !== 'cleared' && cur.status !== 'queued')) continue;
+      p[uid] = { ...cur, status, at: now };
+      if (idx.owner[uid] === taskId) delete idx.owner[uid];
+    }
     const meta = mergeMeta(existing >= 0 ? idx.tasks[existing] : null, taskId, task, source, now);
     if (existing >= 0) idx.tasks[existing] = meta; else idx.tasks.push(meta);
     return { index: idx, people: p, taskId, moved };
@@ -171,7 +183,9 @@
     return { index: idx, people: p };
   }
 
-  // 清空：队列的 clearQueue 同时清掉 items 与失败列表，所以 queued 与 failed 都记为 cleared
+  // 清空：队列的 clearQueue 同时清掉 items 与失败列表。排队中的人（queued）记为 cleared（可补拉）；
+  // 失败的人保持 failed——失败过的人不再自动放回队列（2026-12-20 用户：「之前失败的人就不要再拉了」），
+  // 记成 cleared 会让「继续这个任务」又把他们带回来。两类人的 owner 都清掉。
   function recordClear(index, peopleByTask, now) {
     const out = { ...(peopleByTask || {}) };
     const changed = new Set();
@@ -179,7 +193,7 @@
       const p = out[taskId] || {};
       let next = null;
       for (const uid of Object.keys(p)) {
-        if (!OWNED.has(p[uid] && p[uid].status)) continue;
+        if (!(p[uid] && p[uid].status === 'queued')) continue;
         if (!next) next = { ...p };
         next[uid] = { ...p[uid], status: 'cleared', at: now };
       }
@@ -211,6 +225,43 @@
     return { index: idx, peopleByTask: out };
   }
 
+  // 按人从队列拿掉（看板「取消这个任务」，队列服务的 drop）：droppedItems = 从队列 items 里拿掉的人，
+  // droppedFailed = 从失败列表里拿掉的人。前者 queued → cleared（之后可点「继续这个任务」放回来）；
+  // 后者保持 failed（不再处理）。两类人的 owner 都删掉。
+  function recordDrop(index, peopleByTask, droppedItems, droppedFailed, now) {
+    const out = { ...(peopleByTask || {}) };
+    const idx = copyIndex(index);
+    const changed = new Set();
+    let touched = false;
+    const each = (list, fn) => {
+      for (const raw of list || []) {
+        const uid = N(raw);
+        const taskId = ownerOf(idx, uid);
+        if (!taskId) continue;
+        delete idx.owner[uid];
+        touched = true;
+        fn(uid, taskId);
+      }
+    };
+    each(droppedItems, (uid, taskId) => {
+      const cur = out[taskId] && out[taskId][uid];
+      if (!cur || cur.status !== 'queued') return;
+      if (!changed.has(taskId)) out[taskId] = { ...out[taskId] };
+      out[taskId][uid] = { ...cur, status: 'cleared', at: now };
+      changed.add(taskId);
+    });
+    each(droppedFailed, () => {});
+    if (!touched) return { index, peopleByTask: out, changed: [] };
+    idx.tasks = touchTasks(idx.tasks, changed, now);
+    return { index: idx, peopleByTask: out, changed: [...changed] };
+  }
+
+  // 一个任务此刻负责的人（owner 指向它的 uid）：排队中的和失败的。看板「取消这个任务」用。
+  function ownedUids(index, taskId) {
+    const owner = (index && index.owner && typeof index.owner === 'object') ? index.owner : {};
+    return Object.keys(owner).filter((uid) => owner[uid] === taskId).map(N).filter(Boolean);
+  }
+
   // 移除任务：只要本任务名下没有「仍在队列 items 里」的人即可移除。
   // 记录为 queued 却已不在队列里的人（待核对）不挡移除。
   // queueFailedUids：队列失败列表里的 uid。本任务名下还有失败者时拒绝移除——移除会删掉他们的 owner，
@@ -222,10 +273,10 @@
     const inQ = new Set((queueItemUids || []).map(N));
     const owner = index.owner || {};
     const pending = Object.keys(owner).filter((uid) => owner[uid] === taskId && inQ.has(uid)).length;
-    if (pending) return { index, removed: false, reason: `该任务还有 ${pending} 人在队列里等待拉黑，处理完后才能移除` };
+    if (pending) return { index, removed: false, reason: `该任务还有 ${pending} 人在队列里等待拉黑，处理完或点「取消这个任务」后才能移除` };
     const inFailed = new Set((queueFailedUids || []).map(N));
     const failed = Object.keys(owner).filter((uid) => owner[uid] === taskId && inFailed.has(uid)).length;
-    if (failed) return { index, removed: false, reason: `该任务还有 ${failed} 人拉黑失败，请先点「失败的重新入队」处理完再移除` };
+    if (failed) return { index, removed: false, reason: `该任务还有 ${failed} 人在队列的失败名单里，请先点「取消这个任务」再移除` };
     const idx = copyIndex(index);
     idx.tasks = idx.tasks.filter((m) => m.id !== taskId);
     for (const uid of Object.keys(idx.owner)) if (idx.owner[uid] === taskId) delete idx.owner[uid];
@@ -233,7 +284,9 @@
   }
 
   // 补拉（spec 2026-12-19-dashboard-v2-and-resume §5.4）：取出一个任务里可以放回队列的人。
-  // 入选：failed、cleared，以及记为 queued 但已不在队列 items 里的人（待核对）。按 people 的键序。
+  // 入选：cleared，以及记为 queued 但已不在队列 items 里的人（待核对）。按 people 的键序。
+  // 失败的人（failed）不入选（2026-12-20 用户：「只要失败一次就直接跳过，把这个人从任务里面删掉」）——
+  // 以前入选，结果每次补拉都把同一批拉不动的人放回队头。想再试只有队列小条 / 看板顶栏的「失败的重新入队」。
   // 只读：不改任何状态——放回队列后由 onCommit → recordEnqueue 照常记回 queued。
   function resumeCandidates(index, people, taskId, queueItemUids) {
     const meta = index && (index.tasks || []).find((m) => m && m.id === taskId);
@@ -247,7 +300,7 @@
       const rec = p[raw];
       if (!uid || !rec || seen.has(uid)) continue;
       const s = rec.status;
-      if (s === 'failed' || s === 'cleared' || (s === 'queued' && !inQ.has(uid))) {
+      if (s === 'cleared' || (s === 'queued' && !inQ.has(uid))) {
         seen.add(uid);
         entries.push({ uid, label: String(rec.label || '') });
       }
@@ -271,7 +324,7 @@
 
   const indexKey = (myUid) => `wb_tasks_${myUid}`;
   const peopleKey = (myUid, taskId) => `wb_task_${myUid}_${taskId}`;
-  const HANDLED_OPS = new Set(['enqueue', 'report', 'clear', 'requeueFailed']);
+  const HANDLED_OPS = new Set(['enqueue', 'report', 'clear', 'requeueFailed', 'drop']);
 
   function reviveIndex(raw) {
     if (!raw || typeof raw !== 'object') return emptyIndex();
@@ -333,6 +386,7 @@
         const cur = known ? await loadPeople(myUid, [taskId]) : { [taskId]: {} };
         const r = recordEnqueue(index, cur[taskId], {
           task: msg.task, source: msg.source, entries: msg.entries, inQueueBefore: before.map((i) => i.uid),
+          skipped: msg.skipped,
         }, now);
         if (r.index === index) return;
         const byTask = { [taskId]: r.people };
@@ -355,6 +409,17 @@
         const cur = await loadPeople(myUid, ids);
         const r = recordClear(index, cur, now);
         await save(myUid, r.index, r.peopleByTask, Object.keys(r.peopleByTask));
+      } else if (op === 'drop') {
+        const uidsOf = (st, k) => ((st && st[k]) || []).map((x) => N(x && x.uid));
+        const left = new Set(uidsOf(evt.after, 'items')), leftF = new Set(uidsOf(evt.after, 'failed'));
+        const droppedItems = uidsOf(evt.before, 'items').filter((u) => !left.has(u));
+        const droppedFailed = uidsOf(evt.before, 'failed').filter((u) => !leftF.has(u));
+        const ids = droppedItems.concat(droppedFailed).map((u) => ownerOf(index, u)).filter(Boolean);
+        if (!ids.length) return;
+        const cur = await loadPeople(myUid, ids);
+        const r = recordDrop(index, cur, droppedItems, droppedFailed, now);
+        if (r.index === index) return;
+        await save(myUid, r.index, r.peopleByTask, r.changed);
       } else if (op === 'requeueFailed') {
         const after = new Set(((evt.after && evt.after.items) || []).map((i) => N(i.uid)));
         const uids = ((evt.before && evt.before.failed) || []).map((f) => N(f.uid)).filter((u) => after.has(u));
@@ -420,18 +485,32 @@
       });
     }
 
+    // 看板「取消这个任务」：这个任务此刻负责的人（排队中的 + 失败的）。只读，挂在串行链上。
+    function ownedUidsFor(myUid, taskId) {
+      const u = N(myUid);
+      if (!u) return Promise.resolve({ error: 'myUid 为空' });
+      return serial(u, async () => {
+        const index = await loadIndex(u);
+        if (!index.tasks.some((m) => m.id === taskId)) return { error: '任务不存在或已被移除' };
+        return { uids: ownedUids(index, taskId) };
+      }).catch((e) => {
+        warn('读取任务记录失败', e);
+        return { error: `读取任务记录失败：${String((e && e.message) || e)}` };
+      });
+    }
+
     // 等待串行链跑完（测试用）：不给 myUid 时等所有账号
     function idle(myUid) {
       if (myUid != null) return chains.get(N(myUid)) || Promise.resolve();
       return Promise.all([...chains.values()]).then(() => {});
     }
 
-    return { onQueueCommit, removeTask: removeTaskFor, resumeCandidates: resumeCandidatesFor, idle };
+    return { onQueueCommit, removeTask: removeTaskFor, resumeCandidates: resumeCandidatesFor, ownedUids: ownedUidsFor, idle };
   }
 
   const api = {
-    emptyIndex, taskIdFor, ownerOf, recordToday, recordEnqueue, recordReport, recordClear, recordRequeue, removeTask,
-    resumeCandidates, resumeEnqueueArgs, createTaskLog,
+    emptyIndex, taskIdFor, ownerOf, recordToday, recordEnqueue, recordReport, recordClear, recordRequeue, recordDrop, removeTask,
+    ownedUids, resumeCandidates, resumeEnqueueArgs, createTaskLog,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
