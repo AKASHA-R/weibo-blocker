@@ -1,5 +1,5 @@
 'use strict';
-// 主页一键抓取（关注 + 有赞帖子点赞者）的合并与入口编排。
+// 主页一键抓取（有赞帖子点赞者；TA 的关注勾了才抓）的合并与入口编排。
 // 设计：docs/superpowers/specs/2026-12-19-profile-sweep-design.md；计划 Task 2。
 const test = require('node:test');
 const assert = require('node:assert');
@@ -465,13 +465,16 @@ test('sweepCall：消息形状；lastError / 无回复 / 回复带 error 都 rej
   }
 });
 
-// 直接调 runProfileSweep 时默认勾两个来源（opts.pick 可改）；opts.sweepOpts === null 表示真的不传 opts
+// 直接调 runProfileSweep 时默认勾两个来源（opts.pick 可改，null = 不传 pick）；opts.sweepOpts === null 表示真的不传 opts
+// 续抓时关注还没抓完会弹选项框；既有续抓测试钉的是「用户在框里两个都勾了」的行为，显式传 TICK_BOTH
+const TICK_BOTH = { confirmed: true, follows: true, likers: true, n: '' };
 function sweepOptsOf(opts) {
   if (opts.sweepOpts === null) return undefined;
+  if (opts.pick === null) return { ...opts.sweepOpts };
   return { pick: opts.pick || BOTH, ...opts.sweepOpts };
 }
 
-// 续抓流程的跑法：默认经 runProfileSweep；opts.entry 时经 runProfileSweepEntry（含解析目标 / 问 N）
+// 续抓流程的跑法：默认经 runProfileSweep；opts.entry 时经 runProfileSweepEntry（含解析目标 / 弹选项框）
 async function runSweepR(extra, opts = {}) {
   const log = { calls: [], modal: [], scan: [], paginate: [], likers: [], msgs: [], confirms: [], prompts: [], options: [], sweep: [], warns: [] };
   const restore = ui._setDeps(sweepDeps(log, {
@@ -668,7 +671,7 @@ test('续抓：记录的 targetUid 与解析出的目标不一致 → 当作没�
 test('续抓：只剩关注 / 关注 + 帖子 两种确认文案逐字一致', async () => {
   const onlyFollows = { ...RESUME, friendsCount: 50,
     sources: RESUME.sources.map((s) => ({ ...s, status: s.kind === 'follows' ? 'pending' : 'done' })) };
-  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: onlyFollows } });
+  const log = await runSweepR({}, { entry: true, options: TICK_BOTH, sweepOpts: { resume: onlyFollows } });
   assert.deepStrictEqual(log.confirms, ['上次没抓完：还剩关注，预计最多约 50 人。继续抓取？']);
   assert.deepStrictEqual(log.paginate, ['8100000004']);
   assert.deepStrictEqual(log.likers, []);
@@ -676,7 +679,7 @@ test('续抓：只剩关注 / 关注 + 帖子 两种确认文案逐字一致', a
 
   // 关注数未知 → 按 200 估；关注数超过 200 → 封顶 200
   for (const friendsCount of [null, 560]) {
-    const l = await runSweepR({}, { entry: true, sweepOpts: { resume: { ...onlyFollows, friendsCount } } });
+    const l = await runSweepR({}, { entry: true, options: TICK_BOTH, sweepOpts: { resume: { ...onlyFollows, friendsCount } } });
     assert.deepStrictEqual(l.confirms, ['上次没抓完：还剩关注，预计最多约 200 人。继续抓取？']);
   }
 
@@ -685,7 +688,7 @@ test('续抓：只剩关注 / 关注 + 帖子 两种确认文案逐字一致', a
     { key: 'likers:5002', kind: 'likers', mid: '5002', mblogid: 'B5002', likes: 30, status: 'pending', fails: 0 },
     { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'B5001', likes: 1570, status: 'done', fails: 0 },
   ] };
-  const log2 = await runSweepR({}, { entry: true, sweepOpts: { resume: both } });
+  const log2 = await runSweepR({}, { entry: true, options: TICK_BOTH, sweepOpts: { resume: both } });
   assert.deepStrictEqual(log2.confirms, ['上次没抓完：还剩关注、1 条帖子，预计最多约 80 人。继续抓取？']);
   // 顺序与记录一致：关注在前
   assert.deepStrictEqual(log2.paginate, ['8100000004']);
@@ -724,7 +727,7 @@ test('续抓的帖子来源 title / subject 与普通流程同口径（同一条
   assert.strictEqual(tasklog.taskIdFor(r5001.task, 'x'), 'likers:B5001');
   // 续抓剩关注时，关注组同样同口径
   const onlyFollows = { ...RESUME, sources: RESUME.sources.map((s) => ({ ...s, status: s.kind === 'follows' ? 'pending' : 'done' })) };
-  const rf = (await runSweepR({}, { entry: true, sweepOpts: { resume: onlyFollows } })).calls[0].args;
+  const rf = (await runSweepR({}, { entry: true, options: TICK_BOTH, sweepOpts: { resume: onlyFollows } })).calls[0].args;
   assert.strictEqual(rf.source, normal.calls[0].args.source);
   assert.deepStrictEqual(rf.task, normal.calls[0].args.task);
 });
@@ -777,7 +780,7 @@ const BAD_SHAPES = {
 };
 
 test('续抓计划不信任记录形状：只留合法的关注（至多一个）与数字 mid 的帖子，确认框与预计人数按过滤后的算，丢弃只告警一次', async () => {
-  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: BAD_SHAPES } });
+  const log = await runSweepR({}, { entry: true, options: TICK_BOTH, sweepOpts: { resume: BAD_SHAPES } });
   assert.deepStrictEqual(log.prompts, []);
   assert.deepStrictEqual(log.paginate, ['8100000004']);
   assert.deepStrictEqual(log.likers.map((l) => l.mid), ['7']);
@@ -789,7 +792,7 @@ test('续抓计划不信任记录形状：只留合法的关注（至多一个�
 });
 
 test('续抓：mblogid 为空的帖子来源，task.postId 与入队标题用 mid（与普通流程 p.mblogid || p.mid 同口径）', async () => {
-  const log = await runSweepR({}, { entry: true, sweepOpts: { resume: BAD_SHAPES } });
+  const log = await runSweepR({}, { entry: true, options: TICK_BOTH, sweepOpts: { resume: BAD_SHAPES } });
   const p = log.calls.find((c) => c.args.task.kind === 'likers').args;
   assert.strictEqual(p.task.postId, '7');
   assert.strictEqual(p.source, 'UID 8100000004 的微博 7（mid 7）的点赞者');
@@ -946,6 +949,12 @@ test('T1.1 normalizeSweepPick：缺省与非法输入都不含关注；只有严
   assert.deepStrictEqual(ui.normalizeSweepPick({ follows: true }), { follows: true, likers: false });
   assert.deepStrictEqual(ui.normalizeSweepPick({ likers: true }), { follows: false, likers: true });
   assert.deepStrictEqual(ui.normalizeSweepPick({ follows: false, likers: false }), { follows: false, likers: false });
+  // 只读对象自有的属性：原型链上继承来的 follows / likers 不算（生产里走不到，判据只收紧）
+  assert.deepStrictEqual(ui.normalizeSweepPick(Object.assign(Object.create({ follows: true }), { likers: true })), D);
+  assert.deepStrictEqual(ui.normalizeSweepPick(Object.create({ follows: true, likers: true })), D);
+  assert.deepStrictEqual(ui.normalizeSweepPick(Object.assign(Object.create({ likers: true }), { follows: true })), { follows: true, likers: false });
+  // 带了键但值不是严格 true：该项不勾（不落到缺省上）
+  assert.deepStrictEqual(ui.normalizeSweepPick({ follows: 'true' }), { follows: false, likers: false });
   for (const v of [1, 'true', 'yes', {}, []]) {
     assert.strictEqual(ui.normalizeSweepPick({ follows: v, likers: true }).follows, false);
     assert.strictEqual(ui.normalizeSweepPick({ follows: true, likers: v }).likers, false);
@@ -1045,11 +1054,53 @@ test('T1.7 两个都勾：确认框逐字不变（旧行为），入队结果两
   assert.match(noLikes.last, /^已加入队列 1 人（关注 1），后台每秒拉黑 1 个/);
 });
 
-test('T1.8 续抓不读 pick：续的是记录里 pending 的来源', async () => {
-  const log = await runSweepR({}, { sweepOpts: { resume: RESUME, pick: { follows: true } } });
-  assert.deepStrictEqual(log.paginate, []);
-  assert.deepStrictEqual(log.likers.map((l) => l.mid), ['5001', '5002']);
-  assert.match(log.last, /^已加入队列 2 人（帖子 2 条共 2），后台每秒拉黑 1 个/);
+// 续抓记录：关注与 1 条帖子都还没抓完（2.6.x 的记录里关注是被强制放进去的，用户从没勾过）
+const RESUME_BOTH = { ...RESUME, friendsCount: 50, sources: [
+  { key: 'follows', kind: 'follows', status: 'pending', fails: 0 },
+  { key: 'likers:5002', kind: 'likers', mid: '5002', mblogid: 'B5002', likes: 30, status: 'pending', fails: 0 },
+  { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'B5001', likes: 1570, status: 'done', fails: 0 },
+] };
+const RESUME_FOLLOWS = { ...RESUME_BOTH, sources: RESUME_BOTH.sources.map((x) => (x.key === 'likers:5002' ? { ...x, status: 'done' } : x)) };
+
+test('T1.8 续抓也只抓勾了的来源：没勾关注（含不传 pick）就不抓关注，关注留在记录里', async () => {
+  for (const pick of [{ likers: true }, null, { follows: 1, likers: true }]) {
+    const log = await runSweepR({}, { pick, sweepOpts: { resume: RESUME_BOTH } });
+    assert.deepStrictEqual(log.paginate, [], JSON.stringify(pick));
+    assert.deepStrictEqual(log.likers.map((l) => l.mid), ['5002']);
+    assert.deepStrictEqual(log.confirms, ['上次没抓完：还剩 1 条帖子，预计最多约 30 人。TA 的关注没有勾选，这次不抓。继续抓取？']);
+    assert.strictEqual(log.modal[0].opts.subject, `${NAME}的 1 条有赞微博的点赞者`);
+    assert.deepStrictEqual(log.calls.map((c) => c.args.task.kind), ['likers']);
+    // 关注没尝试 → 不记 done，仍是 pending，之后可以再勾上续抓
+    assert.deepStrictEqual(log.marks, [[done('likers:5002')]]);
+    assert.match(log.last, /^已加入队列 1 人（帖子 1 条共 1），后台每秒拉黑 1 个/);
+  }
+  // 只勾关注：只续关注，帖子留着
+  const f = await runSweepR({}, { pick: { follows: true }, sweepOpts: { resume: RESUME_BOTH } });
+  assert.deepStrictEqual(f.paginate, ['8100000004']);
+  assert.deepStrictEqual(f.likers, []);
+  assert.deepStrictEqual(f.confirms, ['上次没抓完：还剩关注，预计最多约 50 人。另有 1 条帖子没有勾选，这次不抓。继续抓取？']);
+  assert.deepStrictEqual(f.marks, [[done('follows')]]);
+  // 两个都勾：与改动前逐字相同
+  const b = await runSweepR({}, { pick: BOTH, sweepOpts: { resume: RESUME_BOTH } });
+  assert.deepStrictEqual(b.confirms, ['上次没抓完：还剩关注、1 条帖子，预计最多约 80 人。继续抓取？']);
+  assert.deepStrictEqual(b.paginate, ['8100000004']);
+  // 关注已抓完的记录不受 pick.follows 影响
+  const r = await runSweepR({}, { pick: { follows: true, likers: true }, sweepOpts: { resume: RESUME } });
+  assert.deepStrictEqual(r.paginate, []);
+  assert.deepStrictEqual(r.likers.map((l) => l.mid), ['5001', '5002']);
+  assert.match(r.last, /^已加入队列 2 人（帖子 2 条共 2），后台每秒拉黑 1 个/);
+});
+
+test('T1.8b 续抓：勾的来源里没有没抓完的 / 两个都没勾 → 一个请求都不发', async () => {
+  let wl = 0;
+  const deps = { buildMyWhitelist: async () => { wl++; return new Set(); } };
+  const a = await runSweepR(deps, { pick: { likers: true }, sweepOpts: { resume: RESUME_FOLLOWS } });
+  assert.deepStrictEqual([a.paginate, a.likers, a.confirms, a.calls, a.ops, a.modal], [[], [], [], [], [], []]);
+  assert.strictEqual(a.last, '没有勾选上次没抓完的来源，已取消');
+  const b = await runSweepR(deps, { pick: { follows: false, likers: false }, sweepOpts: { resume: RESUME_BOTH } });
+  assert.deepStrictEqual([b.paginate, b.likers, b.confirms, b.calls, b.ops, b.modal], [[], [], [], [], [], []]);
+  assert.strictEqual(b.last, '没有选择任何来源，已取消');
+  assert.strictEqual(wl, 0);
 });
 
 test('T1.9 buildSweepRecord：没勾关注（含缺省）时来源里没有关注', () => {
@@ -1058,6 +1109,9 @@ test('T1.9 buildSweepRecord：没勾关注（含缺省）时来源里没有关�
     assert.deepStrictEqual(ui.buildSweepRecord(TARGET, picked, '/u/8100000004', pick).sources.map((s) => s.key), ['likers:5001']);
   }
   assert.deepStrictEqual(ui.buildSweepRecord(TARGET, [], '/u/8100000004', { follows: true }).sources.map((s) => s.key), ['follows']);
+  for (const pick of [undefined, { likers: true }, { follows: false, likers: false }]) {
+    assert.deepStrictEqual(ui.buildSweepRecord(TARGET, [], '/u/8100000004', pick).sources, []);
+  }
 });
 
 // ── 入口：选项框取代 prompt ──
@@ -1116,4 +1170,58 @@ test('T2.4 选项框开着时页面跳走：点了下一步也不抓', async () 
   } });
   assert.deepStrictEqual(NOTHING(log), EMPTY7);
   assert.strictEqual(log.last, '页面已跳转，已取消（请在目标主页重新点击）');
+});
+
+// ── 整分支审查后的修复（2026-12-20）──
+test('F1 续抓入口：关注还没抓完就弹选项框（关注默认不勾）；没勾不抓，勾了才抓', async () => {
+  const dflt = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME_BOTH },
+    options: { confirmed: true, follows: false, likers: true, n: '' } });
+  assert.deepStrictEqual(dflt.options, [{ who: '@示例博主丙', resume: { follows: true, posts: 1 } }]);
+  assert.deepStrictEqual(dflt.paginate, []);
+  assert.deepStrictEqual(dflt.likers.map((l) => l.mid), ['5002']);
+  assert.deepStrictEqual(dflt.scan, []);
+  assert.deepStrictEqual(dflt.ops, ['mark']);
+
+  const ticked = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME_BOTH }, options: TICK_BOTH });
+  assert.deepStrictEqual(ticked.paginate, ['8100000004']);
+  assert.deepStrictEqual(ticked.likers.map((l) => l.mid), ['5002']);
+
+  // 只剩关注：框里只有关注一项
+  const only = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME_FOLLOWS },
+    options: { confirmed: true, follows: true, likers: false, n: '' } });
+  assert.deepStrictEqual(only.options, [{ who: '@示例博主丙', resume: { follows: true, posts: 0 } }]);
+  assert.deepStrictEqual(only.paginate, ['8100000004']);
+
+  // 取消：什么都不做
+  const cancel = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME_BOTH }, options: { confirmed: false } });
+  assert.deepStrictEqual(NOTHING(cancel), EMPTY7);
+  assert.strictEqual(cancel.last, '已取消');
+
+  // 关注已抓完的记录：不弹框，直接续帖子（原行为）
+  const posts = await runSweepR({}, { entry: true, sweepOpts: { resume: RESUME } });
+  assert.deepStrictEqual(posts.options, []);
+  assert.deepStrictEqual(posts.likers.map((l) => l.mid), ['5001', '5002']);
+});
+
+test('F2 入口的路径基准取在解析目标之前：解析期间页面跳走也中止（续抓同样）', async () => {
+  const jump = { resolveTargetUser: async () => { global.location.pathname = '/u/999'; return TARGET; } };
+  const a = await runSweepR(jump, { entry: true, options: TICK_BOTH });
+  assert.deepStrictEqual(NOTHING(a), EMPTY7);
+  assert.strictEqual(a.last, '页面已跳转，已取消（请在目标主页重新点击）');
+  const b = await runSweepR(jump, { entry: true, sweepOpts: { resume: RESUME } });
+  assert.deepStrictEqual(NOTHING(b), EMPTY7);
+  assert.strictEqual(b.last, '页面已跳转，已取消（请在目标主页重新点击）');
+});
+
+test('F3 只勾关注时的限流提示不提扫描微博（逐字）', async () => {
+  const log = await runSweepR({
+    createThrottle: fastThrottle,
+    buildMyWhitelist: async (o) => {
+      let hit = true;
+      await o.throttle.run(async () => { if (hit) { hit = false; throw new core.RateLimitedError(); } return {}; });
+      return new Set();
+    },
+  }, { pick: { follows: true } });
+  assert.deepStrictEqual(log.confirms, ['@示例博主丙：只抓 TA 的关注，约 200 人。不抓微博的点赞者。开始抓取？'
+    + '\n\n⚠️ 构建白名单时已触发 1 次微博限流（已恢复）；继续抓取可能再次限流，建议稍后再试。']);
 });

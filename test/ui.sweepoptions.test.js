@@ -134,3 +134,57 @@ test('T2.11 昵称只进 textContent；不给 who 时用「TA」', () => {
   assert.match(m.body.textContent, /抓取 @<img src=x onerror=1> 的受众/);
   assert.match(open().body.textContent, /抓取 TA 的受众/);
 });
+
+// ── 整分支审查后的修复（2026-12-20）──
+test('F4 不记上次的勾选：勾了关注点下一步，再打开仍是关注不勾', async () => {
+  const m = open({ who: '@某某' });
+  m.setCheck('wb-sweep-opt-follows', true);
+  m.setCheck('wb-sweep-opt-likers', false);
+  m.byId('wb-sweep-opt-next').click();
+  assert.deepStrictEqual(await m.p, { confirmed: true, follows: true, likers: false, n: '50' });
+  const again = open({ who: '@某某' });
+  assert.strictEqual(again.byId('wb-sweep-opt-follows').checked, false);
+  assert.strictEqual(again.byId('wb-sweep-opt-likers').checked, true);
+  assert.strictEqual(String(again.byId('wb-sweep-opt-n').value), '50');
+});
+
+test('F5 续抓样式：只列没抓完的来源，关注默认不勾，没有条数输入', async () => {
+  const m = open({ who: '@某某', resume: { follows: true, posts: 3 } });
+  const text = m.body.textContent;
+  assert.match(text, /续抓 @某某 的受众/);
+  assert.match(text, /TA 的关注（上次没抓完，最多约 200 人）/);
+  assert.match(text, /剩下 3 条微博的点赞者/);
+  assert.strictEqual(m.byId('wb-sweep-opt-follows').checked, false);
+  assert.strictEqual(m.byId('wb-sweep-opt-likers').checked, true);
+  assert.strictEqual(m.byId('wb-sweep-opt-n'), null);
+  m.byId('wb-sweep-opt-next').click();
+  assert.deepStrictEqual(await m.p, { confirmed: true, follows: false, likers: true, n: '' });
+
+  // 只剩关注：没有点赞者那一项；不勾就点不动
+  const f = open({ who: '@某某', resume: { follows: true, posts: 0 } });
+  assert.strictEqual(f.byId('wb-sweep-opt-likers'), null);
+  assert.strictEqual(f.byId('wb-sweep-opt-follows').checked, false);
+  assert.strictEqual(f.byId('wb-sweep-opt-next').disabled, true);
+  f.byId('wb-sweep-opt-next').dispatch('click');
+  await tick();
+  assert.strictEqual(f.state.settled, 0);
+  f.setCheck('wb-sweep-opt-follows', true);
+  f.byId('wb-sweep-opt-next').click();
+  assert.deepStrictEqual(await f.p, { confirmed: true, follows: true, likers: false, n: '' });
+
+  // 只剩帖子（入口不会这样调，仍要自洽）：没有关注那一项，结果里 follows 恒 false
+  const p = open({ who: '@某某', resume: { follows: false, posts: 2 } });
+  assert.strictEqual(p.byId('wb-sweep-opt-follows'), null);
+  p.byId('wb-sweep-opt-next').click();
+  assert.deepStrictEqual(await p.p, { confirmed: true, follows: false, likers: true, n: '' });
+});
+
+test('F6 勾选框显式写出外观，防止被站点的全局样式藏掉', () => {
+  const m = open({ who: '@某某' });
+  for (const id of ['wb-sweep-opt-follows', 'wb-sweep-opt-likers']) {
+    const css = m.byId(id).style.cssText;
+    assert.match(css, /-webkit-appearance:checkbox/);
+    assert.match(css, /appearance:auto/);
+    assert.match(css, /opacity:1/);
+  }
+});

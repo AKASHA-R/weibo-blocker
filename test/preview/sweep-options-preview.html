@@ -1,6 +1,7 @@
 <!doctype html>
 <!-- 一键抓取来源选项框的目检页：file:// 直接打开。只加载 core / likers / ui 三个脚本，不发任何请求。
-     点「下一步」/「取消」后把返回值显示在页面上，再点「重新打开」可以再看一次。 -->
+     点「下一步」/「取消」后把返回值显示在页面上，再点「重新打开」可以再看一次。
+     #none 两个都不勾的置灰状态；#resume 续抓样式（关注没抓完 + 还剩 3 条帖子）；#resume1 续抓样式（只剩关注）。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -23,7 +24,10 @@
 <script src="../../ui.js"></script>
 <script>
   async function show() {
-    const r = await window.WB.showSweepOptionsModal({ who: '@示例博主丙' });
+    // #resume：续抓样式（关注没抓完 + 还剩 3 条帖子）；#resume1：只剩关注
+    const h = location.hash;
+    const resume = h === '#resume' ? { follows: true, posts: 3 } : h === '#resume1' ? { follows: true, posts: 0 } : undefined;
+    const r = await window.WB.showSweepOptionsModal({ who: '@示例博主丙', resume });
     document.getElementById('out').textContent = JSON.stringify(r, null, 2);
   }
   document.getElementById('re').addEventListener('click', show);
