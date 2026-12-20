@@ -1,6 +1,6 @@
 # weibo-blocker
 
-Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过我已关注的人），或主页一键抓取 TA 的关注 + 最近 N 条本人微博中有赞帖子的点赞者（合并去重审核一次、按来源分组入队），微博操作栏一键拉黑帖子点赞者；两个入口都先弹窗展示名单供人工审核确认（已排除白名单），确认后加入按账号持久化的后台拉黑队列，由某个微博标签页以每秒 1 个的速度自动拉完（右下角常驻小条可暂停/继续/清空）。扩展自带页面 `dashboard.html`（拉黑任务看板）按任务（来源）显示进度，入口在插件弹窗与队列小条；看板顶部是粒子黑洞主视觉（`dashstage.js` 画布），任务可在看板上单独补拉（「继续这个任务」，把该任务被清空 / 被取消 / 待核对的人放回队列；失败的人不放回）或取消（「取消这个任务」，把它还在队列里的人拿掉）；主页一键抓取被限流或熔断打断后，可在 TA 主页续抓（只抓没抓完的来源）。纯 vanilla JS，无构建。
+Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过我已关注的人），或主页一键抓取（先弹选项框勾选来源：TA 最近 N 条本人微博中有赞帖子的点赞者，默认勾；TA 的关注，默认不勾；合并去重审核一次、按来源分组入队），微博操作栏一键拉黑帖子点赞者；两个入口都先弹窗展示名单供人工审核确认（已排除白名单），确认后加入按账号持久化的后台拉黑队列，由某个微博标签页以每秒 1 个的速度自动拉完（右下角常驻小条可暂停/继续/清空）。扩展自带页面 `dashboard.html`（拉黑任务看板）按任务（来源）显示进度，入口在插件弹窗与队列小条；看板顶部是粒子黑洞主视觉（`dashstage.js` 画布），任务可在看板上单独补拉（「继续这个任务」，把该任务被清空 / 被取消 / 待核对的人放回队列；失败的人不放回）或取消（「取消这个任务」，把它还在队列里的人拿掉）；主页一键抓取被限流或熔断打断后，可在 TA 主页续抓（只抓没抓完的来源）。纯 vanilla JS，无构建。
 
 ## 铁律
 
@@ -10,6 +10,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 - **目标用户只能经 `uid.js` 的 `parseProfilePath` + `resolveTargetUser`（`/ajax/profile/info?uid|screen_name|custom=`）确定**——`/n/昵称`、个性域名主页的 URL/DOM 里没有 uid（A.6.1）。不要加回 `[data-uid]`、内联脚本 `"oid"` 之类猜测兜底：取错 uid = 拉黑错人的关注。
 - **点赞者双通道（A.6.6）**：`likers.fetchPostLikers` 先走 m.weibo.cn（`API_SPEC.postLikersM`，经 `background.js` 代理，`core.mGet`），撞 418 / 出错再回落 weibo.com 并取并集。`background.js` 只代理白名单只读路径（`isAllowedPath`），**不要把它改成通用代理**；新增 m 站路径先在 A.6.6 实测记录。`paginate` 的每页条数/墙页数取 `spec.pageSize`/`spec.wallPages`，缺省 20/10。
 - **mymblog 列表混有 TA 赞过的别人的帖子（A.6.8），挑帖必须按 `user.id === 目标 uid` 过滤，不要改成按 mblogid 或去掉过滤。**（`likers.js` 的 `pickPosts` / `scanRecentPosts`，主页一键抓取用。）
+- **一键抓取的来源由用户在选项框里勾选，关注默认不勾（2026-12-20 用户要求，原话「这两个要分开，不要一次性全拉掉」「如果是他的关注，那个要单独点」）**：`ui.js` 的 `showSweepOptionsModal` 每次打开都是「关注不勾、点赞者勾、50 条」，选择经 `opts.pick` 传进 `runProfileSweep`，`normalizeSweepPick` 把缺省 / 非法输入一律规整成「只抓点赞者」、只认严格 `=== true`。**不要改回恒抓关注，不要让选项框记住上次的勾选，不要给 `runProfileSweep` / `buildSweepRecord` 加「没传就全抓」的缺省**——任何路径在用户没勾的情况下去抓关注，都是用户明确否掉的。没勾点赞者时不扫微博列表；只勾点赞者却没有有赞帖时直接结束（不确认、不建续抓记录）；两个都没勾由 `runProfileSweep` 开头拦下（在构建白名单之前）。续抓不读 `pick`、不弹选项框——续的是记录里当时勾的来源。选项框不阻塞页面（旧版是 `prompt`），开着时页面可能被前进 / 后退带走，所以 `runProfileSweepEntry` 在它返回后复查路径，变了就中止，这段复查不要删。「屏蔽 TA 的所有关注」按钮（`runFollowBlock`）是另一条路，不受影响。目检用 `test/preview/sweep-options-preview.html`（`file://` 直接打开，`#none` 看两个都不勾的置灰状态）。
 - **`paginate()` 遇空页不能当到底**：非本人列表第 11 页起被墙，但 `ceil(total/20)` 那一页会漏出数据（A.6.2）；`count` 被服务端压到 20。改分页逻辑前先读 A.6.2。
 - **白名单逻辑只有 `whitelist.js` 的 `buildMyWhitelist` 一份**，供关注拉黑和点赞拉黑共用，不要另写一套。缓存是**增量校验**而非定时过期（2026-12-19）：全量后长期保留，10 分钟内零请求复用；之后每次只拉"我的关注"第 1 页，`total_number` 与全量那次一致且第 1 页的人全在缓存里才复用，否则全量；7 天强制全量。比对的是缓存记录里的 `total`（全量时的 `total_number`），**不要改成比缓存人数**——两者常不相等（A.6.2），改了会每次都判不一致、退回全量。`endReason==='max'` 的截断结果不写 `total`。扩展重载后旧页面的 storage 失效必须报"请刷新页面"，不能吞成"没缓存"（那正是"每次都重抓白名单"的成因之一）。
 - **队列状态只归后台 `queue.js` 服务（`createQueueService`，在 `background.js` 里实例化）所有，内容脚本不得直接读写 `wb_queue_*` 存储**——一律经 `queuerunner.js` 的 `queueCall(op, …)` 发 `{type:'wb-queue'}` 消息。后台单线程串行处理消息，这是"入队/暂停/上报/执行权"无竞态的唯一保证；内容脚本直接写存储会绕过执行权租约与吊销，造成两个标签页同时拉黑或把暂停改回运行。暂停的解除只有两条路：用户点「继续」，或**到点的自动重试**（2026-12-19 用户同意：`ratelimited` / `fails`（连续 30 人失败）/ `whitelist` 三种整体性暂停隔 10 分钟 → 30 分钟 → 1 小时自动恢复，连续 3 次之间没人拉黑成功就不再自动恢复；实现在 `queue.js` 的 `makePause` / `autoResumeDue`，只在 `claim` 时触发）。用户点的暂停（`user`）和首次试跑闸门（`trial`）永不自动恢复；入队、清空、重开浏览器、换标签页接手都不得解除暂停。**不要缩短重试间隔或加大次数**——间隔短等于在风控期间反复去碰。队列状态有一个可选字段 `batch: { total }`（本批总数：`enqueue` / `requeueFailed` 加人之前队列为空则重置为本次加入数，否则累加；`clearQueue` 删掉它；`reviveState` 遇缺失或非法值时，非空队列补成剩余人数；`emptyState()` 不带它），只有微博页小条的进度环（`ui.js` 的 `queueBarView`）读它。**不要改用 `counts` 算本批进度**——`counts` 是累计值，只有清空才归零。
@@ -35,6 +36,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 - **队列执行身份未校验（2026-12-19 整分支审查，未修；自动重试上线后风险变大）**：暂停后队列会在 10–60 分钟后自己恢复，恢复入口是任意主站标签页的 claim——"待自动重试"等于"仍在运行"，期间同样不能换号。执行器开跑时从本页 `$CONFIG` 取一次 `myUid` 决定用哪个队列，但拉黑请求用的是浏览器当前 cookie 会话。在别的标签页换号登录后，未刷新的旧标签页会以新账号身份拉黑旧账号的队列。修法需要先实测一个"返回当前 cookie 会话 uid"的只读接口并记入 `docs/observations.md`，再在 claim 后、每次白名单刷新时校验，不一致即停。在那之前：队列运行期间不要在同一个 Chrome 里换号。
 - **拉黑任务看板（`dashboard.*`、`tasklog.js`、`dashview.js`，2026-12-19）未过真机**——只有单测与预览页目检。真机验收清单见 `docs/superpowers/specs/2026-12-19-task-dashboard-design.md` §7，可与队列 Task 6 一起做。
 - **看板改版（粒子黑洞主视觉、原地更新）、队列小条换装（进度环）、单个任务补拉、一键抓取续抓（2026-12-19，`dashstage.js`、`sweeplog.js` 等）均未过真机**——只有单测与预览页目检。主视觉在看板前台时持续逐帧绘制，耗电 / CPU 占用未实测。真机清单见 `docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md` §6。
+- **一键抓取的来源选项框（`showSweepOptionsModal`，2026-12-20，manifest 2.7.0）未过真机**——只有假 DOM 单测与预览页截图目检。真机清单见 `docs/superpowers/plans/2026-12-20-sweep-source-options.md` 末尾「真机验收」。
 - **整个 UI/DOM 层从未做过真机验证**——所有涉及真实登录会话的验收步骤全程跳过。改动 DOM 选择器（`extractPostPermalink`、`mountLikerButtons` 等）前，先确认能拿到真实浏览器环境测试，别裸改。
 - **`showBlockReviewModal` 拉黑审核弹窗（2026-07-20 新增）同样未经真机验证**——弹窗渲染、"移除"交互、"加入队列"/"取消"按钮的完整点击路径全靠 `docs/superpowers/plans/2026-07-20-block-review-confirmation.md` 里 Task 4/5/6 的手动验收清单跑通，别假设它能正常工作。点赞者显示名 `resp.data[].user.screen_name` 已于 2026-12-18 实测确认（A.6.3），`API_SPEC.postLikers.label` 读它。
 
@@ -52,3 +54,6 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 - `docs/superpowers/plans/2026-12-19-task-dashboard.md` —— 看板的实现计划（tasklog / 后台接线 / dashview / 页面与入口），Task 5 为真机验收。
 - `docs/superpowers/specs/2026-12-19-dashboard-v2-and-resume-design.md` —— 看板改版（粒子黑洞主视觉）、队列小条进度环、单个任务补拉、一键抓取续抓的设计（§5.1 为现行进度口径；§9 实施期间的裁定优先于前文）。
 - `docs/superpowers/plans/2026-12-19-dashboard-v2-and-resume.md` —— 上面这次改版的实现计划，Task 12 为真机验收。
+- `docs/superpowers/specs/2026-12-19-profile-sweep-design.md` —— 主页一键抓取的原始设计（§3「关注恒抓」已被下一条取代，其余仍有效）。
+- `docs/superpowers/specs/2026-12-20-sweep-source-options-design.md` —— 一键抓取来源勾选（关注默认不抓）的设计。
+- `docs/superpowers/plans/2026-12-20-sweep-source-options.md` —— 上面这次改动的实现计划，末尾为真机验收清单。

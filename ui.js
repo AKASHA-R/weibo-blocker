@@ -968,7 +968,7 @@
 
       const hint = document.createElement('div');
       hint.style.cssText = 'padding:6px 0 4px;font-size:12px;color:#999;line-height:1.5;';
-      hint.textContent = '默认只抓点赞者。要连 TA 的关注一起拉黑，需要自己勾上。';
+      hint.textContent = '默认只抓点赞者；TA 的关注要自己勾上才抓。';
       bodyEl.append(follows.row, likers.row, nRow, hint);
 
       const footer = document.createElement('div');
