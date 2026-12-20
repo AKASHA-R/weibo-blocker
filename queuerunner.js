@@ -18,7 +18,10 @@
   // 与 queue.js 的 WHITELIST_MAX_AGE_MS 同值（queue.js 只在后台加载，内容脚本拿不到，单测保证两者一致）
   const WHITELIST_MAX_AGE_MS = 3600000;
   const REPORTABLE = new Set(['ok', 'already', 'fail', 'transient']);
-  // 查"账号是否存在"（blocker.checkGone，GET，不经节流器）的预算：滚动 5 分钟内最多 100 次，超出的人不查、按普通失败处理。
+  // 查"账号是否存在"（blocker.checkGone，GET，不经节流器）的预算：滚动 5 分钟内最多 100 次。
+  // 用完时等窗口腾出位置再查（经后台计时，每 1 秒问一次，最多等一个窗口多一点）——不把人直接记成失败：
+  // 2026-12-20 真机队头连着 127 个资料页打不开的账号，直接记失败的话连续 30 个又触发整体暂停（对抗审查 edade45）。
+  // 等不到（时钟不走 / 被暂停）才按普通失败处理。
   // 失败就跳过之后，高失败率时这个 GET 最多约每秒 1 次（5 分钟 270 次），叠加白名单全量（关注 3180 人约 159 次）
   // 会自己撞上 418（A.6.4：约 300 次 GET / 5 分钟）。100 + 159 留有余量。
   const GONE_CHECK_BUDGET = { max: 100, windowMs: 5 * 60 * 1000 };
@@ -26,7 +29,10 @@
   // 一个肯定存在的账号（本次开跑里最近拉黑成功的人，没有就用我自己）的资料接口——通了才相信，不通就把这个人按普通失败记、
   // 本次开跑不再查。它取代了队列状态机里"最近 10 人里 8 个不存在就暂停等人确认"那道保险（2026-12-20 真机：
   // 队头连着 92 个已注销 / 被封的账号，那道保险每次都停）。对照检查同样是 GET，记进上面的预算。
+  // 信任还有时限 GONE_CONTROL_TTL_MS：对照通过 60 秒后，下一个"不存在"之前重新查——不沿用几小时前的结论。
   const GONE_CONTROL_EVERY = 25;
+  const GONE_CONTROL_TTL_MS = 60000;
+  const GONE_WAIT_SLICE_MS = 1000;
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   // 发一条队列消息给后台。无 chrome.runtime（扩展已重载/卸载）、lastError、{error}、空回复、抛错一律 reject。
@@ -76,6 +82,7 @@
     const checkGone = deps.checkGone || ((uid) => (blocker.checkGone ? blocker.checkGone(uid) : ''));
     const checkAlive = deps.checkAlive || ((uid) => (blocker.checkAlive ? blocker.checkAlive(uid) : false));
     let goneTrust = 0;                                     // 还能直接相信几个"不存在"；用完先做对照检查
+    let goneTrustUntil = 0;                                // 这份信任的到期时刻
     let lastGoodUid = '';                                  // 本次开跑里最近拉黑成功的人（对照账号）
     const goneChecked = new Set();                         // 每人只查 1 次资料接口
     let goneCheckTimes = [];                               // 最近几次查询的时刻（预算用）
@@ -153,6 +160,19 @@
         shouldStop: () => stopped,
       });
 
+      // 占一个"查账号是否存在"的预算位置。没位置就等（后台计时、顺带续约执行权），直到腾出来；
+      // 被暂停 / 清空 / 接手（stopped）或等满一个窗口还没有 → false。后台失联由 call 置 bgDown 并抛错。
+      const takeGoneSlot = async () => {
+        const maxSlices = Math.ceil(GONE_CHECK_BUDGET.windowMs / GONE_WAIT_SLICE_MS) + 10;
+        for (let i = 0; ; i++) {
+          const t = now();
+          goneCheckTimes = goneCheckTimes.filter((x) => t - x < GONE_CHECK_BUDGET.windowMs);
+          if (goneCheckTimes.length < GONE_CHECK_BUDGET.max) { goneCheckTimes.push(t); return true; }
+          if (stopped || i >= maxSlices) return false;
+          await bgSleep(GONE_WAIT_SLICE_MS);
+        }
+      };
+
       while (true) {
         if (stopped) return { stopReason: 'stopped' };
         // 白名单过期先刷新、后取人：刷新可能远超 30 秒租约，期间虽经心跳续约，但心跳之间的暂停/清空/入队
@@ -204,25 +224,20 @@
         // 没收到回应（transient）不查：网都不通，再发读请求没有意义。超出预算（GONE_CHECK_BUDGET）也不查。
         let goneWhy = '';
         if (result === 'fail' && !goneCheckOff && !goneChecked.has(uid)) {
-          const t = now();
-          goneCheckTimes = goneCheckTimes.filter((x) => t - x < GONE_CHECK_BUDGET.windowMs);
-          if (goneCheckTimes.length >= GONE_CHECK_BUDGET.max) {
-            warn('队列执行：查询账号是否存在的次数已到 5 分钟上限，这个人按普通失败处理', uid);
+          if (!(await takeGoneSlot())) {
+            if (bgDown) return BG_UNAVAILABLE;
+            warn('队列执行：查询账号是否存在的预算一直没有位置，这个人按普通失败处理', uid);
           } else {
-            goneCheckTimes.push(t);
             goneChecked.add(uid);
             try { goneWhy = String((await checkGone(uid)) || ''); } catch (e) {
               if (e && e.code === 'RATE_LIMITED') goneCheckOff = true;
               warn('队列执行：查询账号是否存在失败（按原失败流程处理）', uid, e && e.message);
             }
             if (bgDown) return BG_UNAVAILABLE;
-            // 判了"不存在"：信任额度用完就先做对照检查（预算不够 / 没通过 / 出错 → 不相信，这个人按普通失败记）
-            if (goneWhy && goneTrust <= 0) {
+            // 判了"不存在"：信任额度用完 / 过期就先做对照检查（没位置 / 没通过 / 出错 → 不相信，这个人按普通失败记）
+            if (goneWhy && (goneTrust <= 0 || now() > goneTrustUntil)) {
               let alive = false;
-              const t2 = now();
-              goneCheckTimes = goneCheckTimes.filter((x) => t2 - x < GONE_CHECK_BUDGET.windowMs);
-              if (goneCheckTimes.length < GONE_CHECK_BUDGET.max) {
-                goneCheckTimes.push(t2);
+              if (await takeGoneSlot()) {
                 try { alive = (await checkAlive(lastGoodUid || myUid)) === true; } catch (e) {
                   warn('队列执行：对照检查出错', e && e.message);
                 }
@@ -232,7 +247,8 @@
                   warn('队列执行：对照检查没通过（资料接口对肯定存在的账号也打不开），不相信"账号不存在"，本次开跑不再查', uid);
                 }
               }
-              if (alive) goneTrust = GONE_CONTROL_EVERY; else goneWhy = '';
+              if (bgDown) return BG_UNAVAILABLE;
+              if (alive) { goneTrust = GONE_CONTROL_EVERY; goneTrustUntil = now() + GONE_CONTROL_TTL_MS; } else goneWhy = '';
             }
             if (goneWhy) { goneTrust--; (core.log || console.log)('队列执行：跳过（账号不存在）', uid, goneWhy); result = 'gone'; }
           }
@@ -280,7 +296,7 @@
       .finally(() => { activeRun = null; });
   }
 
-  const api = { WHITELIST_MAX_AGE_MS, GONE_CHECK_BUDGET, GONE_CONTROL_EVERY, queueCall, runQueue, maybeRunQueue, isQueueHost };
+  const api = { WHITELIST_MAX_AGE_MS, GONE_CHECK_BUDGET, GONE_CONTROL_EVERY, GONE_CONTROL_TTL_MS, queueCall, runQueue, maybeRunQueue, isQueueHost };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

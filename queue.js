@@ -29,8 +29,10 @@
   // 状态里的 recent / goneOk 两个字段只为兼容旧数据保留，不再参与判断。
   // "不再尝试"名单（服务层，wb_skip_${myUid}）：拉黑失败 / 账号不存在的人记进去，之后任何入队都跳过他们
   // （用户原话：「之前失败的人就不要再拉了…把这个人从任务里面删掉，不要再有这个人了」）。条目 SKIP_TTL_MS 后过期，最多 SKIP_MAX 条。
+  // 记入时机：账号不存在（已过执行器的对照检查）当场记；拉黑失败的人要等后面有人拉黑成功才记（见 settleStreak）；
+  // 看板「取消这个任务」拿掉的失败者当场记。
   const SKIP_TTL_MS = 30 * 24 * 3600 * 1000;
-  const SKIP_MAX = 20000;
+  const SKIP_MAX = 5000;                 // 满了丢最旧的。每次改名单都整份重写，5000 条约 200KB（对抗审查：20000 条时 820KB / 次）
   // 另有每日上限 AUTO_RETRY.dailyMax：只有"新拉黑成功"（ok）才清连续计数——重复拉黑（already）不走风控，说明不了问题；
   // 即使每轮都成功 1 人，24 小时内自动恢复也不超过 dailyMax 次（对抗审查：否则全天每 20 分钟去碰一次风控）。
   const AUTO_RETRY_DELAYS_MS = core.AUTO_RETRY.delaysMs;
@@ -108,6 +110,7 @@
     // 暂停只有用户点「继续」能解除：入队只把 idle 拉起来，不碰 paused
     if (s.status === 'idle' && s.items.length) {           // 新一批：各计数重新来，不带上一批的旧账
       s.status = 'running'; s.autoRetries = 0; s.recent = []; s.goneOk = false; s.consecutiveFail = 0;
+      settleStreak(s);
     }
     return { state: s, added, dupes, skipped: skipped.size, skippedUids: [...skipped] };
   }
@@ -117,10 +120,11 @@
   // 拿空了：运行中转 idle；暂停中保持暂停（暂停只有用户点「继续」能解除）。
   function dropUids(state, uids) {
     const want = new Set((Array.isArray(uids) ? uids : []).map(N).filter(Boolean));
-    const none = { state, removed: 0, removedFailed: 0, removedUids: [] };
+    const none = { state, removed: 0, removedFailed: 0, removedUids: [], removedFailedUids: [] };
     if (!want.size || !state) return none;
     const removedUids = state.items.filter((i) => want.has(i.uid)).map((i) => i.uid);
-    const removedFailed = state.failed.filter((f) => want.has(f.uid)).length;
+    const removedFailedUids = state.failed.filter((f) => want.has(f.uid)).map((f) => f.uid);
+    const removedFailed = removedFailedUids.length;
     if (!removedUids.length && !removedFailed) return none;
     const s = clone(state);
     s.items = s.items.filter((i) => !want.has(i.uid));
@@ -130,7 +134,7 @@
       else s.batch = { total: Math.max(s.items.length, s.batch.total - removedUids.length) };
     }
     if (s.status === 'running' && !s.items.length) s.status = 'idle';
-    return { state: s, removed: removedUids.length, removedFailed, removedUids };
+    return { state: s, removed: removedUids.length, removedFailed, removedUids, removedFailedUids };
   }
 
   // detail（可选）：这次失败的原因文案（执行器从 blocker.getLastBlockError 取），记进 lastError 与失败条目的 reason。
@@ -156,15 +160,25 @@
     s.autoLog = (Array.isArray(s.autoLog) ? s.autoLog : []).filter((t) => now - t < AUTO_RETRY_DAY_MS).concat(now);
     s.pause = null;
     s.consecutiveFail = 0;
+    settleStreak(s);
     s.recent = [];
     s.autoRetries = (s.autoRetries || 0) + 1;
     s.status = s.items.length ? 'running' : 'idle';
     return s;
   }
 
+  // 失败条目上的 streak 标记："这次失败是不是他自己的问题，还没定"。
+  // 之后有人拉黑成功（ok / already，证明登录和接口是通的）→ 摘掉，服务层那时把他记进"不再尝试"名单；
+  // 手动继续 / 自动恢复 / 新一批入队 / 失败的重新入队 → 也摘掉，但不记名单（那一串失败多半是整体故障：登录失效、断网）。
+  // 对抗审查 edade45：原先"失败就记、触发整体暂停时再按 consecutiveFail 倒着拿掉"，夹着没收到回应的人时会拿错人，
+  // 用户中途点暂停时又一个都不拿。
+  function settleStreak(s) {
+    if (s.failed.some((f) => f.streak)) s.failed = s.failed.map(({ streak, ...rest }) => rest);   // eslint-disable-line no-unused-vars
+  }
+
   function toFailed(item, now, detail) {
     const { tries, deferred, ...rest } = item;             // eslint-disable-line no-unused-vars
-    const f = { ...rest, failedAt: now };
+    const f = { ...rest, failedAt: now, streak: true };
     if (detail != null && String(detail)) f.reason = String(detail).slice(0, 120);
     return f;
   }
@@ -185,6 +199,7 @@
       // （不清的话，补拉一份大多已拉黑、夹着必败的人的名单会被暂停到停死，80936f9 复审实测）。
       // 自动重试计数：只有新拉黑成功（ok）才清——那问的是"风控解没解除"，already 不走风控，说明不了。
       s.consecutiveFail = 0;
+      settleStreak(s);                                     // 有人成功：之前没定论的失败算他们自己的问题（服务层据此记名单）
       if (result === 'ok') s.autoRetries = 0;
       s.lastError = null;
     } else if (result === 'skipped') {
@@ -250,6 +265,7 @@
     s.autoLog = [];                                        // 人在场确认过：每日上限也重新计
     s.recent = [];
     s.consecutiveFail = 0;                                 // 用户确认后重新计数，避免继续后第一次失败就再停
+    settleStreak(s);
     s.status = s.items.length ? 'running' : 'idle';
     return s;
   }
@@ -279,7 +295,7 @@
     for (const f of s.failed) {
       if (inQueue.has(f.uid)) continue;
       inQueue.add(f.uid);
-      const { failedAt, reason, tries, deferred, ...item } = f;   // eslint-disable-line no-unused-vars
+      const { failedAt, reason, tries, deferred, streak, ...item } = f;   // eslint-disable-line no-unused-vars
       s.items.push({ ...item, addedAt: now });
       added++;
     }
@@ -347,6 +363,7 @@
     // onCommit({ op, myUid, msg, before, after, reply })。回调同步抛错或返回被拒绝的 promise 都只告警，
     // 不等待它、不改变回复。get/claim/next/sleep 与被忽略的 report（未提交）不调用。
     const onCommit = typeof opts.onCommit === 'function' ? opts.onCommit : null;
+    const skipMax = Number.isInteger(opts.skipMax) && opts.skipMax > 0 ? opts.skipMax : SKIP_MAX;   // 单测注入
 
     const states = new Map();   // myUid -> State（已从存储加载的）
     const leases = new Map();   // myUid -> { tabId, until }
@@ -386,8 +403,8 @@
         const m = reviveSkip(await loadSkip(myUid), t);
         mutate(m, t);
         let keys = Object.keys(m);
-        if (keys.length > SKIP_MAX) {
-          keys = keys.sort((a, b) => m[b].at - m[a].at).slice(0, SKIP_MAX);
+        if (keys.length > skipMax) {
+          keys = keys.sort((a, b) => m[b].at - m[a].at).slice(0, skipMax);
           const kept = {};
           for (const k of keys) kept[k] = m[k];
           skips.set(myUid, kept);
@@ -475,6 +492,7 @@
         case 'get':
           return { state: s };
         case 'enqueue': {
+          delete msg.skipped;                              // 消息里夹带的 skipped 一律不读，只认下面自己算出来的
           const skip = await liveSkip(myUid);
           const r = enqueue(s, msg.entries, msg.source, now(), skip);
           // 被跳过的人（之前失败过 / 账号不存在）从消息里剔掉：旁路的任务记录读 msg.entries，不该把他们记成"待拉"。
@@ -493,6 +511,11 @@
           if (r.state === s) return { state: s, removed: 0, removedFailed: 0 };
           await commit(myUid, r.state, ctx);
           if (s.status === 'running' && r.state.status !== 'running') revoke(myUid);   // 拿空了：本次运行到此结束
+          // 被取消的失败者记进"不再尝试"（确认框说的是「失败的 N 人不再处理」；否则他们离开失败列表后会被新一批带回来）。
+          // 被拿掉的排队者不记：他们没失败过，之后可以补拉。
+          if (r.removedFailedUids.length) {
+            await updateSkip(myUid, (m, t) => { for (const u of r.removedFailedUids) if (!m[u]) m[u] = { at: t, k: 'f' }; });
+          }
           return { state: r.state, removed: r.removed, removedFailed: r.removedFailed };
         }
         case 'pause':
@@ -537,21 +560,19 @@
           if (msg.result === 'transient' && next.failed.length > s.failed.length) msg.result = 'fail';
           if (next !== s) await commit(myUid, next, ctx);
           if (next !== s) {
-            // "不再尝试"名单：这次上报让这个人进了失败列表，或记成了账号不存在 → 记上，之后任何入队都跳过他。
-            // 例外：这次上报触发了整体暂停（连续 FAIL_STREAK 人没成功，多半是登录失效 / 断网，不是这些人的问题）→
-            // 把这一串人从名单里拿掉（他们还在失败列表里，新一批照样不会带回来；清空或手动重新入队后可以再试）。
-            // 这一串按失败列表末尾 consecutiveFail 个算；中间夹着"没收到回应排到队尾"的人时会多拿掉几个更早的失败者，无害。
-            const failedNow = next.failed.length > s.failed.length;
+            // "不再尝试"名单：
+            //  - 记成账号不存在（执行器已过对照检查）→ 当场记；
+            //  - 有人拉黑成功（ok / already）→ 把此前"还没定论"的失败者（失败条目带 streak 标记）记上：
+            //    登录和接口是通的，他们的失败是他们自己的问题。触发整体暂停、用户中途暂停、跑空的那一串都等不到这一步，
+            //    标记在继续 / 新一批时被状态机摘掉——不记（多半是登录失效 / 断网），他们只留在失败列表里。
             const goneNow = msg.result === 'gone' && (next.counts.gone || 0) > (s.counts.gone || 0);
-            const tripped = s.status === 'running' && next.status === 'paused' && !!next.pause && next.pause.code === 'fails';
-            if (failedNow || goneNow || tripped) {
+            const settled = (msg.result === 'ok' || msg.result === 'already')
+              ? s.failed.filter((f) => f.streak).map((f) => f.uid) : [];
+            if (goneNow || settled.length) {
               const u = N(msg.uid);
               await updateSkip(myUid, (m, t) => {
-                if (failedNow || goneNow) m[u] = { at: t, k: goneNow ? 'g' : 'f' };
-                if (tripped) {
-                  const k = Math.min(next.consecutiveFail || 0, next.failed.length);
-                  for (const f of (k ? next.failed.slice(-k) : [])) delete m[f.uid];
-                }
+                if (goneNow) m[u] = { at: t, k: 'g' };
+                for (const x of settled) m[x] = { at: t, k: 'f' };
               });
             }
           }

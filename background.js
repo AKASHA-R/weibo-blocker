@@ -119,8 +119,8 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
   }
 
   // 看板消息：只接受本扩展的 dashboard.html。只放行 pause / resume / requeueFailed（以哨兵 tabId 转给队列服务，
-  // 只转 op 与 myUid，不夹带消息里的其他字段）、removeTask（任务记录）、resumeTask（补拉一个任务剩下的人）
-  // 与 dismissSweep（忽略一条未完成抓取的续抓记录）。
+  // 只转 op 与 myUid，不夹带消息里的其他字段）、removeTask（任务记录）、resumeTask（补拉一个任务剩下的人）、
+  // cancelTask（把一个任务还在队列里的人拿掉）与 dismissSweep（忽略一条未完成抓取的续抓记录）。
   // 看板不能发入队名单（enqueue 不在放行之列）：resumeTask 只给 taskId，名单由后台从任务记录取。
   async function handleDashMessage(msg, sender, deps) {
     if (!isDashboardSender(sender, deps)) return { error: '看板消息必须来自本扩展的看板页面' };
@@ -158,8 +158,8 @@ if (typeof importScripts === 'function' && typeof module === 'undefined') import
 
   // 补拉这个任务剩下的人（spec 2026-12-19-dashboard-v2-and-resume §5.4）：只读 msg.taskId 与 msg.myUid，
   // 消息里夹带的 entries / uids / source / task 一律不读。先经队列 get 取当前状态（只读），由任务记录挑出
-  // failed / cleared / 记为 queued 但已不在队列里的人，再以哨兵 tabId 入队（入队不解除暂停，记录由 onCommit 照常更新）。
-  // 回复只带 { added, dupes, status }，不把整个队列状态回给看板；任何失败回 { error }。
+  // cleared / 记为 queued 但已不在队列里的人（失败的人不挑，2026-12-20），再以哨兵 tabId 入队（入队不解除暂停，记录由 onCommit 照常更新）。
+  // 回复只带 { added, dupes, status }（有人因为"不再尝试"没放回时另带 skipped），不把整个队列状态回给看板；任何失败回 { error }。
   async function resumeTaskFromDash(msg, deps) {
     try {
       const taskId = msg.taskId;

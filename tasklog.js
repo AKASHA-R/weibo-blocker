@@ -104,9 +104,9 @@
   // - 入队前已在队列里、且归别的任务负责 → 本任务记 dup，owner 不变（本任务已拉黑过的人保留原状态）
   // - 入队前已在队列里、且归本任务 → 保持 queued（同来源重抓不改成 dup）
   // - 入队前已在队列里、但 owner 里没有（看板上线前入队 / 记录落后）→ 认领为 queued
-  // - 入队前不在队列里 → queued，owner 指向本任务。若此前 owner 是别的任务（例如那边失败的人被
-  //   本次重新入队，队列会把他从失败列表收回），返回 moved: { uid: 原任务 id }，由调用方把原任务里的
-  //   这个人改记为 dup。
+  // - 入队前不在队列里 → queued，owner 指向本任务。若此前 owner 是别的任务（记录落后时才会出现——
+  //   2026-12-20 起队列不再把失败列表里的人收回，失败的人根本到不了这里），返回 moved: { uid: 原任务 id }，
+  //   由调用方把原任务里的这个人改记为 dup。
   function recordEnqueue(index, people, opts, now) {
     const { task, source, entries, inQueueBefore, skipped } = opts || {};
     const taskId = taskIdFor(task, source);

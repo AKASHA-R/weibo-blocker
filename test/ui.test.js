@@ -690,6 +690,9 @@ test('看板 cancelCounts / cancelButtonState：这个任务名下还在队列�
   assert.deepStrictEqual(dash.cancelCounts(null, 'T', null), { pending: 0, failed: 0 });
   assert.deepStrictEqual(dash.cancelButtonState({ pending: 2, failed: 1 }), { show: true, label: '取消这个任务' });
   assert.strictEqual(dash.cancelButtonState({ pending: 0, failed: 0 }).show, false);
+  assert.strictEqual(dash.cancelButtonState({ pending: 0, failed: 2 }).show, true, '只剩失败名单里的人也能取消');
+  assert.strictEqual(dash.cancelButtonState({ pending: 3, failed: 0 }).show, true);
+  assert.strictEqual(dash.cancelButtonState(null).show, false);
   // 与「能否移除记录」互补：能取消 ⇔ 不能移除
   for (const id of ['T', 'OTHER', 'NONE']) {
     const c = dash.cancelCounts(index, id, queue);

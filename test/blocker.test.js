@@ -173,6 +173,8 @@ test('checkAlive：资料接口正常返回这个人（ok:1 + data.user）才算
   assert.strictEqual(await B.checkAlive(' 9 ', { weiboGet: get({ ok: 1, data: { user: { id: 9, screen_name: 'x' } } }) }), true);
   assert.strictEqual(await B.checkAlive('9', { weiboGet: get({ ok: 1, abnormal: true, message: '用户不存在', user: {} }) }), false);
   assert.strictEqual(await B.checkAlive('9', { weiboGet: get({ ok: 1, data: {} }) }), false);
+  assert.strictEqual(await B.checkAlive('9', { weiboGet: get({ ok: 0, data: { user: { id: 9 } } }) }), false, 'ok 不是 1 不算');
+  assert.strictEqual(await B.checkAlive('9', { weiboGet: get({ data: { user: { id: 9 } } }) }), false);
   assert.strictEqual(await B.checkAlive('9', { weiboGet: get({ ok: 1, data: { user: { id: 8 } } }) }), false, '返回的不是这个人');
   assert.strictEqual(await B.checkAlive('9', { weiboGet: get(sorryErr({ ok: 0, error_type: 'link', url: 'https://weibo.com/sorry?usernotexists' })) }), false);
   assert.strictEqual(await B.checkAlive('9', { weiboGet: get(new Error('接口返回 HTTP 500')) }), false);
