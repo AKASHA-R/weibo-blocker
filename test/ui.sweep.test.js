@@ -45,6 +45,8 @@ test('mergeSweepSources：白名单与已拉黑排除并按组计数', () => {
 
 // ── runProfileSweep：经 _setDeps 注入抓取器 / 审核弹窗 / 队列，confirm 用 global 桩 ──
 const TARGET = { uid: '8100000004', screenName: '示例博主丙', friendsCount: 560 };
+// 2026-12-20：来源由用户勾选。既有测试钉的是「两个都勾」的行为，跑法里显式传这个选择
+const BOTH = { follows: true, likers: true };
 const post = (mid, likes, isTop) => ({ mid, mblogid: 'B' + mid, likes, isTop: !!isTop, isRepost: false });
 
 function sweepDeps(log, extra) {
@@ -79,7 +81,8 @@ async function runSweep(extra, opts = {}) {
   const prevConfirm = global.confirm;
   global.confirm = (t) => { log.confirms.push(t); return opts.confirm !== undefined ? opts.confirm : true; };
   try {
-    await ui.runProfileSweep(opts.target || TARGET, '100', { set: (t) => log.msgs.push(t) }, opts.shouldStop || (() => false), opts.n || 50);
+    await ui.runProfileSweep(opts.target || TARGET, '100', { set: (t) => log.msgs.push(t) }, opts.shouldStop || (() => false), opts.n || 50,
+      { pick: opts.pick || BOTH });
   } finally {
     restore();
     if (prevConfirm === undefined) delete global.confirm; else global.confirm = prevConfirm;
@@ -424,7 +427,7 @@ test('帖子来源偶发错误（未连续达阈值）：继续抓后续帖子',
 // 续抓记录归后台所有，内容脚本只经 WB.sweepCall 发 {type:'wb-sweep'} 消息；这里用 _setDeps 换桩记下每条消息。
 
 test('buildSweepRecord：来源顺序为关注 + 有赞帖子，带 likes / mblogid / friendsCount / path', () => {
-  const r = ui.buildSweepRecord(TARGET, [post('5001', 1570, true), post('5002', 340)], '/u/8100000004');
+  const r = ui.buildSweepRecord(TARGET, [post('5001', 1570, true), post('5002', 340)], '/u/8100000004', BOTH);
   assert.deepStrictEqual(r.sources, [
     { key: 'follows', kind: 'follows' },
     { key: 'likers:5001', kind: 'likers', mid: '5001', mblogid: 'B5001', likes: 1570 },
@@ -497,6 +500,12 @@ test('sweepCall：消息形状；lastError / 无回复 / 回复带 error 都 rej
   }
 });
 
+// 直接调 runProfileSweep 时默认勾两个来源（opts.pick 可改）；opts.sweepOpts === null 表示真的不传 opts
+function sweepOptsOf(opts) {
+  if (opts.sweepOpts === null) return undefined;
+  return { pick: opts.pick || BOTH, ...opts.sweepOpts };
+}
+
 // 续抓流程的跑法：默认经 runProfileSweep；opts.entry 时经 runProfileSweepEntry（含解析目标 / 问 N）
 async function runSweepR(extra, opts = {}) {
   const log = { calls: [], modal: [], scan: [], paginate: [], likers: [], msgs: [], confirms: [], prompts: [], sweep: [], warns: [] };
@@ -514,7 +523,7 @@ async function runSweepR(extra, opts = {}) {
   const stop = opts.shouldStop || (() => false);
   try {
     if (opts.entry) await ui.runProfileSweepEntry('100', sink, stop, undefined, opts.sweepOpts);
-    else await ui.runProfileSweep(opts.target || TARGET, '100', sink, stop, opts.n || 50, opts.sweepOpts);
+    else await ui.runProfileSweep(opts.target || TARGET, '100', sink, stop, opts.n || 50, sweepOptsOf(opts));
   } finally {
     restore();
     for (const [k, g] of [['c', 'confirm'], ['p', 'prompt'], ['l', 'location']]) {
@@ -534,7 +543,7 @@ test('普通流程：确认后发 begin；全部抓完并入队后 mark 全部 d
   const [begin, mark] = log.sweep;
   assert.strictEqual(begin.afterConfirms, 1, 'begin 必须在用户点确定之后');
   assert.strictEqual(begin.args.myUid, '100');
-  assert.deepStrictEqual(begin.args.record, ui.buildSweepRecord(TARGET, [post('5001', 1570, true), post('5002', 340, true)], '/u/8100000004'));
+  assert.deepStrictEqual(begin.args.record, ui.buildSweepRecord(TARGET, [post('5001', 1570, true), post('5002', 340, true)], '/u/8100000004', BOTH));
   assert.deepStrictEqual(mark.args, { myUid: '100', targetUid: '8100000004', updates: [done('follows'), done('likers:5001'), done('likers:5002')] });
   assert.strictEqual(log.calls.length, 3);
   assert.deepStrictEqual(log.warns, []);
@@ -671,10 +680,11 @@ test('续抓：记录的 targetUid 与解析出的目标不一致 → 当作没�
     const log = await runSweepR({}, { entry: true, sweepOpts: { resume } });
     assert.strictEqual(log.prompts.length, 1);
     assert.deepStrictEqual(log.scan, [{ uid: '8100000004', n: 50 }]);
-    assert.match(log.confirms[0], /^@示例博主丙：关注约 200 人/);
+    // 普通流程的缺省选择：只抓点赞者、不抓关注（2026-12-20）
+    assert.match(log.confirms[0], /^@示例博主丙：最近 3 条微博里 2 条有赞.*不抓 TA 的关注。开始抓取？$/);
     assert.deepStrictEqual(log.ops, ['begin', 'mark']);
-    assert.deepStrictEqual(log.paginate, ['8100000004']);
-    assert.deepStrictEqual(log.sweep[0].args.record.sources.map((s) => s.key), ['follows', 'likers:5001', 'likers:5002']);
+    assert.deepStrictEqual(log.paginate, []);
+    assert.deepStrictEqual(log.sweep[0].args.record.sources.map((s) => s.key), ['likers:5001', 'likers:5002']);
   }
   // 直接调 runProfileSweep 也再核一次目标：不一致就走普通流程
   const log2 = await runSweepR({}, { sweepOpts: { resume: { ...RESUME, targetUid: '999999999' } } });
@@ -950,4 +960,120 @@ test('一键抓取入队汇总：各组被跳过的人数加总后说出来', as
     },
   });
   assert.match(log.last, /已加入队列 3 人（关注 1、帖子 2 条共 2），另有 1 人之前失败过或账号不存在、不再拉，后台每秒拉黑 1 个/);
+});
+
+// ── 来源由用户勾选（docs/superpowers/specs/2026-12-20-sweep-source-options-design.md）──
+// 用户原话：「这两个要分开，不要一次性全拉掉」。任何路径在没勾的情况下都不得抓关注。
+const NAME = '@示例博主丙（UID 8100000004）';
+
+test('T1.1 normalizeSweepPick：缺省与非法输入都不含关注；只有严格 true 才算勾', () => {
+  const D = { follows: false, likers: true };
+  for (const raw of [undefined, null, 0, 'x', [], {}]) assert.deepStrictEqual(ui.normalizeSweepPick(raw), D);
+  assert.deepStrictEqual(ui.normalizeSweepPick({ follows: true }), { follows: true, likers: false });
+  assert.deepStrictEqual(ui.normalizeSweepPick({ likers: true }), { follows: false, likers: true });
+  assert.deepStrictEqual(ui.normalizeSweepPick({ follows: false, likers: false }), { follows: false, likers: false });
+  for (const v of [1, 'true', 'yes', {}, []]) {
+    assert.strictEqual(ui.normalizeSweepPick({ follows: v, likers: true }).follows, false);
+    assert.strictEqual(ui.normalizeSweepPick({ follows: true, likers: v }).likers, false);
+  }
+});
+
+test('T1.2 不带 opts 调 runProfileSweep：不抓关注，只抓点赞者', async () => {
+  const log = await runSweepR({}, { sweepOpts: null });
+  assert.deepStrictEqual(log.paginate, []);
+  assert.strictEqual(log.scan.length, 1);
+  assert.deepStrictEqual(log.likers.map((l) => l.mid), ['5001', '5002']);
+  assert.deepStrictEqual(log.sweep[0].args.record.sources.map((s) => s.key), ['likers:5001', 'likers:5002']);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.kind), ['likers', 'likers']);
+});
+
+test('T1.3 只勾点赞者：不发关注请求；确认框、审核来源、入队结果都不提抓关注', async () => {
+  const log = await runSweepR({}, { pick: { likers: true } });
+  assert.deepStrictEqual(log.paginate, []);
+  assert.deepStrictEqual(log.confirms,
+    ['@示例博主丙：最近 3 条微博里 2 条有赞（含置顶 2 条），点赞者预计最多约 400 人（去重前）。不抓 TA 的关注。开始抓取？']);
+  assert.strictEqual(log.modal[0].opts.subject, `${NAME}的 2 条有赞微博的点赞者`);
+  assert.deepStrictEqual(log.modal[0].list.map((c) => c.uid), ['l5001', 'l5002']);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.kind), ['likers', 'likers']);
+  assert.match(log.last, /^已加入队列 2 人（帖子 2 条共 2），后台每秒拉黑 1 个/);
+  assert.doesNotMatch(log.last, /关注/);
+  assert.deepStrictEqual(log.ops, ['begin', 'mark']);
+  assert.deepStrictEqual(log.marks, [[done('likers:5001'), done('likers:5002')]]);
+});
+
+test('T1.4 只勾关注：不扫微博、不抓点赞者；确认框、续抓记录、审核来源、入队结果只有关注', async () => {
+  const log = await runSweepR({}, { pick: { follows: true } });
+  assert.deepStrictEqual(log.scan, []);
+  assert.deepStrictEqual(log.likers, []);
+  assert.deepStrictEqual(log.paginate, ['8100000004']);
+  assert.deepStrictEqual(log.confirms, ['@示例博主丙：只抓 TA 的关注，约 200 人。不抓微博的点赞者。开始抓取？']);
+  assert.deepStrictEqual(log.sweep[0].args.record.sources.map((s) => s.key), ['follows']);
+  assert.strictEqual(log.modal[0].opts.subject, `${NAME}的关注`);
+  assert.deepStrictEqual(log.calls.map((c) => c.args.task.kind), ['follows']);
+  assert.match(log.last, /^已加入队列 1 人（关注 1），后台每秒拉黑 1 个/);
+  assert.doesNotMatch(log.last, /帖子/);
+  assert.deepStrictEqual(log.marks, [[done('follows')]]);
+
+  // 关注数未知按 200 估、小于 200 用实际数
+  const few = await runSweepR({}, { pick: { follows: true }, target: { ...TARGET, friendsCount: 37 } });
+  assert.deepStrictEqual(few.confirms, ['@示例博主丙：只抓 TA 的关注，约 37 人。不抓微博的点赞者。开始抓取？']);
+});
+
+test('T1.5 只勾点赞者但没有可抓的来源：不确认、不建续抓记录、不入队，说清原因', async () => {
+  const none = await runSweepR({
+    scanRecentPosts: async () => ({ own: [post('5003', 0), post('5004', 0)], picked: [], pages: 1, endReason: 'enough' }),
+  }, { pick: { likers: true } });
+  assert.deepStrictEqual([none.confirms, none.ops, none.calls, none.modal, none.paginate], [[], [], [], [], []]);
+  assert.strictEqual(none.last, '最近 2 条微博都没有人点赞，没有可抓的来源');
+
+  // 一条本人微博都没扫到：不写「最近 0 条微博都没有人点赞」
+  const empty = await runSweepR({
+    scanRecentPosts: async () => ({ own: [], picked: [], pages: 1, endReason: 'exhausted' }),
+  }, { pick: { likers: true } });
+  assert.deepStrictEqual([empty.confirms, empty.ops, empty.calls], [[], [], []]);
+  assert.strictEqual(empty.last, '没有扫到 TA 本人的微博，没有可抓的来源');
+
+  // 扫描撞限流、一条有赞帖都没扫到：不能说成「都没有人点赞」
+  const limited = await runSweepR({
+    scanRecentPosts: async () => ({ own: [], picked: [], pages: 1, endReason: 'ratelimited' }),
+  }, { pick: { likers: true } });
+  assert.deepStrictEqual([limited.confirms, limited.ops, limited.calls, limited.modal, limited.paginate], [[], [], [], [], []]);
+  assert.strictEqual(limited.last, '扫描微博列表时触发微博限流（只扫了 1 页），没找到有赞的帖子，请稍后再试');
+});
+
+test('T1.6 只勾关注、关注列表抓取失败：写明原因，不弹审核、不入队，记录里记 error', async () => {
+  const log = await runSweepR({ paginate: async () => { throw new Error('仅粉丝可见'); } }, { pick: { follows: true } });
+  assert.deepStrictEqual([log.modal, log.calls, log.likers, log.scan], [[], [], [], []]);
+  assert.deepStrictEqual(log.marks, [[{ key: 'follows', result: 'error' }]]);
+  assert.match(log.last, /关注抓取失败：仅粉丝可见/);
+});
+
+test('T1.7 两个都勾：确认框逐字不变（旧行为），入队结果两部分都列', async () => {
+  const log = await runSweepR({}, { pick: { follows: true, likers: true } });
+  assert.deepStrictEqual(log.confirms,
+    ['@示例博主丙：关注约 200 人；最近 3 条微博里 2 条有赞（含置顶 2 条），点赞者预计最多约 400 人。合计预计最多约 600 人（去重前）。开始抓取？']);
+  assert.strictEqual(log.modal[0].opts.subject, `${NAME}的关注 + 2 条有赞微博的点赞者`);
+  assert.match(log.last, /^已加入队列 3 人（关注 1、帖子 2 条共 2），后台每秒拉黑 1 个/);
+  // 两个都勾但没有有赞帖：只剩关注可抓，文案如实
+  const noLikes = await runSweepR({
+    scanRecentPosts: async () => ({ own: [post('5003', 0)], picked: [], pages: 1, endReason: 'enough' }),
+  }, { pick: { follows: true, likers: true } });
+  assert.match(noLikes.confirms[0], /^@示例博主丙：关注约 200 人；最近 1 条微博都没有人点赞。合计预计最多约 200 人（去重前）。开始抓取？$/);
+  assert.strictEqual(noLikes.modal[0].opts.subject, `${NAME}的关注`);
+  assert.match(noLikes.last, /^已加入队列 1 人（关注 1），后台每秒拉黑 1 个/);
+});
+
+test('T1.8 续抓不读 pick：续的是记录里 pending 的来源', async () => {
+  const log = await runSweepR({}, { sweepOpts: { resume: RESUME, pick: { follows: true } } });
+  assert.deepStrictEqual(log.paginate, []);
+  assert.deepStrictEqual(log.likers.map((l) => l.mid), ['5001', '5002']);
+  assert.match(log.last, /^已加入队列 2 人（帖子 2 条共 2），后台每秒拉黑 1 个/);
+});
+
+test('T1.9 buildSweepRecord：没勾关注（含缺省）时来源里没有关注', () => {
+  const picked = [post('5001', 1570, true)];
+  for (const pick of [undefined, null, { likers: true }, { follows: 1, likers: true }]) {
+    assert.deepStrictEqual(ui.buildSweepRecord(TARGET, picked, '/u/8100000004', pick).sources.map((s) => s.key), ['likers:5001']);
+  }
+  assert.deepStrictEqual(ui.buildSweepRecord(TARGET, [], '/u/8100000004', { follows: true }).sources.map((s) => s.key), ['follows']);
 });
