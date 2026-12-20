@@ -198,7 +198,7 @@
 
 来源：用户浏览器里插件的本地存储（只读复制）+ Claude-in-Chrome 只读 GET（约 45 次 `profile/info`，没有发任何写请求）。
 
-- 现象：队列头上连着 92 个人，每一个的拉黑请求（`POST /ajax/statuses/filterUser`）都被微博以 **HTTP 400** 拒绝（失败名单里 35 人的原因全是「接口返回 HTTP 400」）；同一时段新入队的另一批人完全正常。不是登录失效（同一会话读自己和别人的资料都正常），不是限流（不是 418）。
+- 现象（用户浏览器里当时加载的还是 2.6.0，队列规则是同一人试 3 次、连续 3 人失败就暂停）：队列头上连着 92 个人，每一个的拉黑请求（`POST /ajax/statuses/filterUser`）都被微博以 **HTTP 400** 拒绝（失败名单里 35 人的原因全是「接口返回 HTTP 400」）；同一时段新入队的另一批人完全正常。不是登录失效（同一会话读自己和别人的资料都正常），不是限流（不是 418）。
 - 这 92 + 35 人里抽 15 个查 `GET /ajax/profile/info?uid={uid}`，**15 / 15** 返回：`HTTP 200`，`{ok:0, error_type:"link", url:"https://weibo.com/sorry?usernotexists&msg=…&jump_url=…"}`（顶层只有 `error_type / url / ok` 三个键，查询串的参数名依次是 `usernotexists`、`msg`、`jump_url`）。浏览器直接打开 `weibo.com/u/{uid}` 也被跳回首页。昵称都是默认的「用户+uid」。
 - 对照：同时段新入队的人抽 12 个，**12 / 12** 正常返回 `{ok:1, data:{user,…}}`；我自己、一个已被我拉黑的人（3100000009）同样正常返回，`data.user.id`（数字）与 `data.user.idstr` 都等于所查 uid。
 - 与 A.6.9 的区别：A.6.9 是"从没存在过的 uid"，返回 `ok:1 + abnormal:true + message:"用户不存在"`；这里是"点赞列表里还挂着、但资料页已经打不开"的账号（注销 / 被封，具体是哪种没法区分），返回 `ok:0 + error_type:"link"`。`core.weiboGet` 遇 `ok:0` 抛错（见 A.2），所以 `blocker.checkGone` 以前拿不到这个响应体、一律判"不是"——这些人被当成普通失败、堆在队头反复重拉。现在 `weiboGet` 把响应体挂在 `err.body` 上。
