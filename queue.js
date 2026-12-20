@@ -169,21 +169,25 @@
 
   // 失败条目上的 streak 标记："这次失败是不是他自己的问题，还没定"。
   // 之后有人拉黑成功（ok / already，证明登录和接口是通的）→ 摘掉，服务层那时把他记进"不再尝试"名单；
-  // 手动继续 / 自动恢复 / 新一批入队 / 失败的重新入队 → 也摘掉，但不记名单（那一串失败多半是整体故障：登录失效、断网）。
+  // 手动继续（首次试跑检查点除外）/ 自动恢复 / 新一批入队 / 失败的重新入队 → 也摘掉，但不记名单（那一串失败可能是整体故障）。
+  // 宁可漏记不可错记：漏记的人只是清空后可能被新一批再试一次；错记的人 30 天内悄悄不拉，没有界面能找回。
   // 对抗审查 edade45：原先"失败就记、触发整体暂停时再按 consecutiveFail 倒着拿掉"，夹着没收到回应的人时会拿错人，
   // 用户中途点暂停时又一个都不拿。
   function settleStreak(s) {
     if (s.failed.some((f) => f.streak)) s.failed = s.failed.map(({ streak, ...rest }) => rest);   // eslint-disable-line no-unused-vars
   }
 
-  function toFailed(item, now, detail) {
+  // personal：这次失败是不是"针对这个人的拒绝"（执行器从 blocker.isLastBlockPersonal 取，目前只有 HTTP 400）。
+  // 只有这种失败才打 streak 标记；不分人的失败（403 / 5xx / 非 JSON / 没收到回应）永远不进"不再尝试"名单。
+  function toFailed(item, now, detail, personal) {
     const { tries, deferred, ...rest } = item;             // eslint-disable-line no-unused-vars
-    const f = { ...rest, failedAt: now, streak: true };
+    const f = { ...rest, failedAt: now };
+    if (personal === true) f.streak = true;
     if (detail != null && String(detail)) f.reason = String(detail).slice(0, 120);
     return f;
   }
 
-  function applyResult(state, uid, result, now, detail) {
+  function applyResult(state, uid, result, now, detail, personal) {
     const h = head(state);
     // 上报到达时队列已被清空 / 该人已不在队头（例如别的标签页点了清空）：忽略，不复活、不计数
     if (!h || h.uid !== N(uid) || !KNOWN_RESULTS.has(result)) return state;
@@ -220,7 +224,7 @@
     } else if (result === 'fail' || result === 'transient') {
       // 失败就跳过：不留队头、不重试（旧数据里队头可能带 tries，toFailed 会去掉）
       s.items.shift();
-      s.failed.push(toFailed(h, now, detail));
+      s.failed.push(toFailed(h, now, detail, result === 'fail' && personal === true));
       s.counts.failed++;
       s.consecutiveFail++;
     }
@@ -259,13 +263,16 @@
   function resumeQueue(state) {
     const s = clone(state);
     if (s.status !== 'paused') return s;
-    if (s.pause && s.pause.code === 'trial') s.trial.passed = true;   // 试跑暂停后点继续 = 试跑通过
+    const wasTrial = !!(s.pause && s.pause.code === 'trial');
+    if (wasTrial) s.trial.passed = true;                   // 试跑暂停后点继续 = 试跑通过
     s.pause = null;
     s.autoRetries = 0;                                     // 用户亲自点了继续：自动重试重新计数
     s.autoLog = [];                                        // 人在场确认过：每日上限也重新计
     s.recent = [];
     s.consecutiveFail = 0;                                 // 用户确认后重新计数，避免继续后第一次失败就再停
-    settleStreak(s);
+    // 没定论的失败者：继续时摘掉标记、不记名单（暂停前那一串可能是整体故障）。首次试跑检查点除外——
+    // 那只是到点的检查，不是故障，标记留着等下一次成功结算（对抗复审 d62c1d0：否则检查点前的失败者永远记不进名单）。
+    if (!wasTrial) settleStreak(s);
     s.status = s.items.length ? 'running' : 'idle';
     return s;
   }
@@ -554,7 +561,7 @@
           // 只拒绝"别的标签页正持有执行权"的情况；无人持有（后台重启、刚被暂停）时照收，
           // applyResult 自己会忽略不在队头的 uid，不会复活或重复计数
           if (h !== null && h !== tabId) return { stop: 'lock' };
-          const next = applyResult(s, msg.uid, msg.result, now(), msg.detail);
+          const next = applyResult(s, msg.uid, msg.result, now(), msg.detail, msg.personal === true);
           // 没收到回应的人第 2 次仍失败、被移入失败列表：对旁路（任务看板 tasklog 读 msg.result）来说这就是一次 fail。
           // 第 1 次（只是排到队尾）保持 transient，任务记录不动
           if (msg.result === 'transient' && next.failed.length > s.failed.length) msg.result = 'fail';
@@ -572,7 +579,7 @@
               const u = N(msg.uid);
               await updateSkip(myUid, (m, t) => {
                 if (goneNow) m[u] = { at: t, k: 'g' };
-                for (const x of settled) m[x] = { at: t, k: 'f' };
+                for (const x of settled) if (!m[x]) m[x] = { at: t, k: 'f' };   // 已有的条目（如 g）不改写
               });
             }
           }

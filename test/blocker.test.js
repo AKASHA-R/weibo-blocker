@@ -7,7 +7,7 @@ const { blockUid } = require('../blocker.js');
 // 连续失败停机、418 冷却、执行时白名单跳过的语义由 test/queue.state.test.js 与 test/queuerunner.test.js 覆盖。
 test('blocker.js 只导出 blockUid / getLastBlockError / checkGone / checkAlive：当场拉黑路径 blockWithWhitelist 已删除', () => {
   const api = require('../blocker.js');
-  assert.deepStrictEqual(Object.keys(api), ['blockUid', 'getLastBlockError', 'checkGone', 'checkAlive']);
+  assert.deepStrictEqual(Object.keys(api), ['blockUid', 'getLastBlockError', 'isLastBlockPersonal', 'checkGone', 'checkAlive']);
   assert.strictEqual(api.blockWithWhitelist, undefined);
 });
 
@@ -211,5 +211,48 @@ test('weiboPost：HTTP 错误时把响应体里的文案带进错误信息（否
     assert.strictEqual((await run(400, JSON.stringify({ ok: 0, msg: { a: 1 } }))).message, '接口返回 HTTP 400');
     const e = await run(400, JSON.stringify({ ok: 0, msg: '该用户不存在' }));
     assert.strictEqual(e.code, undefined, 'HTTP 错误仍不带 NO_RESPONSE / RATE_LIMITED 标记');
+  } finally { globalThis.fetch = orig; }
+});
+
+
+// 2026-12-20 对抗复审：只有"针对这个人的拒绝"才有资格进 30 天的"不再尝试"名单。目前只认实测过的形态：
+// filterUser 返回 HTTP 400（A.6.10）。登录失效（403）、微博出错（5xx）、非 JSON、没收到回应、限流都不算。
+test('isLastBlockPersonal：只有 HTTP 400 的拒绝算针对个人；其余失败、成功都不算；每次 blockUid 开头先清', async () => {
+  const B = require('../blocker.js');
+  const httpErr = (status) => async () => { throw Object.assign(new Error(`接口返回 HTTP ${status}`), { status }); };
+  assert.strictEqual(await B.blockUid('1', { weiboPost: httpErr(400) }), 'fail');
+  assert.strictEqual(B.isLastBlockPersonal(), true);
+  for (const st of [401, 403, 404, 500, 502]) {
+    assert.strictEqual(await B.blockUid('1', { weiboPost: httpErr(st) }), 'fail');
+    assert.strictEqual(B.isLastBlockPersonal(), false, `HTTP ${st}`);
+  }
+  await B.blockUid('1', { weiboPost: httpErr(400) });
+  assert.strictEqual(await B.blockUid('1', { weiboPost: async () => ({ ok: 1 }) }), 'ok');
+  assert.strictEqual(B.isLastBlockPersonal(), false, '成功后清掉');
+  await B.blockUid('1', { weiboPost: httpErr(400) });
+  assert.strictEqual(await B.blockUid('1', { weiboPost: async () => ({ ok: 0, msg: '不能拉黑该用户' }) }), 'fail');
+  assert.strictEqual(B.isLastBlockPersonal(), false, 'ok 非 1 的文案未采样，不算');
+  await B.blockUid('1', { weiboPost: async () => { throw new Error('拉黑接口返回非JSON，可能被限流或XSRF失效'); } });
+  assert.strictEqual(B.isLastBlockPersonal(), false);
+  await B.blockUid('1', { weiboPost: async () => { throw Object.assign(new Error('x'), { code: 'NO_RESPONSE', status: 400 }); } });
+  assert.strictEqual(B.isLastBlockPersonal(), false, '没收到回应不算');
+  await B.blockUid('1', { weiboPost: async () => { throw Object.assign(new Error('x'), { code: 'RATE_LIMITED', status: 400 }); } });
+  assert.strictEqual(B.isLastBlockPersonal(), false);
+  await B.blockUid('1', { weiboPost: async () => { throw Object.assign(new Error('x'), { status: '400' }); } });
+  assert.strictEqual(B.isLastBlockPersonal(), false, '状态码必须是数字 400');
+});
+
+test('weiboPost：HTTP 错误把状态码挂在 err.status 上（blocker 靠它认"针对个人的拒绝"）', async () => {
+  const core = require('../core.js');
+  const orig = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({ ok: false, status: 400, text: async () => '{"ok":0}' });
+    await assert.rejects(core.weiboPost('/ajax/statuses/filterUser', { uid: '1' }), (e) => e.status === 400);
+    globalThis.fetch = async () => ({ ok: false, status: 503, text: async () => '' });
+    await assert.rejects(core.weiboPost('/ajax/statuses/filterUser', { uid: '1' }), (e) => e.status === 503);
+    const B = require('../blocker.js');
+    globalThis.fetch = async () => ({ ok: false, status: 400, text: async () => '{"ok":0}' });
+    assert.strictEqual(await B.blockUid('1'), 'fail');
+    assert.strictEqual(B.isLastBlockPersonal(), true, '真实 weiboPost + blockUid 连起来');
   } finally { globalThis.fetch = orig; }
 });

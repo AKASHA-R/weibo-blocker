@@ -55,7 +55,7 @@ function setup(opts = {}) {
   const deps = (tabId = 1, extra = {}) => ({
     // checkGone 缺省给桩：不注入的话失败的人会走真实的 blocker.checkGone → 真的向 weibo.com 发请求（单测不得联网）
     call: makeCall(tabId), blockOne, buildWhitelist, saveBlocked, now, hostname: 'weibo.com', myUid: MY,
-    checkGone: async () => '', checkAlive: async () => true, ...extra,
+    checkGone: async () => '', checkAlive: async () => true, lastPersonal: () => false, ...extra,
   });
   return { store, now, hooks, svc, ops, makeCall, blocked, blockOne, wlCalls, buildWhitelist, saved, saveBlocked, getState, enqueue, deps };
 }
@@ -786,20 +786,35 @@ test('队头连着 200 个账号不存在的人：预算用完后等窗口，全
   for (const t of at) assert.ok(at.filter((x) => x <= t && t - x < 5 * 60 * 1000).length <= 100, '任何 5 分钟窗口内 GET 不超过 100 次');
 });
 
-test('等预算期间用户点了暂停：不再等，这个人按普通失败上报后结束本次开跑', async () => {
+test('预算满了是在发下一个人的拉黑请求之前等，不是之后：等待期间没有"发过请求还没上报"的人（对抗复审 d62c1d0：否则暂停再继续时别的标签页会对同一个人重发）', async () => {
   const h = setup({ blockResult: () => 'fail' });
   await h.enqueue(Array.from({ length: 150 }, (_, i) => 1000 + i));
-  let gets = 0;
-  // 预算用完之后：先是下一个人拉黑前的节拍等待，然后才是"等预算"的等待。数到第 5 次睡眠再暂停，确保落在等预算期间
-  let sleepsAfterFull = 0;
-  h.hooks.onSleep = async () => { if (gets >= 100 && ++sleepsAfterFull === 5) await h.svc.handle({ op: 'pause', myUid: MY }, 0); };
+  let gets = 0, waits = 0;
+  h.hooks.onSleep = async () => {
+    if (gets < 99) return;
+    waits++;
+    const head = (await h.getState()).items[0];
+    assert.ok(head && !h.blocked.includes(head.uid), `等预算时队头 ${head && head.uid} 的拉黑请求已经发出去了`);
+  };
+  await R.runQueue(h.deps(1, { checkGone: async () => { gets++; return '用户不存在'; }, checkAlive: async () => { gets++; return true; } }));
+  const s = await h.getState();
+  assert.ok(waits > 50, `应当等过预算（等了 ${waits} 次）`);
+  assert.deepStrictEqual([s.status, s.counts.gone, s.failed.length], ['idle', 150, 0]);
+  assert.strictEqual(h.blocked.length, 150, '每人只发 1 次拉黑请求');
+});
+
+test('等预算期间用户点了暂停：直接结束本次开跑，队头那个人还没发过请求、不上报、留在队列里', async () => {
+  const h = setup({ blockResult: () => 'fail' });
+  await h.enqueue(Array.from({ length: 150 }, (_, i) => 1000 + i));
+  let gets = 0, sleepsAfterFull = 0;
+  h.hooks.onSleep = async () => { if (gets >= 99 && ++sleepsAfterFull === 5) await h.svc.handle({ op: 'pause', myUid: MY }, 0); };
   const r = await R.runQueue(h.deps(1, { checkGone: async () => { gets++; return '用户不存在'; }, checkAlive: async () => { gets++; return true; } }));
   const s = await h.getState();
   assert.strictEqual(r.stopReason, 'stopped');
   assert.strictEqual(s.status, 'paused');
-  assert.strictEqual(gets, 100);
-  assert.strictEqual(s.failed.length, 1, '正在等位置的那个人：拉黑请求已经发过，按失败记，不重发');
-  assert.strictEqual(h.blocked.length, s.counts.gone + 1, '他的拉黑请求只发过 1 次');
+  assert.strictEqual(s.failed.length, 0);
+  assert.strictEqual(h.blocked.length, s.counts.gone, '发过拉黑请求的人都已上报');
+  assert.ok(!h.blocked.includes(s.items[0].uid));
 });
 
 test('blockOne 返回不认识的结果：按 fail 上报，只发 1 次、直接进失败列表（不当成"没收到回应"再试）', async () => {
@@ -881,18 +896,41 @@ test('对照检查每 GONE_CONTROL_EVERY（25）个"不存在"重做一次：51 
   assert.strictEqual(alive, 3);
 });
 
-test('对照检查的信任有时限（GONE_CONTROL_TTL_MS = 60 秒）：过了时限，下一个"不存在"之前重新查，不沿用几小时前的结论', async () => {
+test('对照检查的信任有时限（GONE_CONTROL_TTL_MS = 60 秒）：恰好 60 秒还算数，多 1 毫秒就重新查，不沿用几小时前的结论', async () => {
   assert.strictEqual(R.GONE_CONTROL_TTL_MS, 60000);
   const h = setup({ blockResult: (uid) => (['101', '103', '105'].includes(uid) ? 'fail' : 'ok') });
   await h.enqueue([101, 102, 103, 104, 105]);
   const alive = [];
+  let passedAt = 0;
   await R.runQueue(h.deps(1, {
-    checkGone: async (uid) => { if (uid === '103') h.now.advance(R.GONE_CONTROL_TTL_MS - 5000); if (uid === '105') h.now.advance(R.GONE_CONTROL_TTL_MS + 1); return '用户不存在'; },
-    checkAlive: async (uid) => { alive.push(uid); return true; },
+    // 103：把时钟拨到"对照通过后恰好 60 秒"；105：拨到"上次对照通过后 60 秒零 1 毫秒"
+    checkGone: async (uid) => {
+      if (uid === '103') h.now.t = passedAt + R.GONE_CONTROL_TTL_MS;
+      if (uid === '105') h.now.t = passedAt + R.GONE_CONTROL_TTL_MS + 1;
+      return '用户不存在';
+    },
+    checkAlive: async (uid) => { alive.push(uid); passedAt = h.now(); return true; },
   }));
-  // 101：第一次，查（还没人成功 → 查我自己）；103：离上次对照不到 60 秒，不查；105：超过 60 秒，重新查（对照是刚成功的 104）
+  // 101：第一次，查（还没人成功 → 查我自己）；103：恰好 60 秒，不查；105：超过 60 秒，重新查（对照是刚成功的 104）
   assert.deepStrictEqual(alive, [MY, '104']);
   assert.strictEqual((await h.getState()).counts.gone, 3);
+});
+
+test('执行器上报失败时带上"是不是针对这个人的拒绝"（personal）：只有 blocker 说是才带 true；账号不存在 / 没收到回应 / 意外错误不带', async () => {
+  const h = setup({ blockResult: (uid) => (uid === '3' ? 'transient' : 'fail') });
+  await h.enqueue([1, 2, 3]);
+  let n = 0;
+  await R.runQueue(h.deps(1, { lastPersonal: () => (++n === 1), lastError: () => 'x' }));
+  const reps = h.ops.filter((o) => o.op === 'report').map((o) => [o.args.uid, o.args.result, o.args.personal]);
+  assert.deepStrictEqual(reps.slice(0, 3), [['1', 'fail', true], ['2', 'fail', undefined], ['3', 'transient', undefined]]);
+  const g = setup({ blockResult: () => 'fail' });
+  await g.enqueue([1]);
+  await R.runQueue(g.deps(1, { lastPersonal: () => true, checkGone: async () => '用户不存在' }));
+  assert.deepStrictEqual(g.ops.filter((o) => o.op === 'report').map((o) => [o.args.result, o.args.personal]), [['gone', undefined]]);
+  const u = setup({ blockResult: () => { throw new Error('boom'); } });
+  await u.enqueue([1]);
+  await R.runQueue(u.deps(1, { lastPersonal: () => true }));
+  assert.deepStrictEqual(u.ops.filter((o) => o.op === 'report').map((o) => [o.args.result, o.args.personal]), [['fail', undefined]]);
 });
 
 test('对照账号：重复拉黑成功（already）的人也算"肯定存在"', async () => {

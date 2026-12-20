@@ -835,11 +835,14 @@ test('合入 main：claim 到点自动恢复时落盘的 batch 与剩余名单�
 // 用户原话：「之前失败的人就不要再拉了，只要失败一次就直接跳过，把这个人从任务里面删掉，不要再有这个人了」。
 const SKIP = 'wb_skip_9';
 const U = { myUid: '9' };
-async function runOne(svc, uid, result, detail) {
+// 失败默认按"针对这个人的拒绝"上报（personal，实测形态是 HTTP 400）；要测不分人的失败传 personal=false
+async function runOne(svc, uid, result, detail, personal) {
   await svc.handle({ op: 'claim', ...U }, 1);
   const n = await svc.handle({ op: 'next', ...U }, 1);
   assert.strictEqual(n.item && n.item.uid, String(uid), `队头应是 ${uid}`);
-  return svc.handle({ op: 'report', ...U, uid: String(uid), result, detail }, 1);
+  const msg = { op: 'report', ...U, uid: String(uid), result, detail };
+  if (result === 'fail' && personal !== false) msg.personal = true;
+  return svc.handle(msg, 1);
 }
 
 test('不再尝试：失败 / 账号不存在的人记进 wb_skip；之后入队（哪怕清空过）都跳过他们，回复带 skipped', async () => {
@@ -892,18 +895,19 @@ test('不再尝试：被跳过的人不会出现在给任务记录的入队消�
   assert.deepStrictEqual(events[0].msg.entries.map((x) => x.uid), ['4']);
 });
 
-test('不再尝试：没收到回应的人第 1 次只是排到队尾，不记；第 2 次仍没回应（进失败列表）后，等有人成功才记', async () => {
+test('不再尝试：没收到回应的人永远不记——第 1 次只是排到队尾；第 2 次仍没回应进了失败列表，之后有人成功也不记（没收到回应谈不上针对个人）', async () => {
   const { store, svc } = setup();
   await svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2, 3, 4), source: 's' }, 1);
   await runOne(svc, 1, 'transient');                         // 队列：2 3 4 1
   await runOne(svc, 2, 'ok');
-  assert.strictEqual(store.data[SKIP], undefined, '排到队尾的人不在失败列表里，有人成功也不记');
   await runOne(svc, 3, 'transient');                         // 队列：4 1 3
   await runOne(svc, 4, 'ok');
-  await runOne(svc, 1, 'transient');                         // 1 第 2 次没回应 → 失败列表
+  const rep = await runOne(svc, 1, 'transient');             // 1 第 2 次没回应 → 失败列表
+  assert.deepStrictEqual(rep.state.failed.map((f) => f.uid), ['1']);
+  await runOne(svc, 3, 'ok');
   assert.strictEqual(store.data[SKIP], undefined);
-  await runOne(svc, 3, 'ok');                                // 有人成功：1 的失败算他自己的问题
-  assert.deepStrictEqual(Object.keys(store.data[SKIP]), ['1']);
+  // 留在失败列表里的他，新一批照样不带回来
+  assert.strictEqual((await svc.handle({ op: 'enqueue', ...U, entries: ents(1), source: 's2' }, 1)).skipped, 1);
 });
 
 test('不再尝试：连续 30 人失败触发整体暂停，这一串人不记进名单——继续之后有人成功也不补记（多半是登录失效 / 断网，不是他们的问题）', async () => {
@@ -937,7 +941,7 @@ test('不再尝试：用户中途点暂停（登录失效，才失败了 5 个�
   await svc.handle({ op: 'claim', ...U }, 1);
   await svc.handle({ op: 'next', ...U }, 1);                 // 5 正在发请求
   await svc.handle({ op: 'pause', ...U }, 1);                // 用户点暂停
-  const rep = await svc.handle({ op: 'report', ...U, uid: '5', result: 'fail', detail: 'HTTP 403' }, 1);   // 在途的失败上报到达
+  const rep = await svc.handle({ op: 'report', ...U, uid: '5', result: 'fail', detail: 'HTTP 400', personal: true }, 1);   // 在途的失败上报到达
   assert.strictEqual(rep.state.failed.length, 5);
   assert.strictEqual(store.data[SKIP], undefined);
   await svc.handle({ op: 'resume', ...U }, 1);
@@ -1122,4 +1126,48 @@ test('enqueue：消息里夹带的 skipped 一律不读（只有队列服务自�
   await svc.handle({ op: 'enqueue', ...U, entries: ents(1), source: 's', skipped: [{ uid: '7', status: 'gone' }] }, 1);
   assert.strictEqual(events.length, 1);
   assert.strictEqual('skipped' in events[0].msg, false);
+});
+
+
+test('不再尝试：不分人的失败（登录失效 403、微博 5xx 等，上报不带 personal）之后即使有人成功也不记——只留在失败列表里', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2, 3, 4), source: 's' }, 1);
+  await runOne(svc, 1, 'fail', '接口返回 HTTP 403', false);
+  await runOne(svc, 2, 'fail', '接口返回 HTTP 400');          // 针对个人的
+  await runOne(svc, 3, 'fail', '接口返回 HTTP 502', false);
+  await runOne(svc, 4, 'ok');
+  assert.deepStrictEqual(Object.keys(store.data[SKIP]), ['2']);
+  assert.deepStrictEqual(store.data[KEY].failed.map((f) => f.uid), ['1', '2', '3']);
+  // personal 只认严格的 true（消息里别的真值不算）
+  const h = setup();
+  await h.svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2), source: 's' }, 1);
+  await h.svc.handle({ op: 'claim', ...U }, 1);
+  await h.svc.handle({ op: 'report', ...U, uid: '1', result: 'fail', personal: 'true' }, 1);
+  await runOne(h.svc, 2, 'ok');
+  assert.strictEqual(h.store.data[SKIP], undefined);
+});
+
+test('不再尝试：重复拉黑成功（already）同样算"有人成功"，把此前针对个人的失败者记上', async () => {
+  const { store, svc } = setup();
+  await svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2), source: 's' }, 1);
+  await runOne(svc, 1, 'fail', '接口返回 HTTP 400');
+  await runOne(svc, 2, 'already');
+  assert.deepStrictEqual(Object.keys(store.data[SKIP]), ['1']);
+});
+
+test('不再尝试：已记成账号不存在（g）的条目不会被后来的失败结算或取消任务改写成 f，记入时刻也不动', async () => {
+  const { store, svc, now } = setup();
+  await svc.handle({ op: 'enqueue', ...U, entries: ents(1, 2), source: 's' }, 1);
+  await runOne(svc, 1, 'gone');
+  const at = now();
+  now.advance(5000);
+  // 构造：同一个人又出现在失败列表里（例如名单读失败那次入队放进来的）
+  const st = store.data[KEY];
+  st.failed.push({ uid: '1', label: '', source: 's', addedAt: 1, failedAt: 2, streak: true });
+  await store.set({ [KEY]: st });
+  const svc2 = createQueueService({ store, now, sleep: async () => {} });
+  await runOne(svc2, 2, 'ok');                               // 结算：1 带标记
+  assert.deepStrictEqual(store.data[SKIP], { 1: { at, k: 'g' } });
+  await svc2.handle({ op: 'drop', ...U, uids: ['1'] }, -1);  // 取消：1 在失败列表里
+  assert.deepStrictEqual(store.data[SKIP], { 1: { at, k: 'g' } });
 });

@@ -19,9 +19,11 @@
   const WHITELIST_MAX_AGE_MS = 3600000;
   const REPORTABLE = new Set(['ok', 'already', 'fail', 'transient']);
   // 查"账号是否存在"（blocker.checkGone，GET，不经节流器）的预算：滚动 5 分钟内最多 100 次。
-  // 用完时等窗口腾出位置再查（经后台计时，每 1 秒问一次，最多等一个窗口多一点）——不把人直接记成失败：
-  // 2026-12-20 真机队头连着 127 个资料页打不开的账号，直接记失败的话连续 30 个又触发整体暂停（对抗审查 edade45）。
-  // 等不到（时钟不走 / 被暂停）才按普通失败处理。
+  // 快用完时（剩不到 GONE_SLOTS_PER_PERSON 个位置）执行器在**发下一个人的拉黑请求之前**等窗口腾出位置
+  // （经后台计时，每 1 秒问一次，最多等一个窗口多一点）——不把人直接记成失败：2026-12-20 真机队头连着 127 个
+  // 资料页打不开的账号，直接记失败的话连续 30 个又触发整体暂停（对抗审查 edade45）。
+  // 必须在发请求之前等：发完再等的话，等待期间用户暂停再继续，别的标签页会对同一个人再发一次（对抗复审 d62c1d0）。
+  // 等不到（时钟不走）就照发，之后没位置的人按普通失败处理。
   // 失败就跳过之后，高失败率时这个 GET 最多约每秒 1 次（5 分钟 270 次），叠加白名单全量（关注 3180 人约 159 次）
   // 会自己撞上 418（A.6.4：约 300 次 GET / 5 分钟）。100 + 159 留有余量。
   const GONE_CHECK_BUDGET = { max: 100, windowMs: 5 * 60 * 1000 };
@@ -33,6 +35,7 @@
   const GONE_CONTROL_EVERY = 25;
   const GONE_CONTROL_TTL_MS = 60000;
   const GONE_WAIT_SLICE_MS = 1000;
+  const GONE_SLOTS_PER_PERSON = 2;       // 一个人最多用 2 次 GET：查他自己 + 一次对照检查
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   // 发一条队列消息给后台。无 chrome.runtime（扩展已重载/卸载）、lastError、{error}、空回复、抛错一律 reject。
@@ -88,6 +91,7 @@
     let goneCheckTimes = [];                               // 最近几次查询的时刻（预算用）
     let goneCheckOff = false;                              // 查的时候撞过限流：本次开跑不再查（这个 GET 不经节流器）
     const lastError = deps.lastError || (() => (blocker.getLastBlockError ? blocker.getLastBlockError() : ''));
+    const lastPersonal = deps.lastPersonal || (() => (blocker.isLastBlockPersonal ? blocker.isLastBlockPersonal() : false));
     const saveBlocked = deps.saveBlocked || ((uids) => blockedcache.addToBlockedCache(myUid, uids));
     const now = deps.now || (() => Date.now());
     const createThrottle = deps.createThrottle || core.createThrottle;
@@ -160,15 +164,26 @@
         shouldStop: () => stopped,
       });
 
-      // 占一个"查账号是否存在"的预算位置。没位置就等（后台计时、顺带续约执行权），直到腾出来；
-      // 被暂停 / 清空 / 接手（stopped）或等满一个窗口还没有 → false。后台失联由 call 置 bgDown 并抛错。
-      const takeGoneSlot = async () => {
+      // 预算位置。takeGoneSlot：有位置就占一个（不等）。
+      // waitGoneRoom：发拉黑请求之前调用，等到至少还有 GONE_SLOTS_PER_PERSON 个位置；等待经后台计时、顺带续约执行权。
+      // 被暂停 / 清空 / 接手（stopped）→ 立即返回；等满一个窗口还没有（时钟不走）→ 也返回，照常往下走。
+      // 后台失联由 call 置 bgDown 并抛错。
+      const pruneGoneSlots = () => {
+        const t = now();
+        goneCheckTimes = goneCheckTimes.filter((x) => t - x < GONE_CHECK_BUDGET.windowMs);
+        return t;
+      };
+      const takeGoneSlot = () => {
+        const t = pruneGoneSlots();
+        if (goneCheckTimes.length >= GONE_CHECK_BUDGET.max) return false;
+        goneCheckTimes.push(t);
+        return true;
+      };
+      const waitGoneRoom = async () => {
         const maxSlices = Math.ceil(GONE_CHECK_BUDGET.windowMs / GONE_WAIT_SLICE_MS) + 10;
-        for (let i = 0; ; i++) {
-          const t = now();
-          goneCheckTimes = goneCheckTimes.filter((x) => t - x < GONE_CHECK_BUDGET.windowMs);
-          if (goneCheckTimes.length < GONE_CHECK_BUDGET.max) { goneCheckTimes.push(t); return true; }
-          if (stopped || i >= maxSlices) return false;
+        for (let i = 0; i < maxSlices && !stopped && !goneCheckOff; i++) {
+          pruneGoneSlots();
+          if (goneCheckTimes.length + GONE_SLOTS_PER_PERSON <= GONE_CHECK_BUDGET.max) return;
           await bgSleep(GONE_WAIT_SLICE_MS);
         }
       };
@@ -192,6 +207,10 @@
           if (rep && rep.stop) return { stopReason: rep.stop };
           continue;
         }
+
+        // 查账号是否存在的预算快满了：先等，再发这个人的拉黑请求（此刻没有在途的请求，被暂停 / 接手都不会重发）
+        await waitGoneRoom();
+        if (stopped) return { stopReason: 'stopped' };
 
         let result;
         let unexpected = '';
@@ -224,9 +243,8 @@
         // 没收到回应（transient）不查：网都不通，再发读请求没有意义。超出预算（GONE_CHECK_BUDGET）也不查。
         let goneWhy = '';
         if (result === 'fail' && !goneCheckOff && !goneChecked.has(uid)) {
-          if (!(await takeGoneSlot())) {
-            if (bgDown) return BG_UNAVAILABLE;
-            warn('队列执行：查询账号是否存在的预算一直没有位置，这个人按普通失败处理', uid);
+          if (!takeGoneSlot()) {
+            warn('队列执行：查询账号是否存在的预算没有位置，这个人按普通失败处理', uid);
           } else {
             goneChecked.add(uid);
             try { goneWhy = String((await checkGone(uid)) || ''); } catch (e) {
@@ -237,7 +255,7 @@
             // 判了"不存在"：信任额度用完 / 过期就先做对照检查（没位置 / 没通过 / 出错 → 不相信，这个人按普通失败记）
             if (goneWhy && (goneTrust <= 0 || now() > goneTrustUntil)) {
               let alive = false;
-              if (await takeGoneSlot()) {
+              if (takeGoneSlot()) {
                 try { alive = (await checkAlive(lastGoodUid || myUid)) === true; } catch (e) {
                   warn('队列执行：对照检查出错', e && e.message);
                 }
@@ -247,7 +265,6 @@
                   warn('队列执行：对照检查没通过（资料接口对肯定存在的账号也打不开），不相信"账号不存在"，本次开跑不再查', uid);
                 }
               }
-              if (bgDown) return BG_UNAVAILABLE;
               if (alive) { goneTrust = GONE_CONTROL_EVERY; goneTrustUntil = now() + GONE_CONTROL_TTL_MS; } else goneWhy = '';
             }
             if (goneWhy) { goneTrust--; (core.log || console.log)('队列执行：跳过（账号不存在）', uid, goneWhy); result = 'gone'; }
@@ -259,6 +276,12 @@
           let detail = unexpected;
           if (!detail) { try { detail = String(lastError() || ''); } catch (_) { /* 取不到原因不影响上报 */ } }
           if (detail) args.detail = detail;
+          // 是不是针对这个人的拒绝（只有它才有资格进"不再尝试"名单）。意外错误、没收到回应不算
+          if (result === 'fail' && !unexpected) {
+            let personal = false;
+            try { personal = lastPersonal() === true; } catch (_) { /* 取不到按"不是"算 */ }
+            if (personal) args.personal = true;
+          }
         }
         const rep = await call('report', args);
         if (rep && rep.stop) return { stopReason: rep.stop };

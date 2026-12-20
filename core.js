@@ -319,7 +319,10 @@
         const m = j && (j.msg || j.message);
         if (typeof m === 'string') said = m.trim().slice(0, 60);
       } catch (_) { /* 不是 JSON：只报状态码 */ }
-      throw new Error(`接口返回 HTTP ${res.status}` + (said ? `：${said}` : ''));
+      // 状态码挂在 err.status 上：blocker.js 靠它认"针对这个人的拒绝"（目前只认实测过的 400，A.6.10）
+      const err = new Error(`接口返回 HTTP ${res.status}` + (said ? `：${said}` : ''));
+      err.status = res.status;
+      throw err;
     }
     try {
       return JSON.parse(text);

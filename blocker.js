@@ -14,11 +14,18 @@
   // 原因只打在控制台里，用户和我都看不到。
   let lastError = '';
   const getLastBlockError = () => lastError;
+  // 最近一次 blockUid 的失败是不是"针对这个人的拒绝"。只有这种失败才有资格（在之后有人成功时）进 30 天的"不再尝试"名单。
+  // 目前只认实测过的一种形态：filterUser 返回 HTTP 400（A.6.10）。登录失效（403）、微博出错（5xx）、返回非 JSON、
+  // 没收到回应、限流、ok 非 1 的文案（未采样）都不算——判据只能收紧不能放宽（对抗复审 d62c1d0：29 人的短暂整体故障
+  // 之后有人成功，会把这一串人全记进名单）。
+  let lastPersonal = false;
+  const isLastBlockPersonal = () => lastPersonal;
   const clip = (m) => String(m == null ? '' : m).slice(0, 120);
 
   async function blockUid(uid, deps = {}) {
     const post = deps.weiboPost || core.weiboPost;
     lastError = '';                                        // 开头先清：不把上一个人的错误带给这一个人
+    lastPersonal = false;
     let data;
     try {
       data = await post('/ajax/statuses/filterUser', { uid: N(uid), status: '1', interact: '1', follow: '1' });
@@ -33,6 +40,7 @@
         return 'transient';
       }
       (core.warn || console.warn)('拉黑请求失败（非限流）', N(uid), e && e.message);
+      lastPersonal = !!e && e.status === 400;
       return 'fail';
     }
     if (data && data.ok === 1) { lastError = ''; return data.is_new === false ? 'already' : 'ok'; }
@@ -102,7 +110,7 @@
     }
   }
 
-  const api = { blockUid, getLastBlockError, checkGone, checkAlive };
+  const api = { blockUid, getLastBlockError, isLastBlockPersonal, checkGone, checkAlive };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== 'undefined' ? (window.WB = window.WB || {}) : {});

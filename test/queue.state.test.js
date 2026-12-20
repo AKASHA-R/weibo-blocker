@@ -101,7 +101,7 @@ test('applyResult：fail 出队进失败列表，计 1 个连续失败的人和 
   let s = Q.enqueue(Q.emptyState(), [e('1', 'a'), e('2', 'b')], 'src', 1).state;
   s = Q.applyResult(s, '1', 'fail', 5);
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['2']);
-  assert.deepStrictEqual(s.failed, [{ uid: '1', label: 'a', source: 'src', addedAt: 1, failedAt: 5, streak: true }]);
+  assert.deepStrictEqual(s.failed, [{ uid: '1', label: 'a', source: 'src', addedAt: 1, failedAt: 5 }]);
   assert.strictEqual(s.counts.failed, 1);
   assert.strictEqual(s.consecutiveFail, 1);
   assert.strictEqual(s.trial.sent, 1);
@@ -760,7 +760,7 @@ test('失败就跳过：fail 一次就出队进失败列表（带原因），不
   let s = Q.enqueue(Q.emptyState(), [e('1', 'a'), e('2')], 's', 1).state;
   s = Q.applyResult(s, '1', 'fail', 2, '接口返回 HTTP 400');
   assert.deepStrictEqual(s.items.map((i) => i.uid), ['2']);
-  assert.deepStrictEqual(s.failed, [{ uid: '1', label: 'a', source: 's', addedAt: 1, failedAt: 2, reason: '接口返回 HTTP 400', streak: true }]);
+  assert.deepStrictEqual(s.failed, [{ uid: '1', label: 'a', source: 's', addedAt: 1, failedAt: 2, reason: '接口返回 HTTP 400' }]);
   assert.strictEqual(s.counts.failed, 1);
   assert.strictEqual(s.trial.sent, 1);
   assert.strictEqual(s.status, 'running');
@@ -878,7 +878,7 @@ test('没收到回应：第 2 次仍没回应 → 进失败列表（带原因，
   assert.strictEqual(Q.head(s).uid, '1');
   const again = Q.applyResult(s, '1', 'transient', 4, '没收到微博的回应');
   assert.deepStrictEqual(again.items, []);
-  assert.deepStrictEqual(again.failed, [{ uid: '1', label: '', source: 's', addedAt: 1, failedAt: 4, reason: '没收到微博的回应', streak: true }]);
+  assert.deepStrictEqual(again.failed, [{ uid: '1', label: '', source: 's', addedAt: 1, failedAt: 4, reason: '没收到微博的回应' }]);
   assert.strictEqual(again.status, 'idle');
   const fine = Q.applyResult(s, '1', 'already', 4);                // 第 1 次其实已经拉黑成功，只是回应丢了
   assert.deepStrictEqual([fine.items.length, fine.failed.length, fine.counts.done, fine.counts.already], [0, 0, 2, 1]);
@@ -947,7 +947,7 @@ test('deferred 标记不外泄：进失败列表、失败重新入队后都不�
   const snap = JSON.stringify(s);
   const f = Q.applyResult(s, '1', 'fail', 3, '被拒绝');              // 排到队尾后第 2 次被明确拒绝
   assert.strictEqual(JSON.stringify(s), snap);
-  assert.deepStrictEqual(Object.keys(f.failed[0]).sort(), ['addedAt', 'failedAt', 'label', 'reason', 'source', 'streak', 'uid']);
+  assert.deepStrictEqual(Object.keys(f.failed[0]).sort(), ['addedAt', 'failedAt', 'label', 'reason', 'source', 'uid']);
   const back = Q.requeueFailed(f, 20);
   assert.deepStrictEqual(Object.keys(back.items[0]).sort(), ['addedAt', 'label', 'source', 'uid']);   // 重新入队 = 重新给 1 次没回应的机会
 });
@@ -1081,18 +1081,43 @@ test('dropUids：batch.total 不小于剩余人数（旧数据 / 缺 batch 时�
 });
 
 // ── 2026-12-20 审查修复：失败条目的 streak 标记（"这次失败是不是他自己的问题还没定"）─────────────────
-// 失败的人要等后面有人拉黑成功（证明登录和接口是通的）才算"他自己的问题"，服务层那时才把他记进"不再尝试"名单。
-// 标记在状态机里维护：失败时打上；有人成功时摘掉（服务层据此记名单）；手动继续 / 自动恢复 / 新一批 / 重新入队时
-// 也摘掉但不记名单（那一串失败多半是整体故障）。
+// 只有"针对这个人的拒绝"（personal：目前只认实测过的 HTTP 400，执行器上报时带上）才打标记；
+// 登录失效（403）、微博出错（5xx）、返回非 JSON、没收到回应这类不分人的失败不打——它们永远不进"不再尝试"名单。
+// 打了标记的人要等后面有人拉黑成功（证明登录和接口是通的）才算"他自己的问题"，服务层那时把他记进名单。
+// 标记在状态机里维护：有人成功时摘掉（服务层据此记名单）；手动继续（首次试跑检查点除外）/ 自动恢复 / 新一批 /
+// 重新入队时也摘掉但不记名单（那一串失败可能是整体故障）。
 const marks = (s) => s.failed.map((f) => [f.uid, f.streak === true]);
+// 连续上报 n 个"针对个人的拒绝"
+function failP(s, n, t0 = 10) {
+  for (let i = 0; i < n; i++) s = Q.applyResult(s, Q.head(s).uid, 'fail', t0 + i, '接口返回 HTTP 400', true);
+  return s;
+}
+test('streak 标记：只有针对个人的拒绝（personal）才打；不分人的失败、没收到回应第 2 次进失败列表都不打', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(6), 's', 1).state;
+  s = failP(s, 1);
+  s = Q.applyResult(s, '2', 'fail', 5, '接口返回 HTTP 403');
+  s = Q.applyResult(s, '3', 'fail', 5, '接口返回 HTTP 403', false);
+  s = Q.applyResult(s, '4', 'fail', 5, '接口返回 HTTP 400', 'yes');     // 只认严格的 true
+  s = Q.applyResult(s, '5', 'transient', 5);
+  s = Q.applyResult(s, '6', 'ok', 6);
+  s = Q.applyResult(s, '5', 'transient', 7, '没收到微博的回应', true);  // 没收到回应谈不上"针对个人"
+  assert.deepStrictEqual(s.failed.map((f) => f.uid), ['1', '2', '3', '4', '5']);
+  assert.ok(s.failed.every((f) => !('streak' in f)), '成功之后都摘了');
+  let t = Q.enqueue(Q.emptyState(), uids(6), 's', 1).state;
+  t = failP(t, 1);
+  t = Q.applyResult(t, '2', 'fail', 5, '接口返回 HTTP 403');
+  t = Q.applyResult(t, '3', 'transient', 5); t = Q.applyResult(t, '4', 'ok', 5); t = failP(t, 2);
+  assert.deepStrictEqual(marks(t), [['1', false], ['2', false], ['5', true], ['6', true]]);
+});
+
 test('streak 标记：失败时打上；之后有人成功（ok 或 already）全部摘掉', () => {
   let s = Q.enqueue(Q.emptyState(), uids(6), 's', 1).state;
-  s = reportN(s, 2, 'fail');
+  s = failP(s, 2);
   assert.deepStrictEqual(marks(s), [['1', true], ['2', true]]);
   s = reportN(s, 1, 'ok');
   assert.deepStrictEqual(marks(s), [['1', false], ['2', false]]);
   assert.strictEqual('streak' in s.failed[0], false, '摘掉就是没有这个字段');
-  s = reportN(s, 1, 'fail');
+  s = failP(s, 1);
   assert.deepStrictEqual(marks(s), [['1', false], ['2', false], ['4', true]]);
   s = reportN(s, 1, 'already');
   assert.deepStrictEqual(marks(s), [['1', false], ['2', false], ['4', false]]);
@@ -1100,34 +1125,47 @@ test('streak 标记：失败时打上；之后有人成功（ok 或 already）�
 
 test('streak 标记：账号不存在 / 白名单跳过 / 没收到回应排到队尾都不摘（它们不证明拉黑接口是通的）', () => {
   let s = Q.enqueue(Q.emptyState(), uids(6), 's', 1).state;
-  s = reportN(s, 1, 'fail');
+  s = failP(s, 1);
   s = reportN(s, 1, 'gone'); s = reportN(s, 1, 'skipped'); s = reportN(s, 1, 'transient');
   assert.deepStrictEqual(marks(s), [['1', true]]);
 });
 
 test('streak 标记：手动继续、自动恢复、新一批入队、失败的重新入队之后不再带（这一串不算他们自己的问题）', () => {
-  const tripped = () => { let s = Q.enqueue(Q.emptyState(), uids(40), 's', 1).state; s.trial.passed = true; return reportN(s, 30, 'fail'); };
+  const tripped = () => { let s = Q.enqueue(Q.emptyState(), uids(40), 's', 1).state; s.trial.passed = true; return failP(s, 30); };
   assert.ok(tripped().failed.every((f) => f.streak === true));
   assert.ok(Q.resumeQueue(tripped()).failed.every((f) => !('streak' in f)));
   const p = tripped();
   assert.ok(Q.autoResumeDue(p, p.pause.retryAt).failed.every((f) => !('streak' in f)));
   // 跑空（idle）时末尾带着没定论的失败：新一批不带旧账
   let idle = Q.enqueue(Q.emptyState(), uids(3), 's', 1).state;
-  idle = reportN(idle, 1, 'ok'); idle = reportN(idle, 2, 'fail');
+  idle = reportN(idle, 1, 'ok'); idle = failP(idle, 2);
   assert.deepStrictEqual([idle.status, marks(idle)], ['idle', [['2', true], ['3', true]]]);
   assert.deepStrictEqual(marks(Q.enqueue(idle, uids(2, 100), 's', 9).state), [['2', false], ['3', false]]);
-  // 用户暂停中途的失败：暂停本身不摘，点继续时摘
-  let mid = Q.enqueue(Q.emptyState(), uids(40), 's', 1).state;
-  mid = Q.pauseQueue(reportN(mid, 5, 'fail'), 'user', 9);
-  assert.ok(mid.failed.every((f) => f.streak === true));
-  assert.ok(Q.resumeQueue(mid).failed.every((f) => !('streak' in f)));
+  // 用户暂停中途的失败：暂停本身不摘，点继续时摘；限流 / 白名单暂停后继续同样摘
+  for (const code of ['user', 'ratelimited', 'whitelist']) {
+    let mid = Q.enqueue(Q.emptyState(), uids(40), 's', 1).state;
+    mid = Q.pauseQueue(failP(mid, 5), code, 9);
+    assert.ok(mid.failed.every((f) => f.streak === true), code);
+    assert.ok(Q.resumeQueue(mid).failed.every((f) => !('streak' in f)), code);
+  }
   // 重新入队的条目不带标记
   assert.ok(Q.requeueFailed(idle, 9).items.every((i) => !('streak' in i)));
 });
 
+test('streak 标记：首次试跑检查点（trial 暂停）后点继续不摘——那只是个检查点，不是故障（对抗复审 d62c1d0：否则检查点前的失败者永远记不进名单）', () => {
+  let s = Q.enqueue(Q.emptyState(), uids(400), 's', 1).state;
+  s = reportN(s, 295, 'ok');
+  s = failP(s, 5);
+  assert.deepStrictEqual([s.status, s.pause.code], ['paused', 'trial']);
+  const r = Q.resumeQueue(s);
+  assert.strictEqual(r.status, 'running');
+  assert.deepStrictEqual(marks(r).map((m) => m[1]), [true, true, true, true, true]);
+  assert.ok(reportN(r, 1, 'ok').failed.every((f) => !('streak' in f)), '继续后有人成功 → 照常结算');
+});
+
 test('streak 标记：暂停中入队不算新一批，不摘；纯函数不改入参', () => {
   let s = Q.enqueue(Q.emptyState(), uids(5), 's', 1).state;
-  s = Q.pauseQueue(reportN(s, 2, 'fail'), 'user', 9);
+  s = Q.pauseQueue(failP(s, 2), 'user', 9);
   const before = JSON.stringify(s);
   assert.deepStrictEqual(marks(Q.enqueue(s, uids(2, 100), 's', 9).state), [['1', true], ['2', true]]);
   Q.resumeQueue(s); Q.applyResult({ ...s, status: 'running', pause: null }, '3', 'ok', 5);
