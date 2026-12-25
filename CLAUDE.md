@@ -43,6 +43,7 @@ Chrome Manifest V3 扩展。个人主页浮窗批量屏蔽 TA 的关注（跳过
 ## 常用命令
 
 - `npm test`（= `node --test`）——跑全部单测，改动前后都要跑。
+- `python3 test/preview/guide-shots.py`——重新生成使用指南的配图（`docs/img/`，`README.md` 与 `docs/user-guide.md` 引用）。改了面板、弹窗、队列小条或看板的样子之后重跑，逐张看过再提交。图里只能有虚构数据（仓库是公开的）；脚本让无头 Chrome 把所有域名解析到本机，不会连到微博。
 
 ## 深入文档
 
