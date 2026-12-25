@@ -28,6 +28,8 @@
       #resume   同 #live，打开后自动选中「拉 61、清空 120」的任务（看「继续这个任务 · 补拉 120 人」）
       #senderr  同 #live，但每个 sendMessage 都回 { error: '模拟失败' }（看报错提示与按钮恢复）
     任一场景后加「,still」关掉走格，例如 #resume,still、#senderr,still。
+    任一场景后加「,plain」去掉专门用来测转义的怪昵称和 5 个不属于任何任务的旧队列条目，并把进行中任务最近拉完的 70 多人
+    改成刚刚按每秒 1 个拉完的（使用指南配图用，见 guide-shots.py；右下角的场景按钮不带这个开关）。
 
     走格：每秒把队头从 queued 改成 done（每 13 格一次改成 failed 并进队列失败列表），at 写当前时间，
     同步改 wb_queue_* / wb_tasks_*（含 today.uids 与任务 updatedAt）/ wb_task_*，再以 chrome 的形状
@@ -115,7 +117,8 @@
         const p = {};
         const queued = addPeople(p, 96, 'queued', (i) => today(9, 0) - i * 1000);
         enq(p, queued, title); own(id, queued);   // 队头放第一个（运行中显示「处理中」）
-        addPeople(p, 70, 'done', (i) => today(14, 59) - i * 61000);
+        // plain：这 70 人改成刚刚按每秒 1 个拉完的（否则「运行中」配的是「速度 0 人/分」，时间也停在几十分钟前）
+        addPeople(p, 70, 'done', plain ? (i) => now - 5000 - i * 1000 : (i) => today(14, 59) - i * 61000);
         addPeople(p, 50, 'done', (i) => daysAgo(1, 22, 30) - i * 60000);
         addPeople(p, 3, 'already', (i) => today(10, 0) - i * 60000);
         addPeople(p, 5, 'skipped', (i) => today(10, 30) - i * 60000);
@@ -123,7 +126,8 @@
         const f = addPeople(p, 1, 'failed', () => today(11, 0));
         own(id, f); fail(p, f, title);
         // 特殊昵称：放在最近，第一页就能看到（内联脚本里不能直接写闭合 script 标签，拆开拼）
-        addPeople(p, 3, 'done', (i) => today(15, 0) + i, (i) => ['', '<script>alert("xss")<' + '/script>', 'Tom & "Jerry" <b>粗体</b> \' 引号'][i]);
+        addPeople(p, 3, 'done', plain ? (i) => now - 4000 + i * 1000 : (i) => today(15, 0) + i, plain ? undefined
+          : (i) => ['', '<script>alert("xss")<' + '/script>', 'Tom & "Jerry" <b>粗体</b> \' 引号'][i]);
         tasks.push({ id, kind: 'follows', title, targetUid: '2000000001', targetName: '示例博主癸', postId: null,
           totalCount: 2840, fetchedCount: 232, excludedWhitelist: 4, excludedBlocked: 0,
           createdAt: daysAgo(1, 14, 2), updatedAt: now - 1000 });
@@ -202,7 +206,7 @@
         peopleByTask[id] = p;
       }
       // 队列里有 5 个不属于任何任务的人（看板上线前入队）
-      for (let i = 0; i < 5; i++) queueItems.push({ uid: nextUid(), label: '旧队列' + i, source: '旧', addedAt: daysAgo(6, 9, 0) });
+      if (!plain) for (let i = 0; i < 5; i++) queueItems.push({ uid: nextUid(), label: '旧队列' + i, source: '旧', addedAt: daysAgo(6, 9, 0) });
 
       // retry：失败太多暂停、30 分钟后第 2 次自动重试（queue.js makePause：autoRetries 1 → 第 2 档 30 分钟）
       const pause = scene === 'retry' ? { code: 'fails', at: now, retryAt: now + 30 * 60000 }
@@ -275,7 +279,7 @@
       let still = parts.includes('still');
       if (name === 'still') { name = 'live'; still = true; }
       if (name === 'running') name = 'live';   // 旧锚点
-      return { name, ticking: !still && !NO_TICK.has(name) };
+      return { name, ticking: !still && !NO_TICK.has(name), plain: parts.includes('plain') };
     }
 
     function scenario(name) {
@@ -296,6 +300,7 @@
     let failReads = false;
     let sendErr = false;
     let ticking = false;
+    let plain = false;   // 见文件头「,plain」
     let tickNo = 0;
     const listeners = [];
     const clone = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
@@ -534,6 +539,7 @@
       failReads = sc.name === 'error';
       sendErr = sc.name === 'senderr';
       ticking = sc.ticking;
+      plain = !!sc.plain;
       tickNo = 0;
       store = scenario(sc.name === 'error' ? 'live' : sc.name);
     }

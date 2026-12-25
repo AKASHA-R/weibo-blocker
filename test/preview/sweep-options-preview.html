@@ -1,0 +1,42 @@
+<!doctype html>
+<!-- 一键抓取来源选项框的目检页：file:// 直接打开。只加载 core / likers / ui 三个脚本，不发任何请求。
+     点「下一步」/「取消」后把返回值显示在页面上，再点「重新打开」可以再看一次。
+     #none 两个都不勾的置灰状态；#resume 续抓样式（关注没抓完 + 还剩 3 条帖子）；#resume1 续抓样式（只剩关注）。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="only light">
+<title>一键抓取选项框预览</title>
+<style>
+  body { margin: 0; font: 14px -apple-system, "PingFang SC", sans-serif; background: #f2f2f5; color: #333; }
+  main { padding: 24px; }
+  pre { background: #fff; padding: 12px; border-radius: 8px; }
+  button.re { padding: 8px 14px; }
+</style>
+</head>
+<body>
+<main>
+  <p>背景是假的微博页面。<button class="re" id="re">重新打开</button></p>
+  <pre id="out">（还没有返回值）</pre>
+</main>
+<script src="../../core.js"></script>
+<script src="../../likers.js"></script>
+<script src="../../ui.js"></script>
+<script>
+  async function show() {
+    // #resume：续抓样式（关注没抓完 + 还剩 3 条帖子）；#resume1：只剩关注
+    const h = location.hash;
+    const resume = h === '#resume' ? { follows: true, posts: 3 } : h === '#resume1' ? { follows: true, posts: 0 } : undefined;
+    const r = await window.WB.showSweepOptionsModal({ who: '@示例博主丙', resume });
+    document.getElementById('out').textContent = JSON.stringify(r, null, 2);
+  }
+  document.getElementById('re').addEventListener('click', show);
+  show();
+  // #none：预览「两个都不勾」的置灰状态
+  if (location.hash === '#none') {
+    const b = document.getElementById('wb-sweep-opt-likers');
+    b.checked = false; b.dispatchEvent(new Event('change'));
+  }
+</script>
+</body>
+</html>

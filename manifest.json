@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Weibo Bulk Blocker",
-  "version": "2.6.2",
+  "version": "2.7.0",
   "description": "微博批量屏蔽：TA 的关注（跳过我已关注的人）/ 帖子点赞者",
   "permissions": ["cookies", "storage"],
   "host_permissions": [

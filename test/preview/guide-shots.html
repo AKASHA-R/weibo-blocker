@@ -1,0 +1,240 @@
+<!doctype html>
+<!--
+  使用指南（docs/user-guide.md）配图用的页面。不进 manifest，不是扩展的一部分。
+  做法：加载扩展自己的 core.js / uid.js / likers.js / ui.js，把会发请求的函数换成桩，喂虚构数据，
+  让真实的界面代码（悬浮面板、选项框、审核弹窗、队列小条、「拉黑点赞者」按钮、状态条）画在一张假的页面骨架上。
+  页面骨架是灰色占位块，不是微博页面的样子；UID、昵称全部虚构；不发任何网络请求。
+
+  面板只在主机名是 weibo.com 的个人主页路径上挂载，所以这个页面不能用 file:// 直接开，
+  要经 guide-shots.py 起的本地服务器、以 http://weibo.com:端口/u/2000000001#场景 的地址打开
+  （脚本让无头 Chrome 把所有域名都解析到 127.0.0.1，不会连到真的微博）。出图命令见 guide-shots.py 文件头。
+
+  场景（URL 锚点）：
+    #overview       三处界面的位置：悬浮面板、「拉黑点赞者」按钮、队列小条（带编号）
+    #panel          悬浮面板（空闲）
+    #panel-running  悬浮面板（抓取中，有「中断」）
+    #options        一键抓取的来源选项框（默认勾选）
+    #options-resume 续抓样式的选项框
+    #review         审核弹窗
+    #liker          「拉黑点赞者」按钮 + 右下角状态条
+    #queue-states   队列小条的六种状态
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="only light">
+<title>使用指南配图（示意数据）</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  body { font: 14px -apple-system, "PingFang SC", sans-serif; background: #f2f2f5; color: #333; }
+  .nav { height: 48px; background: #fff; border-bottom: 1px solid #e6e6ea; display: flex; align-items: center; padding: 0 24px; gap: 14px; }
+  .dot { width: 26px; height: 26px; border-radius: 50%; background: #d9dbe1; }
+  .sk { height: 12px; border-radius: 6px; background: #e3e4e8; }
+  .grow { flex: 1; }
+  .tag { font-size: 12px; color: #8a8f99; border: 1px dashed #c3c7cf; border-radius: 6px; padding: 2px 8px; background: #fff; }
+  .col { width: 620px; margin: 16px 0 0 110px; }
+  .card { background: #fff; border-radius: 8px; margin-bottom: 12px; overflow: hidden; }
+  .cover { height: 84px; background: #dfe1e6; }
+  .phead { display: flex; align-items: center; gap: 14px; padding: 0 20px 16px; margin-top: -26px; }
+  .avatar { width: 72px; height: 72px; border-radius: 50%; background: #c9ccd3; border: 3px solid #fff; flex: none; }
+  .pname { font-size: 17px; font-weight: 600; margin-top: 30px; }
+  .psub { font-size: 12px; color: #9aa0aa; margin-top: 4px; }
+  article { padding: 16px 20px 0; }
+  .ahead { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .ahead .avatar { width: 36px; height: 36px; border-width: 0; }
+  .aname { font-size: 13px; font-weight: 600; }
+  .atime { font-size: 12px; color: #9aa0aa; }
+  article .sk { margin-bottom: 9px; }
+  article footer { display: flex; align-items: center; gap: 28px; border-top: 1px solid #f0f0f3; margin-top: 14px; padding: 10px 0; font-size: 13px; color: #8a8f99; }
+  .badge { position: fixed; z-index: 100001; width: 26px; height: 26px; border-radius: 50%; background: #1f2937; color: #fff;
+    font: 600 14px/26px -apple-system, sans-serif; text-align: center; box-shadow: 0 0 0 3px rgba(255,255,255,.9); }
+  .grid { display: grid; grid-template-columns: repeat(3, 300px); gap: 22px 20px; padding: 22px; }
+  .cell { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+  .cap { font-size: 13px; font-weight: 600; color: #4b5563; }
+</style>
+</head>
+<body>
+<script src="/core.js"></script>
+<script src="/uid.js"></script>
+<script src="/likers.js"></script>
+<script src="/ui.js"></script>
+<script>
+(function () {
+  'use strict';
+  const WB = window.WB;
+  const ME = '1000000001';
+  const TARGET = { uid: '2000000001', screenName: '示例博主甲' };
+  const scene = (location.hash || '#overview').slice(1);
+  const never = () => new Promise(() => {});
+  const tick = (ms) => new Promise((r) => setTimeout(r, ms || 0));
+
+  // ── 桩：不发任何请求 ──
+  window.chrome = { runtime: { lastError: null, sendMessage(msg, cb) { setTimeout(() => cb && cb({ records: {} }), 0); } } };
+  let queueState = null;
+  WB.extractMyUid = () => ME;
+  WB.resolveTargetUser = async () => TARGET;
+  WB.maybeRunQueue = () => {};
+  WB.queueCall = async () => ({ state: queueState });
+  WB.getBlockedCache = async () => new Set();
+  WB.buildMyWhitelist = async (o) => { if (o && o.onSource) o.onSource({ source: 'cache' }); return new Set(); };
+  WB.extractPostPermalink = () => ({ mblogid: 'AbCdEfGh1', uid: TARGET.uid });
+  WB.resolveNumericMid = async () => '5000000000000001';
+  WB.warn = () => {};
+  window.prompt = () => '500';
+  window.confirm = () => false;
+
+  // ── 假的页面骨架 ──
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function bar(w) { const b = el('div', 'sk'); b.style.width = w; return b; }
+  function skeleton(opts) {
+    const o = opts || {};
+    const nav = el('div', 'nav');
+    nav.append(el('span', 'dot'), bar('160px'), el('span', 'grow'), el('span', 'tag', '示意页面 · 虚构数据'));
+    const col = el('div', 'col');
+    if (o.profile) {
+      const card = el('section', 'card');
+      const head = el('div', 'phead');
+      const txt = el('div');
+      txt.append(el('div', 'pname', TARGET.screenName), el('div', 'psub', '个人主页（示意）'));
+      head.append(el('div', 'avatar'), txt);
+      card.append(el('div', 'cover'), head);
+      col.append(card);
+    }
+    for (let i = 0; i < (o.posts || 0); i++) {
+      const art = el('article', 'card');
+      const head = el('div', 'ahead');
+      const txt = el('div');
+      txt.append(el('div', 'aname', TARGET.screenName), el('div', 'atime', i ? '昨天 21:07' : '今天 09:30'));
+      head.append(el('div', 'avatar'), txt);
+      const foot = el('footer');
+      foot.append(el('span', null, '转发 12'), el('span', null, '评论 34'), el('span', null, i ? '赞 286' : '赞 1320'));
+      art.append(head, bar('96%'), bar('88%'), bar('54%'), foot);
+      col.append(art);
+    }
+    document.body.append(nav, col);
+  }
+
+  // ── 示意数据 ──
+  const NAMES = ['示例用户01', '示例用户02', '路过的猫（示例）', 'Sample_User_04', '示例用户05', '晚风（示例）', '示例用户07',
+    'Sample_User_08', '示例用户09', '北方的雪（示例）', '示例用户11', '示例用户12', '', '示例用户14'];
+  const people = (n, base) => Array.from({ length: n }, (_, i) => ({ uid: String(base + i), label: NAMES[i % NAMES.length] }));
+  const SUBJECT = `@${TARGET.screenName}（UID ${TARGET.uid}）的关注`;
+  const AT = new Date(2026, 0, 15, 14, 20).getTime();
+  function qstate(over) {
+    return Object.assign({
+      items: [], status: 'idle', pause: null,
+      counts: { done: 0, already: 0, failed: 0, skipped: 0, gone: 0 },
+      failed: [], consecutiveFail: 0, trial: { sent: 300, passed: true },
+      recent: [], goneOk: false, autoRetries: 0, autoLog: [], lastError: null,
+    }, over);
+  }
+  const counts = (done, failedN) => ({ done, already: 0, failed: failedN || 0, skipped: 0, gone: 0 });
+  const items = (n) => people(n, 3000000001).map((p) => ({ uid: p.uid, label: p.label, source: SUBJECT, addedAt: AT }));
+  // 失败条目的 reason 与 lastError.message 同源（queue.js 的 detail），文案格式照 core.weiboPost：「接口返回 HTTP 状态码」
+  const failed = (n, reason) => people(n, 3000000901).map((p) => ({ uid: p.uid, label: p.label, source: SUBJECT, addedAt: AT, failedAt: AT, reason }));
+  const RUNNING = qstate({ items: items(138), status: 'running', batch: { total: 200 }, counts: counts(62) });
+
+  function badge(n, x, y) {
+    const b = el('div', 'badge', String(n));
+    b.style.left = `${Math.round(x)}px`;
+    b.style.top = `${Math.round(y)}px`;
+    document.body.appendChild(b);
+  }
+  const byText = (root, text) => Array.from(root.querySelectorAll('button')).find((b) => b.textContent === text);
+  function tightPanel() {
+    const p = document.getElementById('wb-blocker-panel');
+    p.style.top = '16px'; p.style.right = '16px';
+    return p;
+  }
+
+  const SCENES = {
+    async overview() {
+      skeleton({ profile: true, posts: 2 });
+      queueState = RUNNING;
+      WB.mountPanel(); WB.mountLikerButtons(); WB.mountQueueBar();
+      await tick(200);
+      const r1 = document.getElementById('wb-blocker-panel').getBoundingClientRect();
+      const r2 = byText(document.body, '拉黑点赞者').getBoundingClientRect();
+      const r3 = document.getElementById('wb-queue-bar').getBoundingClientRect();
+      badge(1, r1.left - 40, r1.top + 6);
+      badge(2, r2.right + 12, r2.top - 3);
+      badge(3, r3.left - 40, r3.top + 6);
+    },
+    async panel() {
+      WB.mountPanel();
+      tightPanel();
+    },
+    async 'panel-running'() {
+      WB.paginate = (spec, o) => { o.onProgress(120, 486); return never(); };
+      WB.mountPanel();
+      byText(tightPanel(), '屏蔽 TA 的所有关注').click();
+    },
+    async options() {
+      skeleton({ profile: true, posts: 1 });
+      WB.showSweepOptionsModal({ who: '@' + TARGET.screenName });
+    },
+    async 'options-resume'() {
+      skeleton({ profile: true, posts: 1 });
+      WB.showSweepOptionsModal({ who: '@' + TARGET.screenName, resume: { follows: true, posts: 3 } });
+    },
+    async review() {
+      skeleton({ profile: true, posts: 2 });
+      WB.showBlockReviewModal(people(186, 3000000001), { subject: SUBJECT });
+    },
+    async liker() {
+      skeleton({ posts: 1 });
+      WB.fetchPostLikers = (mid, o) => { o.onProgress(160, 1320); return never(); };
+      WB.mountLikerButtons();
+      byText(document.body, '拉黑点赞者').click();
+    },
+    async 'queue-states'() {
+      document.body.style.background = '#f7f7f9';
+      window.setInterval = () => 0;   // 只在这个场景关掉小条的 2 秒轮询：六个小条共用一个桩，轮询会把它们刷成同一种状态
+      const grid = el('div', 'grid');
+      document.body.appendChild(grid);
+      const cases = [
+        ['运行中', RUNNING],
+        ['手动暂停', qstate({ items: items(138), status: 'paused', pause: { code: 'user', at: AT }, batch: { total: 200 }, counts: counts(62) })],
+        ['首次试跑满 300 人', qstate({ items: items(412), status: 'paused', pause: { code: 'trial', at: AT }, batch: { total: 712 },
+          counts: counts(300), trial: { sent: 300, passed: false } })],
+        ['限流暂停，等自动重试', qstate({ items: items(96), status: 'paused', pause: { code: 'ratelimited', at: AT, retryAt: AT + 600000 },
+          batch: { total: 200 }, counts: counts(104) })],
+        ['连续失败暂停', qstate({ items: items(150), status: 'paused', pause: { code: 'fails', at: AT, retryAt: AT + 600000 },
+          batch: { total: 200 }, counts: counts(20, 30), consecutiveFail: 30, failed: failed(30, '接口返回 HTTP 403'),
+          lastError: { uid: '3000000930', message: '接口返回 HTTP 403', at: AT } })],
+        ['跑完，有人失败', qstate({ items: [], status: 'idle', batch: { total: 200 }, failed: failed(4, '接口返回 HTTP 400'), counts: counts(196, 4) })],
+      ];
+      for (const [cap, st] of cases) {
+        queueState = st;
+        WB.mountQueueBar();
+        await tick(30);
+        const b = document.getElementById('wb-queue-bar');
+        b.removeAttribute('id');
+        const cell = el('div', 'cell');
+        cell.append(el('div', 'cap', cap), b);
+        grid.appendChild(cell);
+      }
+      const dock = document.getElementById('wb-dock');
+      if (dock) dock.remove();
+    },
+  };
+
+  // 出错时除了写在页面上，还告诉本地服务器一声，guide-shots.py 据此判这张图失败（否则坏图会被悄悄存下来）
+  function fail(e) {
+    const text = String(e && e.stack || e);
+    document.body.append(el('pre', null, '场景出错：' + text));
+    new Image().src = '/__error?msg=' + encodeURIComponent(scene + '：' + text.slice(0, 300));
+  }
+  window.addEventListener('error', (ev) => fail(ev.error || ev.message));
+  window.addEventListener('unhandledrejection', (ev) => fail(ev.reason));
+  if (!SCENES[scene]) fail(new Error('没有这个场景'));
+  else SCENES[scene]().catch(fail);
+})();
+</script>
+</body>
+</html>
